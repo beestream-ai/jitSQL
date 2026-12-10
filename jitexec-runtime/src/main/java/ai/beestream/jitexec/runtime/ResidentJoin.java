@@ -33,7 +33,7 @@ import uk.ac.manchester.tornado.api.types.arrays.ShortArray;
 import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 
 /**
- * A join plan over tables held on the device. Preparing decodes every needed column of every table once;
+ * A join plan over tables held on the device, in the engine's shared {@link DeviceTables};
  * each execution resets the key-indexed arrays, runs the builds, then the probe and its aggregate, all in one
  * task graph, and downloads only the result.
  */
@@ -71,13 +71,11 @@ final class ResidentJoin implements Query {
             need.computeIfAbsent(pp.table, t -> new LinkedHashSet<>()).addAll(pp.rowColumns);
         }
         Map<ParquetTable, Batch> batches = new HashMap<>();
-        long d0 = System.nanoTime();
+        long[] dns = new long[1];
         for (var e : need.entrySet()) {
-            Batch b = new Batch(new ArrayList<>(e.getValue()), Math.toIntExact(e.getKey().rows()));
-            engine.decode(e.getKey(), e.getKey().rowGroups(), new ArrayList<>(e.getValue()), b);
-            batches.put(e.getKey(), b);
+            batches.put(e.getKey(), engine.deviceTables().load(e.getKey(), new ArrayList<>(e.getValue()), dns));
         }
-        decodeNs = System.nanoTime() - d0;
+        decodeNs = dns[0];
 
         // Key-indexed arrays of every build.
         Map<JoinPlan.Stage, Map<String, TornadoNativeArray>> stageArrays = new HashMap<>();
@@ -93,7 +91,6 @@ final class ResidentJoin implements Query {
         TaskGraph g = new TaskGraph(name);
         KernelContext ctx = new KernelContext();
         GridScheduler gs = new GridScheduler();
-        batches.values().forEach(b -> g.transferToDevice(DataTransferMode.FIRST_EXECUTION, b.arrays()));
         stageArrays.values().forEach(m -> g.transferToDevice(DataTransferMode.FIRST_EXECUTION, m.values().toArray()));
 
         int task = 0;
@@ -158,6 +155,8 @@ final class ResidentJoin implements Query {
             g.transferToHost(DataTransferMode.EVERY_EXECUTION, cand, vals);
         }
 
+        // The tables' columns are the engine's; the graph reads them in place.
+        batches.values().forEach(b -> engine.deviceTables().consume(g, b.arrays()));
         TornadoExecutionPlan ep = new TornadoExecutionPlan(g.snapshot()).withGridScheduler(gs)
                 .withDevice(TornadoExecutionPlan.getDevice(o.backend(), o.device())).withoutIntraPlanConcurrency();
         if (o.cudaGraph()) {

@@ -20,12 +20,13 @@ import ai.beestream.jitexec.runtime.Result;
  * Runs TPC-H plans and checks every answer.
  *
  * <pre>
- *   Bench --data DIR --query 1|3|5|6|10|12|14|19 [--mode resident|streamed|device] [--batch-files 16] [--plans 3] [--runs 9] [--warmup 1] [--sf N] [--answers DIR]
+ *   Bench --data DIR --query Q[,Q...] (1, 3, 5, 6, 10, 12, 14, 19) [--mode resident|streamed|device] [--batch-files 16] [--plans 3] [--runs 9] [--warmup 1] [--sf N] [--answers DIR]
  *         [--out FILE] [--device 0:0] [--threads N] [--batch-rows N] [--rows-per-thread N] [--cuda-graph true|false]
  *         [--profile]
  * </pre>
  *
- * Prints one JSON line per run. {@code --answers} names a directory of reference answers ({@code q01.csv}, ...
+ * Prepares every query first (resident ones share the engine's device columns), then runs each in turn. Prints
+ * one JSON line per run. {@code --answers} names a directory of reference answers ({@code q01.csv}, ...
  * with a header line); numbers must match within 1e-9 relative, strings exactly.
  */
 public final class Bench {
@@ -41,7 +42,7 @@ public final class Bench {
                 a.put(args[i].substring(2), args[++i]);
             }
         }
-        int query = Integer.parseInt(a.get("query"));
+        int[] queries = Arrays.stream(a.get("query").split(",")).mapToInt(Integer::parseInt).toArray();
         Engine.Mode mode = Engine.Mode.valueOf(a.getOrDefault("mode", "resident").toUpperCase(Locale.ROOT));
         int runs = Integer.parseInt(a.getOrDefault("runs", "9"));
         int warmup = Integer.parseInt(a.getOrDefault("warmup", "1"));
@@ -54,30 +55,41 @@ public final class Bench {
                 .withProfile(a.containsKey("profile"))
                 .withBatchFiles(Integer.parseInt(a.getOrDefault("batch-files", "16")))
                 .withPlans(Integer.parseInt(a.getOrDefault("plans", "3")));
-        Path answer = a.containsKey("answers") ? Path.of(a.get("answers"), String.format(Locale.ROOT, "q%02d.csv", query)) : null;
         Path out = a.containsKey("out") ? Path.of(a.get("out")) : null;
 
         try (Engine engine = new Engine(Tpch.catalog(), Path.of(a.get("data")), o)) {
-            long p0 = System.nanoTime();
-            Query q = engine.prepare(Tpch.query(query), mode);
-            long prepareNs = System.nanoTime() - p0;
-            for (int run = 0; run < warmup + runs; run++) {
-                Result r = q.execute();
-                Query.Timings t = q.timings();
-                String ok = check(r, answer);
-                String line = String.format(Locale.ROOT,
-                        "{\"engine\":\"jitexec\",\"sf\":%s,\"query\":%d,\"mode\":\"%s\",\"cuda_graph\":%b,\"run\":%d,\"warmup\":%b,\"ms\":%.1f,"
-                                + "\"decode_ms\":%.1f,\"gpu_ms\":%.1f,\"h2d_ms\":%.1f,\"kernel_ms\":%.1f,\"d2h_ms\":%.1f,\"profiled\":%b,"
-                                + "\"prepare_ms\":%.0f,\"check\":\"%s\"}",
-                        a.getOrDefault("sf", "0"), query, mode.name().toLowerCase(Locale.ROOT), o.cudaGraph(), run, run < warmup, t.total() / 1e6,
-                        t.decode() / 1e6, t.gpu() / 1e6, t.h2d() / 1e6, t.kernel() / 1e6, t.d2h() / 1e6, o.profile(), prepareNs / 1e6, ok);
-                System.out.println(line);
-                if (out != null) {
-                    Files.writeString(out, line + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-                }
-                if (run == 0) {
-                    System.out.println("  " + r.columns());
-                    r.rows().forEach(x -> System.out.println("  " + Arrays.toString(x)));
+            // Every query is prepared first, so resident ones share the engine's device columns.
+            Query[] qs = new Query[queries.length];
+            double[] prepareMs = new double[queries.length];
+            for (int i = 0; i < queries.length; i++) {
+                long p0 = System.nanoTime();
+                qs[i] = engine.prepare(Tpch.query(queries[i]), mode);
+                prepareMs[i] = (System.nanoTime() - p0) / 1e6;
+            }
+            double residentMb = engine.residentBytes() / 1048576.0;
+            for (int i = 0; i < queries.length; i++) {
+                int query = queries[i];
+                Query q = qs[i];
+                Path answer = a.containsKey("answers") ? Path.of(a.get("answers"), String.format(Locale.ROOT, "q%02d.csv", query)) : null;
+                for (int run = 0; run < warmup + runs; run++) {
+                    Result r = q.execute();
+                    Query.Timings t = q.timings();
+                    String ok = check(r, answer);
+                    String line = String.format(Locale.ROOT,
+                            "{\"engine\":\"jitexec\",\"sf\":%s,\"query\":%d,\"mode\":\"%s\",\"cuda_graph\":%b,\"run\":%d,\"warmup\":%b,\"ms\":%.1f,"
+                                    + "\"decode_ms\":%.1f,\"gpu_ms\":%.1f,\"h2d_ms\":%.1f,\"kernel_ms\":%.1f,\"d2h_ms\":%.1f,\"profiled\":%b,"
+                                    + "\"prepare_ms\":%.0f,\"resident_mb\":%.0f,\"queries\":%d,\"check\":\"%s\"}",
+                            a.getOrDefault("sf", "0"), query, mode.name().toLowerCase(Locale.ROOT), o.cudaGraph(), run, run < warmup, t.total() / 1e6,
+                            t.decode() / 1e6, t.gpu() / 1e6, t.h2d() / 1e6, t.kernel() / 1e6, t.d2h() / 1e6, o.profile(), prepareMs[i], residentMb,
+                            queries.length, ok);
+                    System.out.println(line);
+                    if (out != null) {
+                        Files.writeString(out, line + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                    }
+                    if (run == 0) {
+                        System.out.println("  " + r.columns());
+                        r.rows().forEach(x -> System.out.println("  " + Arrays.toString(x)));
+                    }
                 }
             }
         }

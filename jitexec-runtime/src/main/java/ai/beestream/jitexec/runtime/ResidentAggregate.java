@@ -18,9 +18,9 @@ import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 import uk.ac.manchester.tornado.api.types.arrays.LongArray;
 
 /**
- * An aggregate over a whole table held on the device. Preparing decodes every needed column of the table
- * once; the first execution uploads them, and later ones run on the resident columns and download only the
- * reduced slots.
+ * An aggregate over a whole table held on the device. Preparing loads the needed columns into the engine's
+ * shared {@link DeviceTables} (decoding only those no earlier query loaded); every execution runs on them
+ * and downloads only the reduced slots.
  */
 final class ResidentAggregate implements Query {
     private final AggregatePlan p;
@@ -36,10 +36,9 @@ final class ResidentAggregate implements Query {
         this.p = p;
         this.o = engine.options();
         int rows = Math.toIntExact(p.table.rows());
-        Batch batch = new Batch(p.columns, rows);
-        long d0 = System.nanoTime();
-        engine.decode(p.table, p.table.rowGroups(), p.columns, batch);
-        decodeNs = System.nanoTime() - d0;
+        long[] dns = new long[1];
+        Batch batch = engine.deviceTables().load(p.table, p.columns, dns);
+        decodeNs = dns[0];
 
         int rpt = o.rowsPerThread() > 0 ? o.rowsPerThread() : 512;
         launch = Launch.of(rows, rpt, p.kernel);
@@ -51,11 +50,11 @@ final class ResidentAggregate implements Query {
         String name = Engine.graphName("resident");
         TaskGraph g = new TaskGraph(name);
         KernelContext ctx = new KernelContext();
-        g.transferToDevice(DataTransferMode.FIRST_EXECUTION, batch.arrays());
         g.transferToDevice(DataTransferMode.FIRST_EXECUTION, params, partials);
         p.kernel.addTo(g, "partial", ctx, batch.arrays(), partials, params);
         g.task("reduce", Reduce::chunks, ctx, partials, out, params);
         g.transferToHost(DataTransferMode.EVERY_EXECUTION, out);
+        engine.deviceTables().consume(g, batch.arrays());
         WorkerGrid1D pg = new WorkerGrid1D(p.kernel.local);
         WorkerGrid1D rg = new WorkerGrid1D(Reduce.LOCAL);
         launch.grids(pg, rg, p.kernel);

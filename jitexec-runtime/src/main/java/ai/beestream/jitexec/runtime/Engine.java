@@ -24,7 +24,10 @@ import ai.beestream.jitexec.parquet.ParquetTable;
 public final class Engine implements AutoCloseable {
     /** How a query gets its data to the device. */
     public enum Mode {
-        /** Decode and upload the tables once, when the query is prepared; each execution runs on device-resident columns. */
+        /**
+         * Decode and upload the tables once, when the query is prepared; each execution runs on device-resident
+         * columns. The engine keeps one copy of each column on the device for all its resident queries.
+         */
         RESIDENT,
         /** Each execution reads the files again, in batches, decoding one batch on the host while the GPU runs the previous one. */
         STREAMED,
@@ -42,6 +45,7 @@ public final class Engine implements AutoCloseable {
     private final Options options;
     private final Map<String, ParquetTable> tables = new ConcurrentHashMap<>();
     private final ExecutorService decodePool;
+    private final DeviceTables deviceTables = new DeviceTables(this);
 
     public Engine(Catalog catalog, Path data, Options options) {
         this.catalog = catalog;
@@ -56,6 +60,16 @@ public final class Engine implements AutoCloseable {
 
     public Options options() {
         return options;
+    }
+
+    /** Columns kept on the device for every resident query of this engine. */
+    DeviceTables deviceTables() {
+        return deviceTables;
+    }
+
+    /** Device bytes of the columns resident queries share. */
+    public long residentBytes() {
+        return deviceTables.bytes();
     }
 
     /** The table's files, opened (footers read) on first use. */
@@ -132,6 +146,7 @@ public final class Engine implements AutoCloseable {
 
     @Override
     public void close() {
+        deviceTables.close();
         decodePool.shutdownNow();
     }
 }

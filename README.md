@@ -56,7 +56,9 @@ Supported so far (TPC-H Q1, Q3, Q5, Q6, Q10, Q12, Q14 and Q19):
   and comments join a top-N this way (Q10) without ever reaching the GPU.
 
 Each mode runs every plan:
-- **resident** decodes and uploads the tables once; each run works on device-resident columns.
+- **resident** decodes and uploads the tables once; each run works on device-resident columns. An engine
+  keeps one copy of each column on the device for all its resident queries: the eight TPC-H plans at
+  SF100 hold 18.6 GB between them in one engine, against 55.3 GB in eight.
 - **streamed** decodes on the host on every run: the build tables whole, the probe table in batches, one
   decoding while the GPU probes the other.
 - **device** decodes on the GPU on every run: libcudf reads batches of files, and generated kernels narrow

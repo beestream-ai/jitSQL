@@ -24,6 +24,23 @@ public final class Batch {
         }
     }
 
+    private Batch(List<Column> columns, List<TornadoNativeArray> arrays, int capacity) {
+        this.columns = List.copyOf(columns);
+        this.capacity = capacity;
+        for (int i = 0; i < columns.size(); i++) {
+            this.arrays.put(columns.get(i).name(), arrays.get(i));
+        }
+        this.rows = capacity;
+    }
+
+    /** A full batch over arrays that already hold the columns' rows (another batch's, say). */
+    public static Batch of(List<Column> columns, List<TornadoNativeArray> arrays, int rows) {
+        if (columns.size() != arrays.size()) {
+            throw new IllegalArgumentException(columns.size() + " columns and " + arrays.size() + " arrays");
+        }
+        return new Batch(columns, arrays, rows);
+    }
+
     public TornadoNativeArray array(String column) {
         TornadoNativeArray a = arrays.get(column);
         if (a == null) {
