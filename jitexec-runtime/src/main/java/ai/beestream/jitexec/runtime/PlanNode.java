@@ -35,6 +35,24 @@ public sealed interface PlanNode {
         }
     }
 
+    /**
+     * An inner equi-join on one integer key. The build side's key must be unique (a primary key): the build
+     * stores its rows in an array indexed by the key.
+     */
+    record Join(PlanNode probe, PlanNode build, String probeKey, String buildKey) implements PlanNode {
+    }
+
+    /** The first {@code n} rows of the input. */
+    record Limit(PlanNode input, int n) implements PlanNode {
+    }
+
+    /** The input's columns in this order (a subset, by name). */
+    record Select(PlanNode input, List<String> columns) implements PlanNode {
+        public Select {
+            columns = List.copyOf(columns);
+        }
+    }
+
     static PlanNode scan(String table) {
         return new Scan(table);
     }
@@ -49,5 +67,18 @@ public sealed interface PlanNode {
 
     default PlanNode orderBy(String... by) {
         return new Sort(this, List.of(by));
+    }
+
+    /** Joins this (the probe side) with {@code build} where {@code probeKey = buildKey}; {@code buildKey} must be unique. */
+    default PlanNode join(PlanNode build, String probeKey, String buildKey) {
+        return new Join(this, build, probeKey, buildKey);
+    }
+
+    default PlanNode limit(int n) {
+        return new Limit(this, n);
+    }
+
+    default PlanNode select(String... columns) {
+        return new Select(this, List.of(columns));
     }
 }

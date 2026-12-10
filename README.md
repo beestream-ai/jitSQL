@@ -40,8 +40,29 @@ try (Engine engine = new Engine(Tpch.catalog(), Path.of("/data/tpch-sf100"), Opt
 }
 ```
 
-Supported so far: plans of the shape `[Sort] Aggregate [Filter...] Scan` (TPC-H Q1 and Q6); `SUM`, `COUNT`,
-`AVG`; grouping by string columns or small integer ranges.
+Supported so far (TPC-H Q1, Q3, Q6 and Q12):
+
+- scans with filters, and inner equi-joins on one integer key whose build side is unique (a primary key).
+  A build stores its rows in an array indexed by the key, the array-mode hash table of Velox; builds may
+  themselves probe other builds.
+- `SUM`, `COUNT`, `AVG`, grouped by string columns or small integer ranges (summed per thread), or by one
+  wide integer key plus columns a join on that key brings in (summed atomically per key, then
+  `ORDER BY ... LIMIT` on the device).
+- `ORDER BY`, `LIMIT`, and `select` to order the output columns.
+
+Each mode runs every plan: resident decodes and uploads the tables once; streamed decodes the build tables
+whole on every run and streams the probe table in batches, decoding one while the GPU probes the other.
+
+```java
+PlanNode customers = PlanNode.scan("customer").filter(eq(col("c_mktsegment"), str("BUILDING")));
+PlanNode orders = PlanNode.scan("orders").filter(lt(col("o_orderdate"), date("1995-03-15")))
+        .join(customers, "o_custkey", "c_custkey");
+PlanNode q3 = PlanNode.scan("lineitem").filter(gt(col("l_shipdate"), date("1995-03-15")))
+        .join(orders, "l_orderkey", "o_orderkey")
+        .aggregate(List.of("l_orderkey", "o_orderdate", "o_shippriority"),
+                Agg.sum("revenue", mul(col("l_extendedprice"), sub(lit(1), col("l_discount")))))
+        .orderBy("-revenue", "o_orderdate").limit(10);
+```
 
 ```bash
 mvn -q package

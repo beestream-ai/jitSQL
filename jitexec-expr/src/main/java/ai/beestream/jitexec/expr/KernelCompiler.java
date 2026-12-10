@@ -28,7 +28,8 @@ import javax.tools.ToolProvider;
 import uk.ac.manchester.tornado.api.KernelContext;
 
 /**
- * Compiles generated kernel source in memory with the JDK compiler and loads it. Classes are
+ * Compiles generated kernel source in memory with the JDK compiler and loads it. With the system property
+ * {@code jitexec.dumpKernels} set to a directory, each source is also written there. Classes are
  * cached by source text, so the same query shape compiles once per JVM; TornadoVM then compiles
  * the bytecode for the device once per execution plan.
  */
@@ -44,6 +45,16 @@ public final class KernelCompiler {
     }
 
     private static Class<?> doCompile(String className, String source) {
+        String dump = System.getProperty("jitexec.dumpKernels");
+        if (dump != null) {
+            try {
+                java.nio.file.Path dir = java.nio.file.Path.of(dump);
+                java.nio.file.Files.createDirectories(dir);
+                java.nio.file.Files.writeString(dir.resolve(className.substring(className.lastIndexOf('.') + 1) + ".java"), source);
+            } catch (java.io.IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        }
         JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
         if (javac == null) {
             throw new IllegalStateException("jitexec needs a JDK with the jdk.compiler module to compile kernels");

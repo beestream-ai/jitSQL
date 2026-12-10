@@ -10,7 +10,14 @@ import static ai.beestream.jitexec.expr.Expr.between;
 import static ai.beestream.jitexec.expr.Expr.col;
 import static ai.beestream.jitexec.expr.Expr.date;
 import static ai.beestream.jitexec.expr.Expr.dec;
+import static ai.beestream.jitexec.expr.Expr.eq;
 import static ai.beestream.jitexec.expr.Expr.ge;
+import static ai.beestream.jitexec.expr.Expr.gt;
+import static ai.beestream.jitexec.expr.Expr.in;
+import static ai.beestream.jitexec.expr.Expr.ne;
+import static ai.beestream.jitexec.expr.Expr.or;
+import static ai.beestream.jitexec.expr.Expr.str;
+import static ai.beestream.jitexec.expr.Expr.when;
 import static ai.beestream.jitexec.expr.Expr.le;
 import static ai.beestream.jitexec.expr.Expr.lit;
 import static ai.beestream.jitexec.expr.Expr.lt;
@@ -81,11 +88,43 @@ public final class Tpch {
                 .aggregate(List.of(), Agg.sum("revenue", mul(col("l_extendedprice"), col("l_discount"))));
     }
 
+    /** Shipping priority: the ten unshipped orders of the BUILDING segment with the highest revenue. */
+    public static PlanNode q3() {
+        PlanNode customers = PlanNode.scan("customer").filter(eq(col("c_mktsegment"), str("BUILDING")));
+        PlanNode orders = PlanNode.scan("orders").filter(lt(col("o_orderdate"), date("1995-03-15")))
+                .join(customers, "o_custkey", "c_custkey");
+        return PlanNode.scan("lineitem")
+                .filter(gt(col("l_shipdate"), date("1995-03-15")))
+                .join(orders, "l_orderkey", "o_orderkey")
+                .aggregate(List.of("l_orderkey", "o_orderdate", "o_shippriority"),
+                        Agg.sum("revenue", mul(col("l_extendedprice"), sub(lit(1), col("l_discount")))))
+                .orderBy("-revenue", "o_orderdate")
+                .limit(10)
+                .select("l_orderkey", "revenue", "o_orderdate", "o_shippriority");
+    }
+
+    /** Shipping modes and order priority. */
+    public static PlanNode q12() {
+        Expr high = or(eq(col("o_orderpriority"), str("1-URGENT")), eq(col("o_orderpriority"), str("2-HIGH")));
+        Expr low = and(ne(col("o_orderpriority"), str("1-URGENT")), ne(col("o_orderpriority"), str("2-HIGH")));
+        return PlanNode.scan("lineitem")
+                .filter(and(in(col("l_shipmode"), str("MAIL"), str("SHIP")), lt(col("l_commitdate"), col("l_receiptdate")),
+                        lt(col("l_shipdate"), col("l_commitdate")), ge(col("l_receiptdate"), date("1994-01-01")),
+                        lt(col("l_receiptdate"), date("1995-01-01"))))
+                .join(PlanNode.scan("orders"), "l_orderkey", "o_orderkey")
+                .aggregate(List.of("l_shipmode"),
+                        Agg.sum("high_line_count", when(high, lit(1), lit(0))),
+                        Agg.sum("low_line_count", when(low, lit(1), lit(0))))
+                .orderBy("l_shipmode");
+    }
+
     public static PlanNode query(int q) {
         return switch (q) {
             case 1 -> q1();
+            case 3 -> q3();
             case 6 -> q6();
-            default -> throw new IllegalArgumentException("query " + q + " is not a plan yet (1 and 6 are)");
+            case 12 -> q12();
+            default -> throw new IllegalArgumentException("query " + q + " is not a plan yet (1, 3, 6 and 12 are)");
         };
     }
 }

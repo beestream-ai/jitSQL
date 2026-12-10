@@ -1,0 +1,220 @@
+package ai.beestream.jitexec.expr;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import ai.beestream.jitexec.columnar.Column;
+import ai.beestream.jitexec.columnar.WireType;
+
+/**
+ * The arrays a generated kernel reads, in parameter order ({@code c0, c1, ...}), and where it reads each:
+ * the scanned table's columns at the current row ({@code index} "row"), and columns a join brings in at the
+ * join's position in its build arrays ({@code index} "j<n>" for probe {@code n}). A joined column is loaded
+ * once per row into a local {@code v<i>}, after the row passes its own tests (see {@link #gate}).
+ *
+ * <p>A join is a {@link Probe}: its build side stored rows at index {@code key - lo} of arrays sized to the
+ * build key's range, and a row of the scanned table matches when its key is in that range and the build
+ * stored something there (the presence column at that index is not {@code absent}).
+ */
+public record Inputs(List<Column> columns, List<String> index, List<Probe> probes) {
+    /**
+     * A join probe: {@code key} names the probe-side key column (an input), {@code [lo, hi]} is the build key's
+     * range, and {@code presence} names the input whose value at the join index is {@code absent} where no build
+     * row has that key.
+     */
+    public record Probe(String key, long lo, long hi, String presence, long absent) {
+    }
+
+    public Inputs {
+        columns = List.copyOf(columns);
+        index = List.copyOf(index);
+        probes = List.copyOf(probes);
+        if (index.size() != columns.size()) {
+            throw new IllegalArgumentException(index.size() + " indexes for " + columns.size() + " columns");
+        }
+    }
+
+    /** Only the scanned table's columns, all read at the current row. */
+    public static Inputs rows(List<Column> columns) {
+        return new Inputs(columns, columns.stream().map(c -> "row").toList(), List.of());
+    }
+
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    public int indexOf(String name) {
+        for (int i = 0; i < columns.size(); i++) {
+            if (columns.get(i).name().equals(name)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    Column column(String name) {
+        int i = indexOf(name);
+        if (i < 0) {
+            throw new IllegalArgumentException("column " + name + " is not a kernel input");
+        }
+        return columns.get(i);
+    }
+
+    /** The source that reads {@code name}'s value for the current row: a table read, or a joined column's local. */
+    public String read(String name) {
+        int i = indexOf(name);
+        if (i < 0) {
+            throw new IllegalArgumentException("column " + name + " is not a kernel input");
+        }
+        return reads().get(i);
+    }
+
+    private List<String> reads() {
+        List<String> r = new ArrayList<>();
+        for (int i = 0; i < columns.size(); i++) {
+            r.add(index.get(i).equals("row") ? "c" + i + ".get(row)" : "v" + i);
+        }
+        return r;
+    }
+
+    /** True if {@code name} is read at the current row, not through a join. */
+    boolean local(String name) {
+        return index.get(indexOf(name)).equals("row");
+    }
+
+    /** The join index of probe {@code p}: its key's position in the build arrays. */
+    String joinIndex(Probe p) {
+        String k = read(p.key());
+        String off = p.lo() == 0 ? k : "(" + k + " - " + p.lo() + (column(p.key()).wire() == WireType.I64 ? "L" : "") + ")";
+        return column(p.key()).wire() == WireType.I64 ? "((int) " + off + ")" : off;
+    }
+
+    /** The test that probe {@code p}'s key falls in the build range, or null when its statistics say it always does. */
+    private String rangeGuard(Probe p) {
+        Column k = column(p.key());
+        List<String> terms = new ArrayList<>();
+        String key = read(p.key());
+        if (k.lo() < p.lo()) {
+            terms.add("(" + key + " >= " + p.lo() + (k.wire() == WireType.I64 ? "L" : "") + ")");
+        }
+        if (k.hi() > p.hi()) {
+            terms.add("(" + key + " <= " + p.hi() + (k.wire() == WireType.I64 ? "L" : "") + ")");
+        }
+        return terms.isEmpty() ? null : String.join(" && ", terms);
+    }
+
+    /**
+     * Nested tests a row must pass, opened by {@code open} (which ends inside the innermost block) and closed
+     * by {@code close}. {@code local} is the conjunction of the predicate's conjuncts that read only the current
+     * row: the generator may hoist reads out of it.
+     */
+    public record Gate(String local, String open, String close) {
+    }
+
+    /**
+     * The row tests: first the conjuncts of {@code predicate} that read only the current row; then, per join in
+     * order, its range test, its index and the loads of its columns, and its presence test; last the conjuncts
+     * that read joined columns. A row reads a build array only once its cheap tests pass, and each joined value
+     * once.
+     */
+    Gate gate(Codegen cg, Expr predicate) {
+        List<Expr> conj = new ArrayList<>();
+        if (predicate != null) {
+            flatten(predicate, conj);
+        }
+        List<String> local = new ArrayList<>();
+        List<String> later = new ArrayList<>();
+        for (Expr e : conj) {
+            if (Expr.columns(e).stream().allMatch(this::local)) {
+                local.add(cg.condition(e).src());
+            } else {
+                later.add(cg.condition(e).src());
+            }
+        }
+        String localCond = local.isEmpty() ? "true" : "(" + String.join(" && ", local) + ")";
+        StringBuilder open = new StringBuilder();
+        int depth = 0;
+        if (probes.isEmpty()) {
+            List<String> all = new ArrayList<>(local);
+            all.addAll(later);
+            open.append("if (").append(all.isEmpty() ? "true" : "(" + String.join(" && ", all) + ")").append(") {\n");
+            return new Gate(localCond, open.toString(), "}\n");
+        }
+        open.append("if (").append(localCond).append(") {\n");
+        depth++;
+        for (int n = 0; n < probes.size(); n++) {
+            Probe p = probes.get(n);
+            String range = rangeGuard(p);
+            if (range != null) {
+                open.append("if (").append(range).append(") {\n");
+                depth++;
+            }
+            open.append("int j").append(n).append(" = ").append(joinIndex(p)).append(";\n");
+            for (int i = 0; i < columns.size(); i++) {
+                if (index.get(i).equals("j" + n)) {
+                    open.append(columns.get(i).wire() == WireType.I64 ? "long" : "int").append(" v").append(i).append(" = c").append(i).append(".get(j").append(n).append(");\n");
+                }
+            }
+            List<String> terms = new ArrayList<>();
+            terms.add("(" + read(p.presence()) + " != " + p.absent() + ")");
+            if (n == probes.size() - 1) {
+                terms.addAll(later);
+            }
+            open.append("if (").append(String.join(" && ", terms)).append(") {\n");
+            depth++;
+        }
+        return new Gate(localCond, open.toString(), "}\n".repeat(depth));
+    }
+
+    private static void flatten(Expr e, List<Expr> out) {
+        if (e instanceof Expr.And a) {
+            flatten(a.left(), out);
+            flatten(a.right(), out);
+        } else {
+            out.add(e);
+        }
+    }
+
+    Codegen codegen() {
+        return Codegen.withReads(columns, reads());
+    }
+
+    /** Builds inputs: table columns first, then each probe's key, presence and payload columns. */
+    public static final class Builder {
+        private final List<Column> columns = new ArrayList<>();
+        private final List<String> index = new ArrayList<>();
+        private final List<Probe> probes = new ArrayList<>();
+
+        /** A column of the scanned table. */
+        public Builder row(Column c) {
+            columns.add(c);
+            index.add("row");
+            return this;
+        }
+
+        /**
+         * A join: {@code key} (already an input) indexes arrays of build range {@code [lo, hi]}; {@code presence}
+         * holds {@code absent} where there is no build row; {@code payload} are the build arrays' columns (the
+         * presence column among them, or first if it is a column of its own).
+         */
+        public Builder probe(String key, long lo, long hi, Column presence, long absent, List<Column> payload) {
+            new Inputs(columns, index, probes).column(key);
+            Probe p = new Probe(key, lo, hi, presence.name(), absent);
+            String idx = "j" + probes.size();
+            if (!payload.contains(presence)) {
+                columns.add(presence);
+                index.add(idx);
+            }
+            for (Column c : payload) {
+                columns.add(c);
+                index.add(idx);
+            }
+            probes.add(p);
+            return this;
+        }
+
+        public Inputs build() {
+            return new Inputs(columns, index, probes);
+        }
+    }
+}

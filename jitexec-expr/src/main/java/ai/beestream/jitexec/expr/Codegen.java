@@ -20,8 +20,9 @@ import ai.beestream.jitexec.columnar.SqlType;
  * 64-bit range is refused, so a kernel never overflows silently. Dates compare as days. A string column
  * compares to string literals through its dictionary codes.
  *
- * <p>Column {@code i} of the list passed in is the kernel parameter {@code c<i>}; row values are read as
- * {@code c<i>.get(row)}.
+ * <p>Column {@code i} of the list passed in is the kernel parameter {@code c<i>}; its values are read as
+ * {@code c<i>.get(<index i>)}: {@code row} for the scanned table's own columns, a key-indexed position for
+ * columns a join brings in.
  */
 public final class Codegen {
     public enum Kind {
@@ -73,13 +74,33 @@ public final class Codegen {
     static final BigInteger LONG_MIN = BigInteger.valueOf(Long.MIN_VALUE);
 
     private final Map<String, Column> columns = new HashMap<>();
-    private final Map<String, String> vars = new HashMap<>();
+    private final Map<String, String> reads = new HashMap<>();
 
     public Codegen(List<Column> cols) {
+        this(cols, null);
+    }
+
+    /** Column {@code i}'s value is the source {@code reads.get(i)}. */
+    public static Codegen withReads(List<Column> cols, List<String> reads) {
+        Codegen cg = new Codegen(List.of());
         for (int i = 0; i < cols.size(); i++) {
             Column c = cols.get(i);
-            columns.put(c.name(), c);
-            vars.put(c.name(), "c" + i);
+            if (cg.columns.put(c.name(), c) != null) {
+                throw new IllegalArgumentException("column " + c.name() + " appears twice");
+            }
+            cg.reads.put(c.name(), reads.get(i));
+        }
+        return cg;
+    }
+
+    /** Column {@code i} is read at index expression {@code index.get(i)} ({@code row} where {@code index} is null). */
+    public Codegen(List<Column> cols, List<String> index) {
+        for (int i = 0; i < cols.size(); i++) {
+            Column c = cols.get(i);
+            if (columns.put(c.name(), c) != null) {
+                throw new IllegalArgumentException("column " + c.name() + " appears twice");
+            }
+            reads.put(c.name(), "c" + i + ".get(" + (index == null ? "row" : index.get(i)) + ")");
         }
     }
 
@@ -138,7 +159,7 @@ public final class Codegen {
         if (c == null) {
             throw new IllegalArgumentException("column " + name + " is not an input of this kernel");
         }
-        String read = vars.get(name) + ".get(row)";
+        String read = reads.get(name);
         BigInteger lo = BigInteger.valueOf(c.lo());
         BigInteger hi = BigInteger.valueOf(c.hi());
         boolean wide = c.wire() == ai.beestream.jitexec.columnar.WireType.I64;

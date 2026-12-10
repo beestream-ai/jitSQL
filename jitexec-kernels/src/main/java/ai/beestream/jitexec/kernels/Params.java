@@ -17,6 +17,10 @@ public final class Params {
     public static final int CHUNKS = 4;
     /** Threads of a grid-stride kernel. */
     public static final int GRID = 5;
+    /** Elements a fill kernel sets. */
+    public static final int FILL_N = 6;
+    /** Value a fill kernel sets them to. */
+    public static final int FILL_VALUE = 7;
     public static final int SIZE = 8;
 
     private Params() {

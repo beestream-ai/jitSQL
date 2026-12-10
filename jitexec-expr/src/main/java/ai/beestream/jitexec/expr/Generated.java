@@ -1,0 +1,78 @@
+package ai.beestream.jitexec.expr;
+
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.List;
+
+import uk.ac.manchester.tornado.api.KernelContext;
+import uk.ac.manchester.tornado.api.TaskGraph;
+
+/**
+ * A generated kernel class: one static kernel method, plus a static {@code add(TaskGraph, String,
+ * KernelContext, Object[])} that adds it as a task over its arguments. The class is named after a hash of its
+ * source and compiled on first use.
+ */
+public final class Generated {
+    public final String className;
+    public final String source;
+    /** Java array class names of the kernel's parameters after the {@code KernelContext}. */
+    public final List<String> params;
+    private Method add;
+
+    /** {@code body} is the kernel method's body; its parameters are {@code ctx} then {@code names} of {@code types}. */
+    Generated(String prefix, String method, List<String> types, List<String> names, String body) {
+        this.params = List.copyOf(types);
+        StringBuilder decl = new StringBuilder("KernelContext ctx");
+        StringBuilder casts = new StringBuilder("ctx");
+        for (int i = 0; i < types.size(); i++) {
+            decl.append(", ").append(types.get(i)).append(' ').append(names.get(i));
+            casts.append(", (").append(types.get(i)).append(") a[").append(i).append(']');
+        }
+        String placeholder = "__CLASS__";
+        String src = "package " + AggregateKernel.PACKAGE + ";\n\n"
+                + "import uk.ac.manchester.tornado.api.KernelContext;\n"
+                + "import uk.ac.manchester.tornado.api.TaskGraph;\n"
+                + "import uk.ac.manchester.tornado.api.types.arrays.*;\n\n"
+                + "public final class " + placeholder + " {\n"
+                + "    public static void " + method + "(" + decl + ") {\n"
+                + body
+                + "    }\n\n"
+                + "    public static void add(TaskGraph g, String name, KernelContext ctx, Object[] a) {\n"
+                + "        g.task(name, " + placeholder + "::" + method + ", " + casts + ");\n"
+                + "    }\n"
+                + "}\n";
+        this.className = prefix + hash(src);
+        this.source = src.replace(placeholder, className);
+    }
+
+    static String hash(String s) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-1").digest(s.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(d, 0, 8);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Compiles the class if needed and adds the kernel to {@code g} as task {@code name} over {@code args}. */
+    public void addTo(TaskGraph g, String name, KernelContext ctx, Object... args) {
+        if (args.length != params.size()) {
+            throw new IllegalArgumentException(args.length + " arguments for " + params.size() + " parameters");
+        }
+        try {
+            if (add == null) {
+                Class<?> k = KernelCompiler.compile(AggregateKernel.PACKAGE + "." + className, source);
+                add = k.getMethod("add", TaskGraph.class, String.class, KernelContext.class, Object[].class);
+            }
+            add.invoke(null, g, name, ctx, args);
+        } catch (NoSuchMethodException | IllegalAccessException e) {
+            throw new IllegalStateException(e);
+        } catch (InvocationTargetException e) {
+            throw new IllegalStateException(e.getCause());
+        }
+    }
+}

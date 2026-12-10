@@ -29,7 +29,10 @@ final class AggregatePlan {
     /** Per aggregate: the slot within its group holding its sum (0: the count). */
     private final int[] slotOf;
 
-    private AggregatePlan(ParquetTable table, List<Column> columns, AggregateKernel kernel, List<Agg> aggs, List<String> groupBy, List<String> sortBy,
+    /** Rows kept after sorting, or -1 for all. */
+    int limit = -1;
+
+    AggregatePlan(ParquetTable table, List<Column> columns, AggregateKernel kernel, List<Agg> aggs, List<String> groupBy, List<String> sortBy,
             int[] slotOf) {
         this.table = table;
         this.columns = columns;
@@ -40,8 +43,36 @@ final class AggregatePlan {
         this.slotOf = slotOf;
     }
 
+    /** The distinct sum inputs of {@code aggs}, and per aggregate its slot in a group (0: the count). */
+    record Sums(List<Expr> sums, int[] slotOf) {
+    }
+
+    static Sums sums(List<Agg> aggs) {
+        List<Expr> sums = new ArrayList<>();
+        int[] slotOf = new int[aggs.size()];
+        for (int i = 0; i < aggs.size(); i++) {
+            Agg g = aggs.get(i);
+            if (g.func() == Agg.Func.COUNT) {
+                slotOf[i] = 0;
+                continue;
+            }
+            int k = sums.indexOf(g.arg());
+            if (k < 0) {
+                sums.add(g.arg());
+                k = sums.size() - 1;
+            }
+            slotOf[i] = 1 + k;
+        }
+        return new Sums(sums, slotOf);
+    }
+
     static AggregatePlan of(PlanNode plan, Engine engine) {
         PlanNode n = plan;
+        int limit = -1;
+        if (n instanceof PlanNode.Limit l) {
+            limit = l.n();
+            n = l.input();
+        }
         List<String> sortBy = List.of();
         if (n instanceof PlanNode.Sort s) {
             sortBy = s.by();
@@ -61,21 +92,9 @@ final class AggregatePlan {
         }
         ParquetTable table = engine.table(scan.table());
 
-        List<Expr> sums = new ArrayList<>();
-        int[] slotOf = new int[a.aggs().size()];
-        for (int i = 0; i < a.aggs().size(); i++) {
-            Agg g = a.aggs().get(i);
-            if (g.func() == Agg.Func.COUNT) {
-                slotOf[i] = 0;
-                continue;
-            }
-            int k = sums.indexOf(g.arg());
-            if (k < 0) {
-                sums.add(g.arg());
-                k = sums.size() - 1;
-            }
-            slotOf[i] = 1 + k;
-        }
+        Sums sm = sums(a.aggs());
+        List<Expr> sums = sm.sums();
+        int[] slotOf = sm.slotOf();
         Set<String> names = new LinkedHashSet<>(a.groupBy());
         if (predicate != null) {
             names.addAll(Expr.columns(predicate));
@@ -84,7 +103,9 @@ final class AggregatePlan {
         List<Column> columns = names.stream().map(table::column).toList();
         List<Column> keys = a.groupBy().stream().map(table::column).toList();
         AggregateKernel kernel = AggregateKernel.generate(new AggregateKernel.Spec(columns, predicate, keys, sums));
-        return new AggregatePlan(table, columns, kernel, a.aggs(), a.groupBy(), sortBy, slotOf);
+        AggregatePlan ap = new AggregatePlan(table, columns, kernel, a.aggs(), a.groupBy(), sortBy, slotOf);
+        ap.limit = limit;
+        return ap;
     }
 
     List<String> outputColumns() {
@@ -106,7 +127,7 @@ final class AggregatePlan {
             long[] keys = kernel.keyValues(g);
             for (int k = 0; k < keys.length; k++) {
                 Column c = kernel.spec.keys().get(k);
-                row[k] = c.type().kind() == SqlType.Kind.STRING ? c.dictionary().value((int) keys[k]) : (Object) keys[k];
+                row[k] = value(c, keys[k]);
             }
             for (int i = 0; i < aggs.size(); i++) {
                 Agg agg = aggs.get(i);
@@ -125,6 +146,20 @@ final class AggregatePlan {
             rows.add(row);
         }
         List<String> cols = outputColumns();
+        return new Result(cols, sortAndLimit(rows, cols, sortBy, limit));
+    }
+
+    /** The SQL value of a device value of column {@code c}. */
+    static Object value(Column c, long v) {
+        return switch (c.type().kind()) {
+            case STRING -> c.dictionary().value((int) v);
+            case DATE -> java.time.LocalDate.ofEpochDay(v);
+            case DECIMAL -> c.type().scale() == 0 ? (Object) v : BigDecimal.valueOf(v, c.type().scale());
+            case INTEGER -> v;
+        };
+    }
+
+    static List<Object[]> sortAndLimit(List<Object[]> rows, List<String> cols, List<String> sortBy, int limit) {
         if (!sortBy.isEmpty()) {
             Comparator<Object[]> cmp = null;
             for (String s : sortBy) {
@@ -141,7 +176,7 @@ final class AggregatePlan {
             }
             rows.sort(cmp);
         }
-        return new Result(cols, rows);
+        return limit >= 0 && rows.size() > limit ? new ArrayList<>(rows.subList(0, limit)) : rows;
     }
 
     @SuppressWarnings("unchecked")

@@ -34,18 +34,28 @@ public final class AggregateKernel {
         REGISTERS, SHARED, GLOBAL
     }
 
+    /** Slots a kernel keeps in registers, branching on the group. */
+    public static final int MAX_REGISTER_SLOTS = 16;
     /** Slots a kernel keeps in local memory: 48 slots of 128 threads use 48 KB. */
     public static final int MAX_SHARED_SLOTS = 48;
     static final int SHARED_LOCAL = 128;
     static final int DEFAULT_LOCAL = 256;
     static final String PACKAGE = "ai.beestream.jitexec.gen";
 
-    /** What to generate: input columns (kernel parameters in this order), filter, group keys and sum inputs. */
-    public record Spec(List<Column> columns, Expr predicate, List<Column> keys, List<Expr> sums) {
+    /** What to generate: inputs (kernel parameters in this order), filter, group keys and sum inputs. */
+    public record Spec(Inputs inputs, Expr predicate, List<Column> keys, List<Expr> sums) {
         public Spec {
-            columns = List.copyOf(columns);
             keys = List.copyOf(keys);
             sums = List.copyOf(sums);
+        }
+
+        /** Over the scanned table's columns only. */
+        public Spec(List<Column> columns, Expr predicate, List<Column> keys, List<Expr> sums) {
+            this(Inputs.rows(columns), predicate, keys, sums);
+        }
+
+        public List<Column> columns() {
+            return inputs.columns();
         }
     }
 
@@ -62,6 +72,11 @@ public final class AggregateKernel {
     /** Per key: its lowest value and its number of values; group = horner over (value - lo). */
     public final long[] keyLo;
     public final int[] keyCard;
+    /**
+     * Per key, the values the filter allows when it restricts the key to a list ({@code key IN (...)} or
+     * {@code key = ...} at the top level), else null: the key's group index is then its position in the list.
+     */
+    public final long[][] keyDomain;
     /** Decimal scale of each sum. */
     public final int[] sumScales;
     /** Rows whose sums still fit 64 bits whatever their values: bounds the rows one partial or chunk may add. */
@@ -89,14 +104,17 @@ public final class AggregateKernel {
 
     private AggregateKernel(Spec spec) {
         this.spec = spec;
-        Codegen cg = new Codegen(spec.columns());
-        String pred = spec.predicate() == null ? "true" : cg.condition(spec.predicate()).src();
+        Codegen cg = spec.inputs().codegen();
+        Inputs.Gate gate = spec.inputs().gate(cg, spec.predicate());
+        String pred = gate.local();
+        String open = gate.open();
         List<Codegen.Code> sums = new ArrayList<>();
         for (Expr e : spec.sums()) {
             sums.add(cg.number(e));
         }
         keyLo = new long[spec.keys().size()];
         keyCard = new int[spec.keys().size()];
+        keyDomain = new long[spec.keys().size()][];
         long g = 1;
         StringBuilder gid = new StringBuilder();
         for (int k = 0; k < spec.keys().size(); k++) {
@@ -106,12 +124,21 @@ public final class AggregateKernel {
             }
             keyLo[k] = c.lo();
             keyCard[k] = Math.toIntExact(c.hi() - c.lo() + 1);
-            g *= keyCard[k];
-            int idx = spec.columns().indexOf(c);
-            if (idx < 0) {
-                throw new IllegalArgumentException("group key " + c.name() + " is not an input column");
+            keyDomain[k] = domain(cg, c, spec.predicate());
+            String v;
+            if (keyDomain[k] != null) {
+                long[] d = keyDomain[k];
+                keyCard[k] = d.length;
+                String read = spec.inputs().read(c.name());
+                StringBuilder t = new StringBuilder(String.valueOf(d.length - 1));
+                for (int i = d.length - 2; i >= 0; i--) {
+                    t = new StringBuilder("(" + read + " == " + d[i] + " ? " + i + " : " + t + ")");
+                }
+                v = "(" + t + ")";
+            } else {
+                v = "(" + spec.inputs().read(c.name()) + (c.lo() == 0 ? "" : " - " + c.lo()) + ")";
             }
-            String v = "(c" + idx + ".get(row)" + (c.lo() == 0 ? "" : " - " + c.lo()) + ")";
+            g *= keyCard[k];
             gid = k == 0 ? new StringBuilder(v) : new StringBuilder("(" + gid + " * " + keyCard[k] + " + " + v + ")");
         }
         if (g > (1 << 20)) {
@@ -129,7 +156,7 @@ public final class AggregateKernel {
         if (safeRows < 1) {
             throw new ArithmeticException("a single value may overflow 64 bits");
         }
-        variant = groups == 1 ? Variant.REGISTERS : slots <= MAX_SHARED_SLOTS ? Variant.SHARED : Variant.GLOBAL;
+        variant = slots <= MAX_REGISTER_SLOTS ? Variant.REGISTERS : slots <= MAX_SHARED_SLOTS ? Variant.SHARED : Variant.GLOBAL;
         local = variant == Variant.SHARED ? SHARED_LOCAL : DEFAULT_LOCAL;
         // A column the filter reads more than once is loaded once per row, before the filter.
         StringBuilder loads = new StringBuilder();
@@ -139,6 +166,7 @@ public final class AggregateKernel {
                 String v = "r" + i;
                 loads.append(spec.columns().get(i).wire() == ai.beestream.jitexec.columnar.WireType.I64 ? "long " : "int ").append(v).append(" = ").append(read).append(";\n");
                 pred = pred.replace(read, v);
+                open = open.replace(read, v);
                 gid = new StringBuilder(gid.toString().replace(read, v));
                 for (int k = 0; k < sums.size(); k++) {
                     Codegen.Code c = sums.get(k);
@@ -147,7 +175,7 @@ public final class AggregateKernel {
             }
         }
         this.loads = loads.toString();
-        String body = body(pred, gid.toString(), sums);
+        String body = body(open, gate.close(), gid.toString(), sums);
         String placeholder = "__CLASS__";
         String src = source(placeholder, body);
         className = "Agg" + hash(src);
@@ -159,7 +187,7 @@ public final class AggregateKernel {
         return new AggregateKernel(spec);
     }
 
-    private String body(String pred, String gid, List<Codegen.Code> sums) {
+    private String body(String open, String close, String gid, List<Codegen.Code> sums) {
         String rowsP = "p.get(" + Params.ROWS + ")";
         String threadsP = "p.get(" + Params.THREADS + ")";
         StringBuilder b = new StringBuilder();
@@ -169,18 +197,32 @@ public final class AggregateKernel {
                 b.append("        int threads = ").append(threadsP).append(";\n");
                 b.append("        if (t < threads) {\n");
                 b.append("            int rows = ").append(rowsP).append(";\n");
-                for (int s = 0; s < width; s++) {
+                for (int s = 0; s < slots; s++) {
                     b.append("            long a").append(s).append(" = 0L;\n");
                 }
                 b.append("            for (int row = t; row < rows; row += threads) {\n");
                 b.append(loadsAt("                "));
-                b.append("                if (").append(pred).append(") {\n");
-                b.append("                    a0 += 1L;\n");
-                for (int s = 1; s < width; s++) {
-                    b.append("                    a").append(s).append(" += ").append(sums.get(s - 1).src()).append(";\n");
+                b.append(open);
+                if (groups > 1) {
+                    b.append("                    int g = ").append(gid).append(";\n");
                 }
-                b.append("                }\n            }\n");
-                for (int s = 0; s < width; s++) {
+                for (int grp = 0; grp < groups; grp++) {
+                    String ind = "                    ";
+                    if (groups > 1) {
+                        b.append(ind).append(grp == 0 ? "" : "} else ").append(grp == groups - 1 ? "{\n" : "if (g == " + grp + ") {\n");
+                        ind += "    ";
+                    }
+                    int o = grp * width;
+                    b.append(ind).append("a").append(o).append(" += 1L;\n");
+                    for (int s = 1; s < width; s++) {
+                        b.append(ind).append("a").append(o + s).append(" += ").append(sums.get(s - 1).asLong()).append(";\n");
+                    }
+                }
+                if (groups > 1) {
+                    b.append("                    }\n");
+                }
+                b.append(close).append("            }\n");
+                for (int s = 0; s < slots; s++) {
                     b.append("            lp.set(").append(s == 0 ? "" : s + " * threads + ").append("t, a").append(s).append(");\n");
                 }
                 b.append("        }\n");
@@ -197,13 +239,13 @@ public final class AggregateKernel {
                 b.append("            int rows = ").append(rowsP).append(";\n");
                 b.append("            for (int row = t; row < rows; row += threads) {\n");
                 b.append(loadsAt("                "));
-                b.append("                if (").append(pred).append(") {\n");
+                b.append(open);
                 b.append("                    int b = ").append(gid).append(" * ").append(width * l).append(" + lid;\n");
                 b.append("                    acc[b] += 1L;\n");
                 for (int s = 1; s < width; s++) {
                     b.append("                    acc[b + ").append(s * l).append("] += ").append(sums.get(s - 1).src()).append(";\n");
                 }
-                b.append("                }\n            }\n");
+                b.append(close).append("            }\n");
                 b.append("            for (int s = 0; s < ").append(slots).append("; s++) {\n");
                 b.append("                lp.set(s * threads + t, acc[s * ").append(l).append(" + lid]);\n            }\n");
                 b.append("        }\n");
@@ -217,14 +259,14 @@ public final class AggregateKernel {
                 b.append("                lp.set(s * threads + t, 0L);\n            }\n");
                 b.append("            for (int row = t; row < rows; row += threads) {\n");
                 b.append(loadsAt("                "));
-                b.append("                if (").append(pred).append(") {\n");
+                b.append(open);
                 b.append("                    int b = ").append(gid).append(" * ").append(width).append(" * threads + t;\n");
                 b.append("                    lp.set(b, lp.get(b) + 1L);\n");
                 for (int s = 1; s < width; s++) {
                     String i = "b + " + s + " * threads";
                     b.append("                    lp.set(").append(i).append(", lp.get(").append(i).append(") + ").append(sums.get(s - 1).src()).append(");\n");
                 }
-                b.append("                }\n            }\n");
+                b.append(close).append("            }\n");
                 b.append("        }\n");
             }
         }
@@ -285,9 +327,60 @@ public final class AggregateKernel {
         long[] v = new long[keyCard.length];
         int g = group;
         for (int k = keyCard.length - 1; k >= 0; k--) {
-            v[k] = keyLo[k] + g % keyCard[k];
+            int i = g % keyCard[k];
+            v[k] = keyDomain[k] != null ? keyDomain[k][i] : keyLo[k] + i;
             g /= keyCard[k];
         }
         return v;
+    }
+
+    /** The values a top-level {@code IN} or {@code =} conjunct of {@code predicate} restricts key {@code c} to, or null. */
+    private static long[] domain(Codegen cg, Column c, Expr predicate) {
+        List<Expr> conj = new ArrayList<>();
+        flatten(predicate, conj);
+        for (Expr e : conj) {
+            List<Expr> lits = null;
+            if (e instanceof Expr.In in && in.value() instanceof Expr.Col col && col.name().equals(c.name())) {
+                lits = in.list();
+            } else if (e instanceof Expr.Cmp cmp && cmp.op().equals("==") && cmp.left() instanceof Expr.Col col && col.name().equals(c.name())) {
+                lits = List.of(cmp.right());
+            }
+            if (lits == null) {
+                continue;
+            }
+            java.util.TreeSet<Long> vals = new java.util.TreeSet<>();
+            for (Expr l : lits) {
+                Codegen.Code code = cg.gen(l);
+                long v;
+                if (code.kind() == Codegen.Kind.TEXT && c.dictionary() != null) {
+                    v = c.dictionary().codeOf(code.text());
+                    if (v < 0) {
+                        continue;
+                    }
+                } else if (code.kind() == Codegen.Kind.NUM && c.type().scale() == code.scale() && code.lo().equals(code.hi())) {
+                    v = code.lo().longValueExact();
+                } else {
+                    return null;
+                }
+                vals.add(v);
+            }
+            if (vals.isEmpty()) {
+                return new long[] { -1 };
+            }
+            return vals.stream().mapToLong(Long::longValue).toArray();
+        }
+        return null;
+    }
+
+    private static void flatten(Expr e, List<Expr> out) {
+        if (e == null) {
+            return;
+        }
+        if (e instanceof Expr.And a) {
+            flatten(a.left(), out);
+            flatten(a.right(), out);
+        } else {
+            out.add(e);
+        }
     }
 }

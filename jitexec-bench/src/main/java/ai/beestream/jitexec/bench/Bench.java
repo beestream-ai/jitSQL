@@ -100,8 +100,8 @@ public final class Bench {
                 return "columns " + got.length + " vs " + want.length;
             }
             for (int k = 0; k < got.length; k++) {
-                if (got[k] instanceof String s) {
-                    if (!s.equals(want[k])) {
+                if (!(got[k] instanceof Number)) {
+                    if (!String.valueOf(got[k]).equals(want[k])) {
                         bad++;
                     }
                     continue;
