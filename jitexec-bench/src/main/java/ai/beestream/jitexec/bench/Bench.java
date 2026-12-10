@@ -20,7 +20,7 @@ import ai.beestream.jitexec.runtime.Result;
  * Runs TPC-H plans and checks every answer.
  *
  * <pre>
- *   Bench --data DIR --query 1|6 [--mode resident|streamed] [--runs 9] [--warmup 1] [--sf N] [--answers DIR]
+ *   Bench --data DIR --query 1|3|6|12 [--mode resident|streamed|device] [--batch-files 16] [--plans 3] [--runs 9] [--warmup 1] [--sf N] [--answers DIR]
  *         [--out FILE] [--device 0:0] [--threads N] [--batch-rows N] [--rows-per-thread N] [--cuda-graph true|false]
  *         [--profile]
  * </pre>
@@ -51,7 +51,9 @@ public final class Bench {
                 .withBatchRows(Integer.parseInt(a.getOrDefault("batch-rows", String.valueOf(1 << 24))))
                 .withRowsPerThread(Integer.parseInt(a.getOrDefault("rows-per-thread", "0")))
                 .withCudaGraph(Boolean.parseBoolean(a.getOrDefault("cuda-graph", String.valueOf(mode == Engine.Mode.RESIDENT))))
-                .withProfile(a.containsKey("profile"));
+                .withProfile(a.containsKey("profile"))
+                .withBatchFiles(Integer.parseInt(a.getOrDefault("batch-files", "16")))
+                .withPlans(Integer.parseInt(a.getOrDefault("plans", "3")));
         Path answer = a.containsKey("answers") ? Path.of(a.get("answers"), String.format(Locale.ROOT, "q%02d.csv", query)) : null;
         Path out = a.containsKey("out") ? Path.of(a.get("out")) : null;
 

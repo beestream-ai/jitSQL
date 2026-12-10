@@ -1,0 +1,270 @@
+package ai.beestream.jitexec.runtime;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
+
+import ai.beestream.jitexec.columnar.Column;
+import ai.beestream.jitexec.columnar.SqlType;
+import ai.beestream.jitexec.expr.Generated;
+import ai.beestream.jitexec.parquet.ParquetTable;
+import uk.ac.manchester.tornado.api.GridScheduler;
+import uk.ac.manchester.tornado.api.KernelContext;
+import uk.ac.manchester.tornado.api.TaskGraph;
+import uk.ac.manchester.tornado.api.enums.DataTransferMode;
+import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
+import uk.ac.manchester.tornado.api.types.arrays.DoubleArray;
+import uk.ac.manchester.tornado.api.types.arrays.IntArray;
+import uk.ac.manchester.tornado.api.types.arrays.LongArray;
+import uk.ac.manchester.tornado.cudf.Cudf;
+import uk.ac.manchester.tornado.cudf.enums.CudfType;
+
+/**
+ * Decodes Parquet on the GPU: adds to a task graph a libcudf read of a batch of files into staging arrays, then
+ * generated kernels that narrow each staging column into the column's device array, in the same wire width and
+ * with the same checks as the host decoder:
+ * <ul>
+ * <li>integers and dates within the column's range;</li>
+ * <li>decimals (stored as doubles) exact at the column's scale and within its range;</li>
+ * <li>strings matched against the column's frozen dictionary and stored as its codes.</li>
+ * </ul>
+ * A value that fails sets a flag that {@link #check()} turns into an error on the host after the batch. Rows land
+ * at {@code dst[offset + row]}, so a whole table can be read batch by batch into one array.
+ */
+final class DeviceReader {
+    static final int LOCAL = 256;
+    /** Threads of every narrowing kernel; each strides over the batch's rows. */
+    static final int GRID = 1 << 20;
+    /** Dictionaries matched on the device are short lists of literals. */
+    static final int MAX_DICTIONARY = 64;
+
+    // rp: per-execution parameters.
+    static final int ROWS = 0, OFFSET = 1, THREADS = 2, RP_SIZE = 4;
+
+    final ParquetTable table;
+    final List<Column> columns;
+    /** Most rows of one batch. */
+    final int stride;
+    final StringBuilder paths = new StringBuilder(1 << 16);
+    final long[] rowsHolder = new long[1];
+    final IntArray rp = new IntArray(RP_SIZE);
+    final IntArray bad = new IntArray(1);
+
+    DeviceReader(ParquetTable table, List<Column> columns, int stride) {
+        this.table = table;
+        this.columns = List.copyOf(columns);
+        this.stride = stride;
+        if (!Cudf.isColumnsAvailable() || !Cudf.isStringColumnsAvailable()) {
+            throw new UnsupportedOperationException("device mode needs libcudf: TornadoVM's cudf library could not be loaded");
+        }
+    }
+
+    /** The batches of at most {@code batchFiles} files of {@code table}. */
+    static List<List<ParquetTable.FileRows>> batches(ParquetTable table, int batchFiles) {
+        List<ParquetTable.FileRows> files = table.files();
+        List<List<ParquetTable.FileRows>> out = new ArrayList<>();
+        for (int i = 0; i < files.size(); i += batchFiles) {
+            out.add(files.subList(i, Math.min(files.size(), i + batchFiles)));
+        }
+        return out;
+    }
+
+    static int maxRows(List<List<ParquetTable.FileRows>> batches) {
+        long m = 1;
+        for (List<ParquetTable.FileRows> b : batches) {
+            m = Math.max(m, b.stream().mapToLong(ParquetTable.FileRows::rows).sum());
+        }
+        return Math.toIntExact(m);
+    }
+
+    /**
+     * Appends the read and the narrowing of every column to {@code g}, writing column {@code c} into
+     * {@code targets.get(c.name())}. The caller declares the targets' transfers.
+     */
+    void addTo(TaskGraph g, String graph, GridScheduler gs, String prefix, Map<String, Object> targets) {
+        List<Integer> numCols = new ArrayList<>();
+        List<CudfType> numTypes = new ArrayList<>();
+        List<Integer> strCols = new ArrayList<>();
+        int[] slot = new int[columns.size()];
+        int nInt = 0;
+        int nLong = 0;
+        int nDbl = 0;
+        int maxChars = 1;
+        for (int i = 0; i < columns.size(); i++) {
+            Column c = columns.get(i);
+            PrimitiveTypeName p = table.physical(c.name());
+            if (c.type().kind() == SqlType.Kind.STRING) {
+                if (c.dictionary().size() > MAX_DICTIONARY) {
+                    throw new UnsupportedOperationException(c.name() + " has " + c.dictionary().size() + " distinct values; device mode matches at most "
+                            + MAX_DICTIONARY);
+                }
+                for (int k = 0; k < c.dictionary().size(); k++) {
+                    maxChars = Math.max(maxChars, c.dictionary().value(k).getBytes(StandardCharsets.UTF_8).length);
+                }
+                slot[i] = strCols.size();
+                strCols.add(table.fieldIndex(c.name()));
+                continue;
+            }
+            numCols.add(table.fieldIndex(c.name()));
+            switch (p) {
+                case INT32 -> {
+                    slot[i] = nInt++;
+                    numTypes.add(CudfType.INT32);
+                }
+                case INT64 -> {
+                    slot[i] = nLong++;
+                    numTypes.add(CudfType.INT64);
+                }
+                case DOUBLE -> {
+                    slot[i] = nDbl++;
+                    numTypes.add(CudfType.FLOAT64);
+                }
+                default -> throw new UnsupportedOperationException(c.name() + ": device mode reads INT32, INT64 and DOUBLE columns, not " + p);
+            }
+        }
+        IntArray ints = new IntArray(Math.max(1, nInt) * stride);
+        LongArray longs = new LongArray(Math.max(1L, nLong) * stride);
+        DoubleArray doubles = new DoubleArray(Math.max(1L, nDbl) * stride);
+        ByteArray valid = new ByteArray(Math.max(1L, (long) Math.max(numCols.size(), strCols.size())) * stride);
+        IntArray offsets = new IntArray(Math.max(1, strCols.size()) * (stride + 1));
+        long charsStride = (long) maxChars * stride;
+        if (strCols.size() * charsStride > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(table.def().name() + ": string staging of " + strCols.size() * charsStride + " bytes; use fewer files a batch");
+        }
+        ByteArray chars = new ByteArray(Math.max(1L, strCols.size() * charsStride));
+        rp.set(THREADS, GRID);
+        g.transferToDevice(DataTransferMode.EVERY_EXECUTION, rp, bad);
+        g.transferToDevice(DataTransferMode.FIRST_EXECUTION, ints, longs, doubles, valid, offsets, chars);
+        if (!numCols.isEmpty()) {
+            g.libraryTask(prefix + "read", Cudf::readParquetColumns, paths, 0, 0, numCols.stream().mapToInt(Integer::intValue).toArray(),
+                    numTypes.toArray(CudfType[]::new), rowsHolder, stride, ints, longs, doubles, valid, false);
+        }
+        if (!strCols.isEmpty()) {
+            g.libraryTask(prefix + "strings", Cudf::readParquetStringColumns, paths, strCols.stream().mapToInt(Integer::intValue).toArray(), rowsHolder,
+                    stride, offsets, chars, charsStride, valid, 0);
+        }
+        KernelContext ctx = new KernelContext();
+        for (int i = 0; i < columns.size(); i++) {
+            Column c = columns.get(i);
+            Object dst = targets.get(c.name());
+            if (dst == null) {
+                throw new IllegalArgumentException("no target array for " + c.name());
+            }
+            String task = prefix + "n" + i;
+            if (c.type().kind() == SqlType.Kind.STRING) {
+                narrowString(c, slot[i], charsStride, i + 1).addTo(g, task, ctx, offsets, chars, dst, rp, bad);
+            } else {
+                PrimitiveTypeName p = table.physical(c.name());
+                Object src = p == PrimitiveTypeName.INT32 ? ints : p == PrimitiveTypeName.INT64 ? longs : doubles;
+                narrowNumber(c, p, (long) slot[i] * stride, i + 1).addTo(g, task, ctx, src, dst, rp, bad);
+            }
+            ResidentJoin.grid(gs, graph + "." + task, GRID, LOCAL);
+        }
+        g.transferToHost(DataTransferMode.EVERY_EXECUTION, bad);
+    }
+
+    private static String head() {
+        return "        int id = ctx.globalIdx;\n"
+                + "        int threads = rp.get(" + THREADS + ");\n"
+                + "        if (id < threads) {\n"
+                + "            int rows = rp.get(" + ROWS + ");\n"
+                + "            int off = rp.get(" + OFFSET + ");\n"
+                + "            for (int row = id; row < rows; row += threads) {\n";
+    }
+
+    private static final String TAIL = "            }\n        }\n";
+
+    private static String cast(Column c) {
+        return switch (c.wire()) {
+            case I8 -> "(byte) ";
+            case I16 -> "(short) ";
+            case I32 -> "(int) ";
+            case I64 -> "";
+        };
+    }
+
+    /** Column {@code c} from staging at {@code base}: range-checked integers, or doubles made exact at the column's scale. */
+    private static Generated narrowNumber(Column c, PrimitiveTypeName p, long base, int code) {
+        String src = switch (p) {
+            case INT32 -> "IntArray";
+            case INT64 -> "LongArray";
+            default -> "DoubleArray";
+        };
+        String body;
+        String check = "if (x < " + c.lo() + "L || x > " + c.hi() + "L) {\n                    bad.set(0, " + code + ");\n                }\n";
+        if (p == PrimitiveTypeName.DOUBLE) {
+            double pow = Math.pow(10, c.type().scale());
+            body = "                double s = src.get(" + base + " + row) * " + pow + ";\n"
+                    + "                long x = (long) (s < 0.0 ? s - 0.5 : s + 0.5);\n"
+                    + "                double diff = (double) x - s;\n"
+                    + "                if (diff > 1e-6 || diff < -1e-6) {\n                    bad.set(0, " + code + ");\n                }\n"
+                    + "                " + check
+                    + "                dst.set(off + row, " + cast(c) + "x);\n";
+        } else {
+            body = "                long x = src.get(" + base + " + row);\n"
+                    + "                " + check
+                    + "                dst.set(off + row, " + cast(c) + "x);\n";
+        }
+        return new Generated("Narrow", "narrow", List.of(src, c.wire().arrayClass, "IntArray", "IntArray"), List.of("src", "dst", "rp", "bad"),
+                head() + body + TAIL);
+    }
+
+    /** String column {@code c} (staging slot {@code s}) as its dictionary codes. */
+    private Generated narrowString(Column c, int s, long charsStride, int code) {
+        StringBuilder match = new StringBuilder();
+        for (int k = 0; k < c.dictionary().size(); k++) {
+            byte[] v = c.dictionary().value(k).getBytes(StandardCharsets.UTF_8);
+            StringBuilder t = new StringBuilder("len == " + v.length);
+            for (int j = 0; j < v.length; j++) {
+                t.append(" && chars.get(p + ").append(j).append(") == ").append(v[j]);
+            }
+            match.append("                if (").append(t).append(") {\n                    c = ").append(k).append(";\n                }\n");
+        }
+        long ob = (long) s * (stride + 1);
+        long cb = s * charsStride;
+        String body = "                int st = offsets.get(" + ob + " + row);\n"
+                + "                int len = offsets.get(" + ob + " + row + 1) - st;\n"
+                + "                int p = " + cb + " + st;\n"
+                + "                int c = -1;\n"
+                + match
+                + "                if (c < 0) {\n                    bad.set(0, " + code + ");\n                }\n"
+                + "                dst.set(off + row, " + cast(c) + "c);\n";
+        return new Generated("Narrow", "narrow", List.of("IntArray", "ByteArray", c.wire().arrayClass, "IntArray", "IntArray"),
+                List.of("offsets", "chars", "dst", "rp", "bad"), head() + body + TAIL);
+    }
+
+    /** Points the next execution at {@code files}, written from target row {@code offset}. */
+    void set(List<ParquetTable.FileRows> files, int offset) {
+        long rows = files.stream().mapToLong(ParquetTable.FileRows::rows).sum();
+        if (rows > stride) {
+            throw new IllegalArgumentException(table.def().name() + ": " + rows + " rows in a batch sized for " + stride);
+        }
+        paths.setLength(0);
+        for (ParquetTable.FileRows f : files) {
+            if (paths.length() > 0) {
+                paths.append('\n');
+            }
+            paths.append(f.file());
+        }
+        rowsHolder[0] = rows;
+        rp.set(ROWS, (int) rows);
+        rp.set(OFFSET, offset);
+        bad.set(0, 0);
+    }
+
+    int rows() {
+        return (int) rowsHolder[0];
+    }
+
+    /** Throws if the last execution met a value its column cannot hold. */
+    void check() {
+        int b = bad.get(0);
+        if (b != 0) {
+            throw new IllegalStateException(table.def().name() + "." + columns.get(b - 1).name() + ": a value in "
+                    + paths.toString().replace('\n', ' ') + " is outside the column's range, not exact at its scale, or not in its dictionary");
+        }
+    }
+}

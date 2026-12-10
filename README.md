@@ -50,8 +50,14 @@ Supported so far (TPC-H Q1, Q3, Q6 and Q12):
   `ORDER BY ... LIMIT` on the device).
 - `ORDER BY`, `LIMIT`, and `select` to order the output columns.
 
-Each mode runs every plan: resident decodes and uploads the tables once; streamed decodes the build tables
-whole on every run and streams the probe table in batches, decoding one while the GPU probes the other.
+Each mode runs every plan:
+- **resident** decodes and uploads the tables once; each run works on device-resident columns.
+- **streamed** decodes on the host on every run: the build tables whole, the probe table in batches, one
+  decoding while the GPU probes the other.
+- **device** decodes on the GPU on every run: libcudf reads batches of files, and generated kernels narrow
+  each column to its device width with the host decoder's checks (strings matched against the column's
+  dictionary). Several plans read batches at once. It needs TornadoVM's CUDA backend with its cudf library
+  (`tornado-cudf`, and libcudf on `LD_LIBRARY_PATH`).
 
 ```java
 PlanNode customers = PlanNode.scan("customer").filter(eq(col("c_mktsegment"), str("BUILDING")));

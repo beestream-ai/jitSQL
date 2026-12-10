@@ -30,6 +30,13 @@
             <groupId>io.github.beehive-lab</groupId>
             <artifactId>tornado-api</artifactId>
         </dependency>
+        <!-- Device mode reads Parquet with libcudf through TornadoVM; the TornadoVM SDK supplies it at run time. -->
+        <dependency>
+            <groupId>io.github.beehive-lab</groupId>
+            <artifactId>tornado-cudf</artifactId>
+            <version>8.2.0</version>
+            <scope>provided</scope>
+        </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>

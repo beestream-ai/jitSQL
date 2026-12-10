@@ -27,7 +27,12 @@ public final class Engine implements AutoCloseable {
         /** Decode and upload the tables once, when the query is prepared; each execution runs on device-resident columns. */
         RESIDENT,
         /** Each execution reads the files again, in batches, decoding one batch on the host while the GPU runs the previous one. */
-        STREAMED
+        STREAMED,
+        /**
+         * Each execution reads the files again and decodes them on the GPU with libcudf, several batches at once;
+         * needs TornadoVM's CUDA backend with its cudf library.
+         */
+        DEVICE
     }
 
     private static final AtomicInteger GRAPHS = new AtomicInteger();
@@ -90,17 +95,22 @@ public final class Engine implements AutoCloseable {
                 }
             };
         }
+        if (mode == Mode.DEVICE) {
+            return new DeviceJoin(JoinPlan.of(plan, this), this);
+        }
         if (JoinPlan.hasJoin(plan)) {
             JoinPlan j = JoinPlan.of(plan, this);
             return switch (mode) {
                 case RESIDENT -> new ResidentJoin(j, this);
                 case STREAMED -> new StreamedJoin(j, this);
+                case DEVICE -> throw new IllegalStateException();
             };
         }
         AggregatePlan p = AggregatePlan.of(plan, this);
         return switch (mode) {
             case RESIDENT -> new ResidentAggregate(p, this);
             case STREAMED -> new StreamedAggregate(p, this);
+            case DEVICE -> throw new IllegalStateException();
         };
     }
 

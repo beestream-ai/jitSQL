@@ -24,7 +24,7 @@ public final class Generated {
     private Method add;
 
     /** {@code body} is the kernel method's body; its parameters are {@code ctx} then {@code names} of {@code types}. */
-    Generated(String prefix, String method, List<String> types, List<String> names, String body) {
+    public Generated(String prefix, String method, List<String> types, List<String> names, String body) {
         this.params = List.copyOf(types);
         StringBuilder decl = new StringBuilder("KernelContext ctx");
         StringBuilder casts = new StringBuilder("ctx");

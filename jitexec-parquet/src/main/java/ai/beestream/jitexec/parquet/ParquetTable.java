@@ -63,6 +63,8 @@ public final class ParquetTable {
     /** Columns some row group has no statistics for: their range is the physical type's. */
     private final java.util.Set<String> noStats = new java.util.HashSet<>();
     private final long rows;
+    /** Top-level column names in file schema order: a column's position is its index in libcudf reads. */
+    private final List<String> fieldOrder = new ArrayList<>();
 
     private ParquetTable(TableDef def, Path dir) throws IOException {
         this.def = def;
@@ -77,6 +79,15 @@ public final class ParquetTable {
         long n = 0;
         for (Path f : files) {
             try (ParquetFileReader r = ParquetFileReader.open(new LocalInputFile(f), ParquetReadOptions.builder().build())) {
+                if (fieldOrder.isEmpty()) {
+                    r.getFileMetaData().getSchema().getFields().forEach(t -> fieldOrder.add(t.getName()));
+                } else {
+                    List<String> order = new ArrayList<>();
+                    r.getFileMetaData().getSchema().getFields().forEach(t -> order.add(t.getName()));
+                    if (!order.equals(fieldOrder)) {
+                        throw new IllegalStateException(f + " orders its columns differently from the table's other files");
+                    }
+                }
                 r.getFileMetaData().getSchema().getColumns().forEach(c -> {
                     String name = String.join(".", c.getPath());
                     PrimitiveTypeName t = c.getPrimitiveType().getPrimitiveTypeName();
@@ -140,6 +151,37 @@ public final class ParquetTable {
 
     public List<RowGroup> rowGroups() {
         return rowGroups;
+    }
+
+    /** A file of the table and its rows. */
+    public record FileRows(Path file, long rows) {
+    }
+
+    /** The table's files in order, with their rows. */
+    public List<FileRows> files() {
+        java.util.LinkedHashMap<Path, Long> m = new java.util.LinkedHashMap<>();
+        rowGroups.forEach(rg -> m.merge(rg.file(), (long) rg.rows(), Long::sum));
+        List<FileRows> out = new ArrayList<>();
+        m.forEach((f, n) -> out.add(new FileRows(f, n)));
+        return out;
+    }
+
+    /** The position of top-level column {@code name} in the files' schema. */
+    public int fieldIndex(String name) {
+        int i = fieldOrder.indexOf(name);
+        if (i < 0) {
+            throw new IllegalArgumentException("no column " + name + " in the files of " + def.name());
+        }
+        return i;
+    }
+
+    /** The Parquet physical type of {@code name}. */
+    public PrimitiveTypeName physical(String name) {
+        PrimitiveTypeName p = physical.get(name);
+        if (p == null) {
+            throw new IllegalArgumentException("no column " + name + " in the files of " + def.name());
+        }
+        return p;
     }
 
     /** Consecutive row groups, each run at most {@code maxRows} rows (a single larger row group is its own run). */
