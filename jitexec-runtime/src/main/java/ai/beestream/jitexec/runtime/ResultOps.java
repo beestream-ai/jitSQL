@@ -127,6 +127,9 @@ final class ResultOps {
 
     /** Joins the result's rows with {@code j.build()} by looking up their keys; rows without a match drop out. */
     static Result join(Result r, PlanNode.Join j, Engine engine) {
+        if (j.type() != PlanNode.JoinType.INNER) {
+            throw new UnsupportedOperationException("a " + j.type() + " join after an aggregate");
+        }
         int k = index(r, j.probeKey());
         Set<Long> keys = new HashSet<>();
         for (Object[] row : r.rows()) {

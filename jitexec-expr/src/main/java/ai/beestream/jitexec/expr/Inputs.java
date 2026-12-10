@@ -14,7 +14,8 @@ import ai.beestream.jitexec.columnar.WireType;
  *
  * <p>A join is a {@link Probe}: its build side stored rows at index {@code key - lo} of arrays sized to the
  * build key's range, and a row of the scanned table matches when its key is in that range and the build
- * stored something there (the presence column at that index is not {@code absent}).
+ * stored something there (the presence column at that index is not {@code absent}). An anti probe inverts
+ * the test: a row passes when its key is out of the range or nothing is stored there.
  */
 public record Inputs(List<Column> columns, List<String> index, List<Probe> probes) {
     /**
@@ -22,7 +23,7 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
      * range, and {@code presence} names the input whose value at the join index is {@code absent} where no build
      * row has that key.
      */
-    public record Probe(String key, long lo, long hi, String presence, long absent) {
+    public record Probe(String key, long lo, long hi, String presence, long absent, boolean anti) {
     }
 
     public Inputs {
@@ -144,6 +145,20 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
         depth++;
         for (int n = 0; n < probes.size(); n++) {
             Probe p = probes.get(n);
+            if (p.anti()) {
+                // No match: the key is out of the build's range, or nothing is stored at its index.
+                String range = rangeGuard(p);
+                String pres = presenceArray(p) + ".get(" + joinIndex(p) + ")";
+                String match = "(" + pres + " != " + p.absent() + ")";
+                List<String> terms = new ArrayList<>();
+                terms.add("!(" + (range == null ? match : "(" + range + ") && " + match) + ")");
+                if (n == probes.size() - 1) {
+                    terms.addAll(later);
+                }
+                open.append("if (").append(String.join(" && ", terms)).append(") {\n");
+                depth++;
+                continue;
+            }
             String range = rangeGuard(p);
             if (range != null) {
                 open.append("if (").append(range).append(") {\n");
@@ -164,6 +179,11 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
             depth++;
         }
         return new Gate(localCond, open.toString(), "}\n".repeat(depth));
+    }
+
+    /** The parameter holding probe {@code p}'s presence column. */
+    private String presenceArray(Probe p) {
+        return "c" + indexOf(p.presence());
     }
 
     private static void flatten(Expr e, List<Expr> out) {
@@ -198,8 +218,16 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
          * presence column among them, or first if it is a column of its own).
          */
         public Builder probe(String key, long lo, long hi, Column presence, long absent, List<Column> payload) {
+            return probe(key, lo, hi, presence, absent, payload, false);
+        }
+
+        /** As {@link #probe(String, long, long, Column, long, List)}; an {@code anti} probe passes rows with no match and has no payload. */
+        public Builder probe(String key, long lo, long hi, Column presence, long absent, List<Column> payload, boolean anti) {
             new Inputs(columns, index, probes).column(key);
-            Probe p = new Probe(key, lo, hi, presence.name(), absent);
+            if (anti && !payload.isEmpty()) {
+                throw new IllegalArgumentException("an anti join brings in no columns");
+            }
+            Probe p = new Probe(key, lo, hi, presence.name(), absent, anti);
             String idx = "j" + probes.size();
             if (!payload.contains(presence)) {
                 columns.add(presence);

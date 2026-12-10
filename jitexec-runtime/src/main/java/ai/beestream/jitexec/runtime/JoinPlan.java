@@ -214,17 +214,19 @@ final class JoinPlan {
         Set<String> provided = new LinkedHashSet<>();
         rows.forEach(c -> provided.add(c.name()));
         for (PlanNode.Join j : joins) {
-            Set<String> avail = available(j.build());
             Set<String> payload = new LinkedHashSet<>();
-            for (String c : all) {
-                if (avail.contains(c) && !provided.contains(c)) {
-                    payload.add(c);
+            if (j.type() == PlanNode.JoinType.INNER) {
+                Set<String> avail = available(j.build());
+                for (String c : all) {
+                    if (avail.contains(c) && !provided.contains(c)) {
+                        payload.add(c);
+                    }
                 }
             }
             Stage s = build(j.build(), j.buildKey(), payload);
             s.probeKey = j.probeKey();
             p.joins.add(s);
-            in.probe(j.probeKey(), s.kernel.lo, s.kernel.hi, s.presence, s.kernel.absent(), s.kernel.payload);
+            in.probe(j.probeKey(), s.kernel.lo, s.kernel.hi, s.presence, s.kernel.absent(), s.kernel.payload, j.type() == PlanNode.JoinType.ANTI);
             provided.addAll(payload);
         }
         for (String c : all) {
@@ -269,7 +271,9 @@ final class JoinPlan {
             case PlanNode.Filter f -> available(f.input());
             case PlanNode.Join j -> {
                 Set<String> out = available(j.probe());
-                out.addAll(available(j.build()));
+                if (j.type() == PlanNode.JoinType.INNER) {
+                    out.addAll(available(j.build()));
+                }
                 yield out;
             }
             default -> throw new UnsupportedOperationException(n.getClass().getSimpleName() + " inside a join");

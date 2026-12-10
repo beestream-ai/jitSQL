@@ -20,7 +20,7 @@ import ai.beestream.jitexec.runtime.Result;
  * Runs TPC-H plans and checks every answer.
  *
  * <pre>
- *   Bench --data DIR --query Q[,Q...] (1, 3, 5, 6, 10, 12, 14, 19) [--mode resident|streamed|device] [--batch-files 16] [--plans 3] [--runs 9] [--warmup 1] [--sf N] [--answers DIR]
+ *   Bench --data DIR --query Q[,Q...] (1, 3, 4, 5, 6, 10, 12, 14, 19) [--mode resident|streamed|device] [--batch-files 16] [--plans 3] [--runs 9] [--warmup 1] [--sf N] [--answers DIR]
  *         [--out FILE] [--device 0:0] [--threads N] [--batch-rows N] [--rows-per-thread N] [--cuda-graph true|false]
  *         [--profile]
  * </pre>

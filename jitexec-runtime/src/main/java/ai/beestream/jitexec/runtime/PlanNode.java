@@ -44,7 +44,19 @@ public sealed interface PlanNode {
      * names and comments join a top-N without travelling through the GPU. Its build side is scans and joins,
      * without filters, and result rows keep their order.
      */
-    record Join(PlanNode probe, PlanNode build, String probeKey, String buildKey) implements PlanNode {
+    record Join(PlanNode probe, PlanNode build, String probeKey, String buildKey, JoinType type) implements PlanNode {
+        public Join(PlanNode probe, PlanNode build, String probeKey, String buildKey) {
+            this(probe, build, probeKey, buildKey, JoinType.INNER);
+        }
+    }
+
+    /**
+     * How a {@link Join} matches. {@code INNER} brings in the build side's columns and needs a unique build key;
+     * {@code SEMI} keeps the probe rows that have a match ({@code EXISTS}), {@code ANTI} those that have none
+     * ({@code NOT EXISTS}). Semi and anti joins bring in no columns, and their build keys may repeat.
+     */
+    enum JoinType {
+        INNER, SEMI, ANTI
     }
 
     /** The first {@code n} rows of the input. */
@@ -92,6 +104,16 @@ public sealed interface PlanNode {
     /** Joins this (the probe side) with {@code build} where {@code probeKey = buildKey}; {@code buildKey} must be unique. */
     default PlanNode join(PlanNode build, String probeKey, String buildKey) {
         return new Join(this, build, probeKey, buildKey);
+    }
+
+    /** Keeps this side's rows that have a row in {@code build} with {@code buildKey = probeKey} ({@code EXISTS}); {@code buildKey} may repeat. */
+    default PlanNode semiJoin(PlanNode build, String probeKey, String buildKey) {
+        return new Join(this, build, probeKey, buildKey, JoinType.SEMI);
+    }
+
+    /** Keeps this side's rows that have no row in {@code build} with {@code buildKey = probeKey} ({@code NOT EXISTS}). */
+    default PlanNode antiJoin(PlanNode build, String probeKey, String buildKey) {
+        return new Join(this, build, probeKey, buildKey, JoinType.ANTI);
     }
 
     default PlanNode limit(int n) {

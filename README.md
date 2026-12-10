@@ -40,11 +40,13 @@ try (Engine engine = new Engine(Tpch.catalog(), Path.of("/data/tpch-sf100"), Opt
 }
 ```
 
-Supported so far (TPC-H Q1, Q3, Q5, Q6, Q10, Q12, Q14 and Q19):
+Supported so far (TPC-H Q1, Q3, Q4, Q5, Q6, Q10, Q12, Q14 and Q19):
 
 - scans with filters, and inner equi-joins on one integer key whose build side is unique (a primary key).
   A build stores its rows in an array indexed by the key, the array-mode hash table of Velox; builds may
   themselves probe other builds. Filters may compare columns of different joined tables.
+- semi and anti joins (`semiJoin`, `antiJoin`: `EXISTS` and `NOT EXISTS`) on one integer key. Their build
+  stores only which keys exist, so its keys may repeat (Q4 keeps the orders that have a late line).
 - comparisons, `AND`, `OR`, `NOT`, `IN`, `LIKE` on string columns, `CASE`, and exact `+ - *` on
   integers, dates and decimals.
 - `SUM`, `COUNT`, `AVG`, grouped by string columns or small integer ranges (summed per thread), or by one

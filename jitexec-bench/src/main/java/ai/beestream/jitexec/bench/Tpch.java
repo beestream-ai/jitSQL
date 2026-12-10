@@ -124,6 +124,16 @@ public final class Tpch {
         return mul(col("l_extendedprice"), sub(lit(1), col("l_discount")));
     }
 
+    /** Order priority checking: orders of a quarter with at least one line received after its commit date. */
+    public static PlanNode q4() {
+        PlanNode late = PlanNode.scan("lineitem").filter(lt(col("l_commitdate"), col("l_receiptdate")));
+        return PlanNode.scan("orders")
+                .filter(and(ge(col("o_orderdate"), date("1993-07-01")), lt(col("o_orderdate"), date("1993-10-01"))))
+                .semiJoin(late, "o_orderkey", "l_orderkey")
+                .aggregate(List.of("o_orderpriority"), Agg.count("order_count"))
+                .orderBy("o_orderpriority");
+    }
+
     /** Local supplier volume: revenue in ASIA from orders of 1994 whose customer and supplier share a nation. */
     public static PlanNode q5() {
         PlanNode asia = PlanNode.scan("region").filter(eq(col("r_name"), str("ASIA")));
@@ -193,13 +203,14 @@ public final class Tpch {
         return switch (q) {
             case 1 -> q1();
             case 3 -> q3();
+            case 4 -> q4();
             case 5 -> q5();
             case 6 -> q6();
             case 10 -> q10();
             case 12 -> q12();
             case 14 -> q14();
             case 19 -> q19();
-            default -> throw new IllegalArgumentException("query " + q + " is not a plan yet (1, 3, 5, 6, 10, 12, 14 and 19 are)");
+            default -> throw new IllegalArgumentException("query " + q + " is not a plan yet (1, 3, 4, 5, 6, 10, 12, 14 and 19 are)");
         };
     }
 }
