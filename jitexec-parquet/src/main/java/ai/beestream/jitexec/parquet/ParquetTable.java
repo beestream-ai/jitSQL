@@ -1,0 +1,338 @@
+package ai.beestream.jitexec.parquet;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.foreign.MemorySegment;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.channels.FileChannel;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+import org.apache.parquet.ParquetReadOptions;
+import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.io.LocalInputFile;
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
+
+import ai.beestream.jitexec.columnar.Column;
+import ai.beestream.jitexec.columnar.Dictionary;
+import ai.beestream.jitexec.columnar.SqlType;
+import ai.beestream.jitexec.columnar.TableDef;
+import ai.beestream.jitexec.columnar.WireType;
+import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
+
+/**
+ * The Parquet files of one table directory ({@code *.parquet}, in name order). Opening reads only the
+ * footers: row groups, where each column chunk lives, and each column's statistics. Columns are then decoded
+ * one (row group, column) at a time, so decoding spreads over many threads, straight into device arrays.
+ *
+ * <p>Supported: flat, required columns; Snappy or no compression; PLAIN and dictionary encodings. INT64
+ * values must fit 32 bits.
+ */
+public final class ParquetTable {
+    /** Where one column chunk lives: its first byte, its size, and whether it starts with a dictionary page. */
+    public record Chunk(long start, long size, long firstDataPage, boolean dictionary) {
+    }
+
+    /** One row group of one file. */
+    public record RowGroup(Path file, int index, int rows, Map<String, Chunk> chunks, boolean snappy) {
+    }
+
+    private static final Map<Path, FileChannel> CHANNELS = new ConcurrentHashMap<>();
+    private static final ThreadLocal<PageDecoder> DECODER = ThreadLocal.withInitial(PageDecoder::new);
+    private static final ThreadLocal<int[]> INTS = ThreadLocal.withInitial(() -> new int[0]);
+    private static final ThreadLocal<double[]> DOUBLES = ThreadLocal.withInitial(() -> new double[0]);
+
+    private final TableDef def;
+    private final List<RowGroup> rowGroups = new ArrayList<>();
+    private final Map<String, PrimitiveTypeName> physical = new HashMap<>();
+    private final Map<String, Statistics<?>> stats = new HashMap<>();
+    private final Map<String, Column> columns = new ConcurrentHashMap<>();
+    private final java.util.Set<String> nullable = new java.util.HashSet<>();
+    /** Columns some row group has no statistics for: their range is the physical type's. */
+    private final java.util.Set<String> noStats = new java.util.HashSet<>();
+    private final long rows;
+
+    private ParquetTable(TableDef def, Path dir) throws IOException {
+        this.def = def;
+        List<Path> files = new ArrayList<>();
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir, "*.parquet")) {
+            ds.forEach(files::add);
+        }
+        if (files.isEmpty()) {
+            throw new IOException("no Parquet files in " + dir);
+        }
+        files.sort(null);
+        long n = 0;
+        for (Path f : files) {
+            try (ParquetFileReader r = ParquetFileReader.open(new LocalInputFile(f), ParquetReadOptions.builder().build())) {
+                r.getFileMetaData().getSchema().getColumns().forEach(c -> {
+                    String name = String.join(".", c.getPath());
+                    PrimitiveTypeName t = c.getPrimitiveType().getPrimitiveTypeName();
+                    PrimitiveTypeName seen = physical.putIfAbsent(name, t);
+                    if (seen != null && seen != t) {
+                        throw new IllegalStateException(name + " is " + seen + " in one file and " + t + " in " + f);
+                    }
+                    if (c.getMaxRepetitionLevel() != 0 || c.getMaxDefinitionLevel() != 0) {
+                        // Optional columns are read as required: a null fails the row count check while decoding.
+                        nullable.add(name);
+                    }
+                });
+                List<BlockMetaData> blocks = r.getRowGroups();
+                for (int i = 0; i < blocks.size(); i++) {
+                    Map<String, Chunk> chunks = new HashMap<>();
+                    boolean snappy = false;
+                    for (ColumnChunkMetaData cc : blocks.get(i).getColumns()) {
+                        String name = cc.getPath().toDotString();
+                        chunks.put(name, new Chunk(cc.getStartingPos(), cc.getTotalSize(), cc.getFirstDataPageOffset(), cc.hasDictionaryPage()));
+                        if (cc.getCodec() == CompressionCodecName.SNAPPY) {
+                            snappy = true;
+                        } else if (cc.getCodec() != CompressionCodecName.UNCOMPRESSED) {
+                            throw new UnsupportedOperationException("codec " + cc.getCodec() + " in " + f);
+                        }
+                        Statistics<?> s = cc.getStatistics();
+                        if (s == null || s.isEmpty() || !s.hasNonNullValue()) {
+                            noStats.add(name);
+                        } else {
+                            stats.merge(name, s.copy(), ParquetTable::union);
+                        }
+                    }
+                    int rgRows = Math.toIntExact(blocks.get(i).getRowCount());
+                    rowGroups.add(new RowGroup(f, i, rgRows, chunks, snappy));
+                    n += rgRows;
+                }
+            }
+        }
+        rows = n;
+    }
+
+    public static ParquetTable open(TableDef def, Path dir) {
+        try {
+            return new ParquetTable(def, dir);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static Statistics<?> union(Statistics<?> a, Statistics<?> b) {
+        a.mergeStatistics(b);
+        return a;
+    }
+
+    public TableDef def() {
+        return def;
+    }
+
+    public long rows() {
+        return rows;
+    }
+
+    public List<RowGroup> rowGroups() {
+        return rowGroups;
+    }
+
+    /** Consecutive row groups, each run at most {@code maxRows} rows (a single larger row group is its own run). */
+    public List<List<RowGroup>> batches(int maxRows) {
+        List<List<RowGroup>> out = new ArrayList<>();
+        List<RowGroup> cur = new ArrayList<>();
+        long curRows = 0;
+        for (RowGroup rg : rowGroups) {
+            if (curRows + rg.rows() > maxRows && !cur.isEmpty()) {
+                out.add(cur);
+                cur = new ArrayList<>();
+                curRows = 0;
+            }
+            cur.add(rg);
+            curRows += rg.rows();
+        }
+        if (!cur.isEmpty()) {
+            out.add(cur);
+        }
+        return out;
+    }
+
+    /**
+     * The device form of {@code name}: its value range from the statistics (scaled for decimals) and the
+     * narrowest wire width that holds it. A string column's dictionary is filled from every row group's
+     * dictionary page (or values) and frozen. Computed once per column.
+     */
+    public Column column(String name) {
+        Column c = columns.get(name);
+        if (c == null) {
+            c = describe(name);
+            Column prev = columns.putIfAbsent(name, c);
+            if (prev != null) {
+                c = prev;
+            }
+        }
+        return c;
+    }
+
+    private Column describe(String name) {
+        SqlType type = def.column(name).type();
+        PrimitiveTypeName p = physical.get(name);
+        if (p == null) {
+            throw new IllegalArgumentException("no column " + name + " in the files of " + def.name());
+        }
+        if (nullable.contains(name)) {
+            // Nulls are not supported yet; a file with optional but null-free columns still decodes.
+            System.err.println("jitexec: " + def.name() + "." + name + " is optional in the files; any null fails the decode");
+        }
+        Statistics<?> s = noStats.contains(name) ? null : stats.get(name);
+        long lo;
+        long hi;
+        Dictionary dict = null;
+        switch (type.kind()) {
+            case INTEGER, DATE -> {
+                if (p != PrimitiveTypeName.INT32 && p != PrimitiveTypeName.INT64) {
+                    throw new UnsupportedOperationException(name + ": " + type + " stored as " + p);
+                }
+                if (s != null) {
+                    lo = ((Number) s.genericGetMin()).longValue();
+                    hi = ((Number) s.genericGetMax()).longValue();
+                } else {
+                    lo = Integer.MIN_VALUE;
+                    hi = Integer.MAX_VALUE;
+                }
+            }
+            case DECIMAL -> {
+                if (p != PrimitiveTypeName.DOUBLE) {
+                    throw new UnsupportedOperationException(name + ": " + type + " stored as " + p);
+                }
+                if (s != null) {
+                    lo = scaled((Double) s.genericGetMin(), type.scale(), RoundingMode.FLOOR);
+                    hi = scaled((Double) s.genericGetMax(), type.scale(), RoundingMode.CEILING);
+                } else {
+                    lo = Long.MIN_VALUE;
+                    hi = Long.MAX_VALUE;
+                }
+            }
+            case STRING -> {
+                if (p != PrimitiveTypeName.BINARY) {
+                    throw new UnsupportedOperationException(name + ": string stored as " + p);
+                }
+                dict = new Dictionary();
+                fillDictionary(name, dict);
+                dict.freeze();
+                lo = 0;
+                hi = Math.max(0, dict.size() - 1);
+            }
+            default -> throw new IllegalStateException();
+        }
+        return new Column(def.name(), name, type, WireType.narrowest(lo, hi), lo, hi, dict);
+    }
+
+    private static long scaled(double v, int scale, RoundingMode mode) {
+        return new BigDecimal(v).movePointRight(scale).setScale(0, mode).longValueExact();
+    }
+
+    private void fillDictionary(String name, Dictionary dict) {
+        PageDecoder dec = DECODER.get();
+        try {
+            for (RowGroup rg : rowGroups) {
+                Chunk c = rg.chunks().get(name);
+                int size = Math.toIntExact(c.dictionary() ? c.firstDataPage() - c.start() : c.size());
+                dec.strings(channel(rg.file()), c.start(), size, rg.snappy(), rg.rows(), dict::add);
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    static FileChannel channel(Path f) {
+        return CHANNELS.computeIfAbsent(f, p -> {
+            try {
+                return FileChannel.open(p, StandardOpenOption.READ);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
+    }
+
+    private static int[] ints(int n) {
+        int[] a = INTS.get();
+        if (a.length < n) {
+            a = new int[n];
+            INTS.set(a);
+        }
+        return a;
+    }
+
+    private static double[] doubles(int n) {
+        double[] a = DOUBLES.get();
+        if (a.length < n) {
+            a = new double[n];
+            DOUBLES.set(a);
+        }
+        return a;
+    }
+
+    /**
+     * Decodes column {@code c} of row group {@code rg} into {@code dst} at row {@code off}, as device values of
+     * the column's wire width. Every value is checked: within the column's range, and for decimals exact at the
+     * column's scale. A value that fails is an error, never a silent rounding.
+     */
+    public void decode(RowGroup rg, Column c, TornadoNativeArray dst, int off) {
+        Chunk ch = rg.chunks().get(c.name());
+        PageDecoder dec = DECODER.get();
+        int n = rg.rows();
+        MemorySegment seg = dst.getSegment();
+        WireType w = c.wire();
+        try {
+            switch (c.type().kind()) {
+                case INTEGER, DATE -> {
+                    int[] v = ints(n);
+                    PageDecoder.Type t = physical.get(c.name()) == PrimitiveTypeName.INT64 ? PageDecoder.Type.INT64 : PageDecoder.Type.INT32;
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
+                    for (int i = 0; i < n; i++) {
+                        long x = v[i];
+                        if (x < c.lo() || x > c.hi()) {
+                            throw outOfRange(c, x);
+                        }
+                        w.set(seg, (long) off + i, x);
+                    }
+                }
+                case DECIMAL -> {
+                    double[] v = doubles(n);
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.DOUBLE, n, null, v);
+                    double pow = Math.pow(10, c.type().scale());
+                    for (int i = 0; i < n; i++) {
+                        long x = Math.round(v[i] * pow);
+                        if (x / pow != v[i]) {
+                            throw new IllegalStateException(c.table() + "." + c.name() + " value " + v[i] + " is not exact at scale " + c.type().scale());
+                        }
+                        if (x < c.lo() || x > c.hi()) {
+                            throw outOfRange(c, x);
+                        }
+                        w.set(seg, (long) off + i, x);
+                    }
+                }
+                case STRING -> {
+                    int[] v = ints(n);
+                    dec.code = c.dictionary()::lookup;
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
+                    for (int i = 0; i < n; i++) {
+                        w.set(seg, (long) off + i, v[i]);
+                    }
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static IllegalStateException outOfRange(Column c, long x) {
+        return new IllegalStateException(c.table() + "." + c.name() + " value " + x + " is outside its statistics' range [" + c.lo() + ", " + c.hi() + "]");
+    }
+}

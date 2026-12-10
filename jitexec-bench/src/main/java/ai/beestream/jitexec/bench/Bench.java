@@ -1,0 +1,127 @@
+package ai.beestream.jitexec.bench;
+
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+import ai.beestream.jitexec.runtime.Engine;
+import ai.beestream.jitexec.runtime.Options;
+import ai.beestream.jitexec.runtime.Query;
+import ai.beestream.jitexec.runtime.Result;
+
+/**
+ * Runs TPC-H plans and checks every answer.
+ *
+ * <pre>
+ *   Bench --data DIR --query 1|6 [--mode resident|streamed] [--runs 9] [--warmup 1] [--sf N] [--answers DIR]
+ *         [--out FILE] [--device 0:0] [--threads N] [--batch-rows N] [--rows-per-thread N] [--cuda-graph true|false]
+ *         [--profile]
+ * </pre>
+ *
+ * Prints one JSON line per run. {@code --answers} names a directory of reference answers ({@code q01.csv}, ...
+ * with a header line); numbers must match within 1e-9 relative, strings exactly.
+ */
+public final class Bench {
+    private Bench() {
+    }
+
+    public static void main(String[] args) throws Exception {
+        Map<String, String> a = new HashMap<>();
+        for (int i = 0; i < args.length; i++) {
+            if (args[i].equals("--profile")) {
+                a.put("profile", "true");
+            } else {
+                a.put(args[i].substring(2), args[++i]);
+            }
+        }
+        int query = Integer.parseInt(a.get("query"));
+        Engine.Mode mode = Engine.Mode.valueOf(a.getOrDefault("mode", "resident").toUpperCase(Locale.ROOT));
+        int runs = Integer.parseInt(a.getOrDefault("runs", "9"));
+        int warmup = Integer.parseInt(a.getOrDefault("warmup", "1"));
+        String[] dev = a.getOrDefault("device", "0:0").split(":");
+        Options o = Options.defaults().withDevice(Integer.parseInt(dev[0]), Integer.parseInt(dev[1]))
+                .withDecodeThreads(Integer.parseInt(a.getOrDefault("threads", String.valueOf(Runtime.getRuntime().availableProcessors()))))
+                .withBatchRows(Integer.parseInt(a.getOrDefault("batch-rows", String.valueOf(1 << 24))))
+                .withRowsPerThread(Integer.parseInt(a.getOrDefault("rows-per-thread", "0")))
+                .withCudaGraph(Boolean.parseBoolean(a.getOrDefault("cuda-graph", String.valueOf(mode == Engine.Mode.RESIDENT))))
+                .withProfile(a.containsKey("profile"));
+        Path answer = a.containsKey("answers") ? Path.of(a.get("answers"), String.format(Locale.ROOT, "q%02d.csv", query)) : null;
+        Path out = a.containsKey("out") ? Path.of(a.get("out")) : null;
+
+        try (Engine engine = new Engine(Tpch.catalog(), Path.of(a.get("data")), o)) {
+            long p0 = System.nanoTime();
+            Query q = engine.prepare(Tpch.query(query), mode);
+            long prepareNs = System.nanoTime() - p0;
+            for (int run = 0; run < warmup + runs; run++) {
+                Result r = q.execute();
+                Query.Timings t = q.timings();
+                String ok = check(r, answer);
+                String line = String.format(Locale.ROOT,
+                        "{\"engine\":\"jitexec\",\"sf\":%s,\"query\":%d,\"mode\":\"%s\",\"cuda_graph\":%b,\"run\":%d,\"warmup\":%b,\"ms\":%.1f,"
+                                + "\"decode_ms\":%.1f,\"gpu_ms\":%.1f,\"h2d_ms\":%.1f,\"kernel_ms\":%.1f,\"d2h_ms\":%.1f,\"profiled\":%b,"
+                                + "\"prepare_ms\":%.0f,\"check\":\"%s\"}",
+                        a.getOrDefault("sf", "0"), query, mode.name().toLowerCase(Locale.ROOT), o.cudaGraph(), run, run < warmup, t.total() / 1e6,
+                        t.decode() / 1e6, t.gpu() / 1e6, t.h2d() / 1e6, t.kernel() / 1e6, t.d2h() / 1e6, o.profile(), prepareNs / 1e6, ok);
+                System.out.println(line);
+                if (out != null) {
+                    Files.writeString(out, line + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                }
+                if (run == 0) {
+                    System.out.println("  " + r.columns());
+                    r.rows().forEach(x -> System.out.println("  " + Arrays.toString(x)));
+                }
+            }
+        }
+        System.exit(0);
+    }
+
+    /** Compares a result with a CSV answer: same rows in order; numbers within 1e-9 relative, strings exactly. */
+    static String check(Result r, Path csv) throws IOException {
+        if (csv == null || !Files.exists(csv)) {
+            return "no answer";
+        }
+        List<String> lines = Files.readAllLines(csv);
+        if (lines.size() - 1 != r.rows().size()) {
+            return "rows " + r.rows().size() + " vs " + (lines.size() - 1);
+        }
+        int bad = 0;
+        double worst = 0;
+        for (int i = 0; i < r.rows().size(); i++) {
+            String[] want = lines.get(i + 1).split(",", -1);
+            Object[] got = r.rows().get(i);
+            if (want.length != got.length) {
+                return "columns " + got.length + " vs " + want.length;
+            }
+            for (int k = 0; k < got.length; k++) {
+                if (got[k] instanceof String s) {
+                    if (!s.equals(want[k])) {
+                        bad++;
+                    }
+                    continue;
+                }
+                double g = got[k] instanceof BigDecimal d ? d.doubleValue() : ((Number) got[k]).doubleValue();
+                double w = Double.parseDouble(want[k]);
+                double rel = Math.abs(g - w) / Math.max(1.0, Math.abs(w));
+                worst = Math.max(worst, rel);
+                if (rel > 1e-9) {
+                    bad++;
+                }
+            }
+        }
+        return (bad == 0 ? "match" : bad + " fields differ") + String.format(Locale.ROOT, " (max rel %.1e)", worst);
+    }
+
+    static {
+        Thread.setDefaultUncaughtExceptionHandler((th, e) -> {
+            e.printStackTrace();
+            System.exit(1);
+        });
+    }
+}

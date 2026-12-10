@@ -1,0 +1,163 @@
+package ai.beestream.jitexec.runtime;
+
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.math.MathContext;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+
+import ai.beestream.jitexec.columnar.Column;
+import ai.beestream.jitexec.columnar.SqlType;
+import ai.beestream.jitexec.expr.AggregateKernel;
+import ai.beestream.jitexec.expr.Expr;
+import ai.beestream.jitexec.parquet.ParquetTable;
+
+/**
+ * A plan of the shape {@code [Sort] Aggregate [Filter...] Scan}, lowered to one fused aggregate kernel over the
+ * scanned table's columns, plus what the host does with the kernel's exact slot totals.
+ */
+final class AggregatePlan {
+    final ParquetTable table;
+    final List<Column> columns;
+    final AggregateKernel kernel;
+    final List<Agg> aggs;
+    final List<String> groupBy;
+    final List<String> sortBy;
+    /** Per aggregate: the slot within its group holding its sum (0: the count). */
+    private final int[] slotOf;
+
+    private AggregatePlan(ParquetTable table, List<Column> columns, AggregateKernel kernel, List<Agg> aggs, List<String> groupBy, List<String> sortBy,
+            int[] slotOf) {
+        this.table = table;
+        this.columns = columns;
+        this.kernel = kernel;
+        this.aggs = aggs;
+        this.groupBy = groupBy;
+        this.sortBy = sortBy;
+        this.slotOf = slotOf;
+    }
+
+    static AggregatePlan of(PlanNode plan, Engine engine) {
+        PlanNode n = plan;
+        List<String> sortBy = List.of();
+        if (n instanceof PlanNode.Sort s) {
+            sortBy = s.by();
+            n = s.input();
+        }
+        if (!(n instanceof PlanNode.Aggregate a)) {
+            throw new UnsupportedOperationException("supported plans are [Sort] Aggregate [Filter...] Scan for now, not " + n.getClass().getSimpleName());
+        }
+        n = a.input();
+        Expr predicate = null;
+        while (n instanceof PlanNode.Filter f) {
+            predicate = predicate == null ? f.predicate() : Expr.and(f.predicate(), predicate);
+            n = f.input();
+        }
+        if (!(n instanceof PlanNode.Scan scan)) {
+            throw new UnsupportedOperationException("supported plans are [Sort] Aggregate [Filter...] Scan for now; found " + n.getClass().getSimpleName());
+        }
+        ParquetTable table = engine.table(scan.table());
+
+        List<Expr> sums = new ArrayList<>();
+        int[] slotOf = new int[a.aggs().size()];
+        for (int i = 0; i < a.aggs().size(); i++) {
+            Agg g = a.aggs().get(i);
+            if (g.func() == Agg.Func.COUNT) {
+                slotOf[i] = 0;
+                continue;
+            }
+            int k = sums.indexOf(g.arg());
+            if (k < 0) {
+                sums.add(g.arg());
+                k = sums.size() - 1;
+            }
+            slotOf[i] = 1 + k;
+        }
+        Set<String> names = new LinkedHashSet<>(a.groupBy());
+        if (predicate != null) {
+            names.addAll(Expr.columns(predicate));
+        }
+        sums.forEach(e -> names.addAll(Expr.columns(e)));
+        List<Column> columns = names.stream().map(table::column).toList();
+        List<Column> keys = a.groupBy().stream().map(table::column).toList();
+        AggregateKernel kernel = AggregateKernel.generate(new AggregateKernel.Spec(columns, predicate, keys, sums));
+        return new AggregatePlan(table, columns, kernel, a.aggs(), a.groupBy(), sortBy, slotOf);
+    }
+
+    List<String> outputColumns() {
+        List<String> out = new ArrayList<>(groupBy);
+        aggs.forEach(g -> out.add(g.name()));
+        return out;
+    }
+
+    /** The result rows from the exact per-slot totals ({@code kernel.slots} of them). */
+    Result finish(BigInteger[] totals) {
+        List<Object[]> rows = new ArrayList<>();
+        int w = kernel.width;
+        for (int g = 0; g < kernel.groups; g++) {
+            BigInteger count = totals[g * w];
+            if (count.signum() == 0 && !groupBy.isEmpty()) {
+                continue;
+            }
+            Object[] row = new Object[groupBy.size() + aggs.size()];
+            long[] keys = kernel.keyValues(g);
+            for (int k = 0; k < keys.length; k++) {
+                Column c = kernel.spec.keys().get(k);
+                row[k] = c.type().kind() == SqlType.Kind.STRING ? c.dictionary().value((int) keys[k]) : (Object) keys[k];
+            }
+            for (int i = 0; i < aggs.size(); i++) {
+                Agg agg = aggs.get(i);
+                int slot = slotOf[i];
+                Object v;
+                if (agg.func() == Agg.Func.COUNT) {
+                    v = count.longValueExact();
+                } else if (count.signum() == 0) {
+                    v = null;
+                } else {
+                    BigDecimal sum = new BigDecimal(totals[g * w + slot], kernel.sumScales[slot - 1]);
+                    v = agg.func() == Agg.Func.SUM ? sum : sum.divide(new BigDecimal(count), MathContext.DECIMAL64).doubleValue();
+                }
+                row[groupBy.size() + i] = v;
+            }
+            rows.add(row);
+        }
+        List<String> cols = outputColumns();
+        if (!sortBy.isEmpty()) {
+            Comparator<Object[]> cmp = null;
+            for (String s : sortBy) {
+                boolean desc = s.startsWith("-");
+                int idx = cols.indexOf(desc ? s.substring(1) : s);
+                if (idx < 0) {
+                    throw new IllegalArgumentException("sort column " + s + " is not an output column");
+                }
+                Comparator<Object[]> c = Comparator.comparing(r -> (Comparable<Object>) asComparable(r[idx]), Comparator.nullsFirst(Comparator.naturalOrder()));
+                if (desc) {
+                    c = c.reversed();
+                }
+                cmp = cmp == null ? c : cmp.thenComparing(c);
+            }
+            rows.sort(cmp);
+        }
+        return new Result(cols, rows);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Comparable<Object> asComparable(Object o) {
+        return (Comparable<Object>) o;
+    }
+
+    /** Adds {@code out[slot * chunks + c]} over the chunks into {@code totals}. */
+    static void addChunks(BigInteger[] totals, uk.ac.manchester.tornado.api.types.arrays.LongArray out, int chunks) {
+        long[] o = out.getSegment().toArray(java.lang.foreign.ValueLayout.JAVA_LONG);
+        for (int s = 0; s < totals.length; s++) {
+            BigInteger acc = totals[s];
+            for (int c = 0; c < chunks; c++) {
+                acc = acc.add(BigInteger.valueOf(o[s * chunks + c]));
+            }
+            totals[s] = acc;
+        }
+    }
+}

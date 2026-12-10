@@ -1,0 +1,274 @@
+package ai.beestream.jitexec.expr;
+
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+import ai.beestream.jitexec.columnar.Column;
+import ai.beestream.jitexec.columnar.Dictionary;
+import ai.beestream.jitexec.columnar.SqlType;
+
+/**
+ * Types an expression against device columns and writes it as Java kernel source.
+ *
+ * <p>Numbers are exact 64-bit integers with a decimal scale: adding or comparing two values first rescales
+ * the one with fewer digits, and a product's scale is the sum of its operands' scales. Every node carries
+ * the range its values can take, computed from the columns' ranges; an expression that could leave the
+ * 64-bit range is refused, so a kernel never overflows silently. Dates compare as days. A string column
+ * compares to string literals through its dictionary codes.
+ *
+ * <p>Column {@code i} of the list passed in is the kernel parameter {@code c<i>}; row values are read as
+ * {@code c<i>.get(row)}.
+ */
+public final class Codegen {
+    public enum Kind {
+        /** An exact number with a scale. */
+        NUM,
+        /** Days since 1970-01-01. */
+        DATE,
+        BOOL,
+        /** A dictionary code of a string column. */
+        CODE,
+        /** A string literal, used against a {@link #CODE}. */
+        TEXT
+    }
+
+    /**
+     * Generated source of one expression, its kind, scale, value range and, for strings, dictionary or text.
+     * A number's source is a Java {@code int} expression when its range and every intermediate fit 32 bits
+     * ({@code wide} false), else a {@code long} one: GPUs compare and add 32-bit integers in one instruction.
+     */
+    public record Code(String src, Kind kind, int scale, BigInteger lo, BigInteger hi, Dictionary dict, String text, boolean wide) {
+        BigInteger maxAbs() {
+            return lo.abs().max(hi.abs());
+        }
+
+        /** The source as a {@code long} expression. */
+        String asLong() {
+            return wide ? src : "((long) " + src + ")";
+        }
+
+        Code withSrc(String s) {
+            return new Code(s, kind, scale, lo, hi, dict, text, wide);
+        }
+    }
+
+    static final BigInteger INT_MAX = BigInteger.valueOf(Integer.MAX_VALUE);
+    static final BigInteger INT_MIN = BigInteger.valueOf(Integer.MIN_VALUE);
+
+    static boolean fitsInt(BigInteger lo, BigInteger hi) {
+        return lo.compareTo(INT_MIN) >= 0 && hi.compareTo(INT_MAX) <= 0;
+    }
+
+    /** A number whose source is {@code intSrc} if it and its operands fit 32 bits, else {@code longSrc}. */
+    private static Code numeric(Kind kind, int scale, BigInteger lo, BigInteger hi, boolean operandsNarrow, String intSrc, String longSrc) {
+        boolean narrow = operandsNarrow && fitsInt(lo, hi);
+        return checked(new Code(narrow ? intSrc : longSrc, kind, scale, lo, hi, null, null, !narrow));
+    }
+
+    static final BigInteger LONG_MAX = BigInteger.valueOf(Long.MAX_VALUE);
+    static final BigInteger LONG_MIN = BigInteger.valueOf(Long.MIN_VALUE);
+
+    private final Map<String, Column> columns = new HashMap<>();
+    private final Map<String, String> vars = new HashMap<>();
+
+    public Codegen(List<Column> cols) {
+        for (int i = 0; i < cols.size(); i++) {
+            Column c = cols.get(i);
+            columns.put(c.name(), c);
+            vars.put(c.name(), "c" + i);
+        }
+    }
+
+    /** The Java source of {@code e}, which must be a condition. */
+    public Code condition(Expr e) {
+        Code c = gen(e);
+        if (c.kind() != Kind.BOOL) {
+            throw new IllegalArgumentException("not a condition: " + e);
+        }
+        return c;
+    }
+
+    /** The Java source of {@code e}, which must be a number (for a sum); its value is a {@code long}. */
+    public Code number(Expr e) {
+        Code c = gen(e);
+        if (c.kind() != Kind.NUM) {
+            throw new IllegalArgumentException("not a number: " + e + " is " + c.kind());
+        }
+        return c;
+    }
+
+    public Code gen(Expr e) {
+        return switch (e) {
+            case Expr.Col c -> column(c.name());
+            case Expr.Num n -> number(n.value());
+            case Expr.DateLit d -> {
+                BigInteger v = BigInteger.valueOf(d.value().toEpochDay());
+                yield new Code(String.valueOf(v.longValue()), Kind.DATE, 0, v, v, null, null, false);
+            }
+            case Expr.Str s -> new Code(null, Kind.TEXT, 0, BigInteger.ZERO, BigInteger.ZERO, null, s.value(), false);
+            case Expr.Arith a -> arith(a.op(), num(a.left()), num(a.right()));
+            case Expr.Neg n -> {
+                Code c = num(n.child());
+                yield numeric(Kind.NUM, c.scale(), c.hi().negate(), c.lo().negate(), !c.wide(), "(-" + c.src() + ")", "(-" + c.asLong() + ")");
+            }
+            case Expr.Cmp c -> compare(c.op(), gen(c.left()), gen(c.right()));
+            case Expr.And a -> bool("(" + cond(a.left()) + " && " + cond(a.right()) + ")");
+            case Expr.Or o -> bool("(" + cond(o.left()) + " || " + cond(o.right()) + ")");
+            case Expr.Not n -> bool("(!" + cond(n.child()) + ")");
+            case Expr.In i -> in(gen(i.value()), i.list());
+            case Expr.Case k -> {
+                String cond = cond(k.cond());
+                Code a = num(k.then());
+                Code b = num(k.otherwise());
+                int s = Math.max(a.scale(), b.scale());
+                a = rescale(a, s);
+                b = rescale(b, s);
+                yield numeric(Kind.NUM, s, a.lo().min(b.lo()), a.hi().max(b.hi()), !a.wide() && !b.wide(), "(" + cond + " ? " + a.src() + " : " + b.src() + ")",
+                        "(" + cond + " ? " + a.asLong() + " : " + b.asLong() + ")");
+            }
+        };
+    }
+
+    private Code column(String name) {
+        Column c = columns.get(name);
+        if (c == null) {
+            throw new IllegalArgumentException("column " + name + " is not an input of this kernel");
+        }
+        String read = vars.get(name) + ".get(row)";
+        BigInteger lo = BigInteger.valueOf(c.lo());
+        BigInteger hi = BigInteger.valueOf(c.hi());
+        boolean wide = c.wire() == ai.beestream.jitexec.columnar.WireType.I64;
+        return switch (c.type().kind()) {
+            case INTEGER, DECIMAL -> new Code(read, Kind.NUM, c.type().scale(), lo, hi, null, null, wide);
+            case DATE -> new Code(read, Kind.DATE, 0, lo, hi, null, null, wide);
+            case STRING -> new Code(read, Kind.CODE, 0, lo, hi, c.dictionary(), null, false);
+        };
+    }
+
+    private static Code number(BigDecimal v) {
+        BigDecimal x = v.scale() < 0 ? v.setScale(0) : v;
+        BigInteger u = x.unscaledValue();
+        if (u.compareTo(LONG_MAX) > 0 || u.compareTo(LONG_MIN) < 0) {
+            throw new ArithmeticException("literal " + v + " does not fit 64 bits");
+        }
+        boolean narrow = fitsInt(u, u);
+        return new Code(literal(u.longValue(), narrow), Kind.NUM, x.scale(), u, u, null, null, !narrow);
+    }
+
+    private static String literal(long v, boolean narrow) {
+        String s = narrow ? String.valueOf(v) : v + "L";
+        return v < 0 ? "(" + s + ")" : s;
+    }
+
+    private Code num(Expr e) {
+        Code c = gen(e);
+        if (c.kind() != Kind.NUM) {
+            throw new IllegalArgumentException("arithmetic on " + c.kind() + ": " + e);
+        }
+        return c;
+    }
+
+    private String cond(Expr e) {
+        return condition(e).src();
+    }
+
+    private static Code bool(String src) {
+        return new Code(src, Kind.BOOL, 0, BigInteger.ZERO, BigInteger.ONE, null, null, false);
+    }
+
+    private static Code checked(Code c) {
+        if (c.hi().compareTo(LONG_MAX) > 0 || c.lo().compareTo(LONG_MIN) < 0) {
+            throw new ArithmeticException("may overflow 64 bits (range [" + c.lo() + ", " + c.hi() + "]): " + c.src());
+        }
+        return c;
+    }
+
+    /** {@code c} with {@code scale} digits after the point. */
+    static Code rescale(Code c, int scale) {
+        if (scale == c.scale()) {
+            return c;
+        }
+        BigInteger f = BigInteger.TEN.pow(scale - c.scale());
+        BigInteger lo = c.lo().multiply(f);
+        BigInteger hi = c.hi().multiply(f);
+        return numeric(c.kind(), scale, lo, hi, !c.wide(), "(" + c.src() + " * " + f + ")", "(" + c.asLong() + " * " + f + "L)");
+    }
+
+    private static Code arith(char op, Code a, Code b) {
+        if (op == '*') {
+            List<BigInteger> p = List.of(a.lo().multiply(b.lo()), a.lo().multiply(b.hi()), a.hi().multiply(b.lo()), a.hi().multiply(b.hi()));
+            BigInteger lo = p.stream().min(BigInteger::compareTo).orElseThrow();
+            BigInteger hi = p.stream().max(BigInteger::compareTo).orElseThrow();
+            return numeric(Kind.NUM, a.scale() + b.scale(), lo, hi, !a.wide() && !b.wide(), "(" + a.src() + " * " + b.src() + ")",
+                    "(" + a.asLong() + " * " + b.asLong() + ")");
+        }
+        int s = Math.max(a.scale(), b.scale());
+        a = rescale(a, s);
+        b = rescale(b, s);
+        return switch (op) {
+            case '+' -> numeric(Kind.NUM, s, a.lo().add(b.lo()), a.hi().add(b.hi()), !a.wide() && !b.wide(), "(" + a.src() + " + " + b.src() + ")",
+                    "(" + a.asLong() + " + " + b.asLong() + ")");
+            case '-' -> numeric(Kind.NUM, s, a.lo().subtract(b.hi()), a.hi().subtract(b.lo()), !a.wide() && !b.wide(), "(" + a.src() + " - " + b.src() + ")",
+                    "(" + a.asLong() + " - " + b.asLong() + ")");
+            default -> throw new IllegalArgumentException("operator " + op);
+        };
+    }
+
+    private static Code compare(String op, Code a, Code b) {
+        if (a.kind() == Kind.TEXT && b.kind() == Kind.CODE) {
+            return compare(flip(op), b, a);
+        }
+        if (a.kind() == Kind.CODE) {
+            if (b.kind() == Kind.TEXT) {
+                if (!op.equals("==") && !op.equals("!=")) {
+                    throw new UnsupportedOperationException("only = and <> compare a string column with a literal");
+                }
+                // A literal missing from the dictionary gets code -1, which no row has.
+                return bool("(" + a.src() + " " + op + " " + a.dict().codeOf(b.text()) + ")");
+            }
+            if (b.kind() == Kind.CODE && a.dict() == b.dict()) {
+                return bool("(" + a.src() + " " + op + " " + b.src() + ")");
+            }
+            throw new UnsupportedOperationException("string comparison of " + a.kind() + " and " + b.kind());
+        }
+        if ((a.kind() == Kind.DATE && b.kind() == Kind.DATE) || (a.kind() == Kind.NUM && b.kind() == Kind.NUM)) {
+            int s = Math.max(a.scale(), b.scale());
+            Code x = rescale(a, s);
+            Code y = rescale(b, s);
+            boolean narrow = !x.wide() && !y.wide();
+            return bool("(" + (narrow ? x.src() : x.asLong()) + " " + op + " " + (narrow ? y.src() : y.asLong()) + ")");
+        }
+        throw new IllegalArgumentException("cannot compare " + a.kind() + " with " + b.kind());
+    }
+
+    private static String flip(String op) {
+        return switch (op) {
+            case "<" -> ">";
+            case "<=" -> ">=";
+            case ">" -> "<";
+            case ">=" -> "<=";
+            default -> op;
+        };
+    }
+
+    private Code in(Code v, List<Expr> list) {
+        List<String> terms = new ArrayList<>();
+        for (Expr x : list) {
+            Code c = gen(x);
+            if (v.kind() == Kind.CODE && c.kind() == Kind.TEXT && v.dict().codeOf(c.text()) < 0) {
+                continue;
+            }
+            terms.add(compare("==", v, c).src());
+        }
+        return bool(terms.isEmpty() ? "false" : "(" + String.join(" || ", terms) + ")");
+    }
+
+    /** True if {@code type} can be a group key: a dictionary code or a small integer range. */
+    public static boolean groupable(Column c) {
+        return c.type().kind() == SqlType.Kind.STRING || (c.type().kind() == SqlType.Kind.INTEGER && c.hi() - c.lo() < (1 << 16));
+    }
+}

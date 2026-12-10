@@ -3,3 +3,4 @@ build/
 *.class
 *.nsys-rep
 *.sqlite
+target/
