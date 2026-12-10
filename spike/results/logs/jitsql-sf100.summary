@@ -1,0 +1,8 @@
+q1: cpu 2695 ms, jitsql 3937 ms, 0.68x, DIFFER, gpu nodes 1
+q3: cpu 9368 ms, jitsql 7838 ms, 1.20x, match, gpu nodes 1
+q6: cpu 1010 ms, jitsql 3077 ms, 0.33x, DIFFER, gpu nodes 1
+q12: cpu 3601 ms, jitsql 3514 ms, 1.02x, match, gpu nodes 1
+| q1 | 2695 | 3937 | 0.68x | DIFFER | 1 |
+| q3 | 9368 | 7838 | 1.20x | identical | 1 |
+| q6 | 1010 | 3077 | 0.33x | DIFFER | 1 |
+| q12 | 3601 | 3514 | 1.02x | identical | 1 |

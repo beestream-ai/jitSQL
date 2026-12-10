@@ -1,0 +1,30 @@
+Results:
+ROW<l_shipmode:VARCHAR,high_line_count:BIGINT,low_line_count:BIGINT>
+{MAIL, 62071, 93045}
+{SHIP, 62426, 93261}
+
+Execution time: 246ms
+Splits total: 190, finished: 190
+-- OrderBy[8][l_shipmode ASC NULLS LAST] -> l_shipmode:VARCHAR, high_line_count:BIGINT, low_line_count:BIGINT
+   Output: 2 rows (96B, 1 batches), Cpu time: 126.72us, Wall time: 205.36us, Blocked wall time: 0ns, Peak memory: 64.44KB, Memory allocations: 5, Threads: 1, CPU breakdown: B/I/O/F (65.36us/7.64us/25.84us/27.88us)
+  -- Aggregation[7][FINAL [l_shipmode] high_line_count := sum("high_line_count"), low_line_count := sum("low_line_count")] -> l_shipmode:VARCHAR, high_line_count:BIGINT, low_line_count:BIGINT
+     Output: 2 rows (383.72KB, 1 batches), Cpu time: 461.24us, Wall time: 627.17us, Blocked wall time: 0ns, Peak memory: 452.38KB, Memory allocations: 9, Threads: 1, CPU breakdown: B/I/O/F (95.00us/246.08us/89.88us/30.28us)
+    -- LocalPartition[6][GATHER] -> l_shipmode:VARCHAR, high_line_count:BIGINT, low_line_count:BIGINT
+       Output: 80 rows (14.99MB, 40 batches), Cpu time: 4.69ms, Wall time: 9.48ms, Blocked wall time: 213.19ms, Peak memory: 0B, Memory allocations: 0, CPU breakdown: B/I/O/F (2.49ms/579.08us/888.52us/724.44us)
+       LocalPartition: Input: 80 rows (14.99MB, 40 batches), Output: 80 rows (14.99MB, 40 batches), Cpu time: 4.47ms, Wall time: 9.18ms, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 128, CPU breakdown: B/I/O/F (2.45ms/579.08us/720.60us/724.00us)
+       LocalExchange: Input: 80 rows (14.99MB, 40 batches), Output: 80 rows (14.99MB, 40 batches), Cpu time: 217.00us, Wall time: 293.80us, Blocked wall time: 213.19ms, Peak memory: 0B, Memory allocations: 0, Threads: 1, CPU breakdown: B/I/O/F (48.64us/0ns/167.92us/440ns)
+      -- Aggregation[5][PARTIAL [l_shipmode] high_line_count := sum(ROW["high_line_count_partial"]), low_line_count := sum(ROW["low_line_count_partial"])] -> l_shipmode:VARCHAR, high_line_count:BIGINT, low_line_count:BIGINT
+         Output: 80 rows (14.99MB, 40 batches), Cpu time: 33.93ms, Wall time: 41.63ms, Blocked wall time: 0ns, Peak memory: 846.00KB, Memory allocations: 768, Threads: 128, CPU breakdown: B/I/O/F (4.59ms/18.99ms/8.97ms/1.37ms)
+        -- Project[4][expressions: (l_shipmode:VARCHAR, ROW["l_shipmode"]), (high_line_count_partial:BIGINT, if(or(eq(ROW["o_orderpriority"],1-URGENT),eq(ROW["o_orderpriority"],2-HIGH)),1,0)), (low_line_count_partial:BIGINT, if(and(neq(ROW["o_orderpriority"],1-URGENT),neq(ROW["o_orderpriority"],2-HIGH)),1,0))] -> l_shipmode:VARCHAR, high_line_count_partial:BIGINT, low_line_count_partial:BIGINT
+           Output: 310803 rows (17.44MB, 1545 batches), Cpu time: 44.54ms, Wall time: 52.31ms, Blocked wall time: 0ns, Peak memory: 1.00KB, Memory allocations: 3330, Threads: 128, CPU breakdown: B/I/O/F (4.40ms/1.00ms/38.06ms/1.08ms)
+          -- HashJoin[3][INNER o_orderkey=l_orderkey] -> l_shipmode:VARCHAR, o_orderpriority:VARCHAR
+             Output: 310803 rows (6.06MB, 1545 batches), Cpu time: 273.87ms, Wall time: 1.36s, Blocked wall time: 32.00s, Peak memory: 2.47MB, Memory allocations: 855, CPU breakdown: B/I/O/F (49.83ms/153.30ms/20.09ms/50.65ms)
+             HashBuild: Input: 310803 rows (43.73MB, 6177 batches), Output: 0 rows (0B, 0 batches), Cpu time: 191.31ms, Wall time: 271.78ms, Blocked wall time: 7.57s, Peak memory: 2.43MB, Memory allocations: 569, Threads: 128, CPU breakdown: B/I/O/F (11.99ms/126.37ms/4.14ms/48.82ms)
+             HashProbe: Input: 291909 rows (140.51MB, 1545 batches), Output: 310803 rows (6.06MB, 1545 batches), Cpu time: 82.57ms, Wall time: 1.09s, Blocked wall time: 24.43s, Peak memory: 33.00KB, Memory allocations: 286, Threads: 128, CPU breakdown: B/I/O/F (37.84ms/26.93ms/15.96ms/1.83ms)
+            -- TableScan[2][table: orders] -> o_orderkey:BIGINT, o_orderpriority:VARCHAR
+               Input: 291909 rows (151.20MB, 1545 batches), Raw Input: 15000000 rows (72.46MB), Output: 291909 rows (151.20MB, 1545 batches), Cpu time: 361.25ms, Wall time: 406.39ms, Blocked wall time: 0ns, Peak memory: 219.74MB, Memory allocations: 8012, Threads: 128, Splits: 40, DynamicFilter producer plan nodes: 3, CPU breakdown: B/I/O/F (1.10ms/0ns/360.05ms/95.44us)
+            -- Filter[1][expression: lt(ROW["l_shipdate"],ROW["l_commitdate"])] -> l_receiptdate:DATE, l_orderkey:BIGINT, l_commitdate:DATE, l_shipmode:VARCHAR, l_shipdate:DATE
+               Output: 310803 rows (43.73MB, 6177 batches), Cpu time: 105.15ms, Wall time: 131.87ms, Blocked wall time: 0ns, Peak memory: 2.81KB, Memory allocations: 6460, Threads: 128, CPU breakdown: B/I/O/F (11.26ms/4.12ms/86.83ms/2.94ms)
+              -- TableScan[0][table: lineitem, range filters: [(l_commitdate, BigintRange: [-9223372036854775808, 9130] no nulls), (l_receiptdate, BigintRange: [8766, 9130] no nulls), (l_shipdate, BigintRange: [-9223372036854775808, 9130] no nulls), (l_shipmode, Filter(BytesValues, deterministic, no nulls))], remaining filter: (lt(ROW["l_commitdate"],ROW["l_receiptdate"]))] -> l_receiptdate:DATE, l_orderkey:BIGINT, l_commitdate:DATE, l_shipmode:VARCHAR, l_shipdate:DATE
+                 Input: 1644209 rows (258.49MB, 6177 batches), Raw Input: 59986052 rows (413.47MB), Output: 1644209 rows (258.49MB, 6177 batches), Cpu time: 2.37s, Wall time: 15.94s, Blocked wall time: 234.65ms, Peak memory: 187.85MB, Memory allocations: 64746, Threads: 128, Splits: 150, CPU breakdown: B/I/O/F (4.08ms/0ns/2.36s/63.08us)
+

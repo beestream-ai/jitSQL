@@ -1,0 +1,24 @@
+Results:
+ROW<l_returnflag:VARCHAR,l_linestatus:VARCHAR,a0:DOUBLE,a1:DOUBLE,a2:DOUBLE,a3:DOUBLE,a4:DOUBLE,a5:DOUBLE,a6:DOUBLE,a7:BIGINT>
+{A, F, 377518399, 566065727797.25, 537759104278.0645, ...5 more}
+{N, F, 9851614, 14767438399.170004, 14028805792.211401, ...5 more}
+{N, O, 743124873, 1114302286901.8792, 1058580922144.9626, ...5 more}
+{R, F, 377732830, 566431054976, 538110922664.7676, ...5 more}
+
+Execution time: 243ms
+Splits total: 150, finished: 150
+-- OrderBy[5][l_returnflag ASC NULLS LAST, l_linestatus ASC NULLS LAST] -> l_returnflag:VARCHAR, l_linestatus:VARCHAR, a0:DOUBLE, a1:DOUBLE, a2:DOUBLE, a3:DOUBLE, a4:DOUBLE, a5:DOUBLE, a6:DOUBLE, a7:BIGINT
+   Output: 4 rows (448B, 1 batches), Cpu time: 436.80us, Wall time: 728.13us, Blocked wall time: 0ns, Peak memory: 65.44KB, Memory allocations: 12, Threads: 1, CPU breakdown: B/I/O/F (236.44us/16.60us/103.96us/79.80us)
+  -- Aggregation[4][FINAL [l_returnflag, l_linestatus] a0 := sum("a0"), a1 := sum("a1"), a2 := sum("a2"), a3 := sum("a3"), a4 := avg("a4"), a5 := avg("a5"), a6 := avg("a6"), a7 := count("a7")] -> l_returnflag:VARCHAR, l_linestatus:VARCHAR, a0:DOUBLE, a1:DOUBLE, a2:DOUBLE, a3:DOUBLE, a4:DOUBLE, a5:DOUBLE, a6:DOUBLE, a7:BIGINT
+     Output: 4 rows (1.12MB, 1 batches), Cpu time: 2.24ms, Wall time: 3.41ms, Blocked wall time: 0ns, Peak memory: 1.20MB, Memory allocations: 16, Threads: 1, CPU breakdown: B/I/O/F (362.68us/1.37ms/396.24us/110.00us)
+    -- LocalPartition[3][GATHER] -> l_returnflag:VARCHAR, l_linestatus:VARCHAR, a0:DOUBLE, a1:DOUBLE, a2:DOUBLE, a3:DOUBLE, a4:ROW<"":DOUBLE,"":BIGINT>, a5:ROW<"":DOUBLE,"":BIGINT>, a6:ROW<"":DOUBLE,"":BIGINT>, a7:BIGINT
+       Output: 512 rows (179.85MB, 128 batches), Cpu time: 13.60ms, Wall time: 19.32ms, Blocked wall time: 208.58ms, Peak memory: 0B, Memory allocations: 0, CPU breakdown: B/I/O/F (8.12ms/3.38ms/1.52ms/590.88us)
+       LocalPartition: Input: 512 rows (179.85MB, 128 batches), Output: 512 rows (179.85MB, 128 batches), Cpu time: 12.51ms, Wall time: 17.95ms, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 128, CPU breakdown: B/I/O/F (7.94ms/3.38ms/605.56us/588.72us)
+       LocalExchange: Input: 512 rows (179.85MB, 128 batches), Output: 512 rows (179.85MB, 128 batches), Cpu time: 1.09ms, Wall time: 1.37ms, Blocked wall time: 208.58ms, Peak memory: 0B, Memory allocations: 0, Threads: 1, CPU breakdown: B/I/O/F (176.72us/0ns/916.00us/2.16us)
+      -- Aggregation[2][PARTIAL [l_returnflag, l_linestatus] a0 := sum(ROW["l_quantity"]), a1 := sum(ROW["l_extendedprice"]), a2 := sum(ROW["l_sum_disc_price"]), a3 := sum(ROW["l_sum_charge"]), a4 := avg(ROW["l_quantity"]), a5 := avg(ROW["l_extendedprice"]), a6 := avg(ROW["l_discount"]), a7 := count(0)] -> l_returnflag:VARCHAR, l_linestatus:VARCHAR, a0:DOUBLE, a1:DOUBLE, a2:DOUBLE, a3:DOUBLE, a4:ROW<"":DOUBLE,"":BIGINT>, a5:ROW<"":DOUBLE,"":BIGINT>, a6:ROW<"":DOUBLE,"":BIGINT>, a7:BIGINT
+         Output: 512 rows (179.85MB, 128 batches), Cpu time: 1.59s, Wall time: 1.75s, Blocked wall time: 0ns, Peak memory: 3.20MB, Memory allocations: 4096, Threads: 128, CPU breakdown: B/I/O/F (16.65ms/1.52s/44.33ms/4.23ms)
+        -- Project[1][expressions: (l_returnflag:VARCHAR, ROW["l_returnflag"]), (l_linestatus:VARCHAR, ROW["l_linestatus"]), (l_quantity:DOUBLE, ROW["l_quantity"]), (l_extendedprice:DOUBLE, ROW["l_extendedprice"]), (l_sum_disc_price:DOUBLE, multiply(ROW["l_extendedprice"],minus(1,ROW["l_discount"]))), (l_sum_charge:DOUBLE, multiply(multiply(ROW["l_extendedprice"],minus(1,ROW["l_discount"])),plus(1,ROW["l_tax"]))), (l_discount:DOUBLE, ROW["l_discount"])] -> l_returnflag:VARCHAR, l_linestatus:VARCHAR, l_quantity:DOUBLE, l_extendedprice:DOUBLE, l_sum_disc_price:DOUBLE, l_sum_charge:DOUBLE, l_discount:DOUBLE
+           Output: 59142609 rows (2.20GB, 6177 batches), Cpu time: 514.64ms, Wall time: 693.61ms, Blocked wall time: 0ns, Peak memory: 192.00KB, Memory allocations: 12354, Threads: 128, CPU breakdown: B/I/O/F (12.83ms/6.02ms/492.07ms/3.73ms)
+          -- TableScan[0][table: lineitem, range filters: [(l_shipdate, BigintRange: [-9223372036854775808, 10471] no nulls)]] -> l_returnflag:VARCHAR, l_linestatus:VARCHAR, l_quantity:DOUBLE, l_extendedprice:DOUBLE, l_discount:DOUBLE, l_tax:DOUBLE, l_shipdate:DATE
+             Input: 59142609 rows (6.58GB, 6177 batches), Raw Input: 59986052 rows (576.96MB), Output: 59142609 rows (6.58GB, 6177 batches), Cpu time: 4.67s, Wall time: 19.93s, Blocked wall time: 544.48ms, Peak memory: 94.27MB, Memory allocations: 41392, Threads: 128, Splits: 150, CPU breakdown: B/I/O/F (5.85ms/0ns/4.67s/64.96us)
+

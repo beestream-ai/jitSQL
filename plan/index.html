@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TornadoVM engine: implementation plan</title>
+<meta name="claude:search" content="Implementation plan for a Velox-class query engine on TornadoVM. It opens with a four-week spike that runs TPC-H Q1, Q3, Q6 and Q12 against Velox CPU, Velox with cuDF and DuckDB on an A100, with a measurement protocol and go, pivot or stop criteria. A phase timeline, per-phase deliverables and exit gates, a TornadoVM upstream track and risks follow.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: an engineering plan; exact, decision-first.
+   IDEA: the construction schedule that goes with the architect's section drawing.
+   PICTURE: a phase timeline with the spike's decision gate drawn as the hinge.
+   COLOUR and TYPE: white, black, concrete planes; safety yellow only on the spike; Hanken Grotesk.
+   LAYOUT: decision and timeline first, then spike detail, protocol, phases, upstream track, risks. */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#1a1a19);--ink:light-dark(#111111,#ecebe6);--mute:light-dark(#5d5d58,#a4a39c);--plane:light-dark(#d8d8d4,#33332f);--line:light-dark(#b9b9b3,#4a4a45);--y:#ffe600}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+.plane{background:var(--plane)}
+h1{font-weight:500;font-size:clamp(30px,4vw,44px);line-height:1.05;margin:0 0 14px;text-wrap:balance;max-width:24ch}
+h2{font-weight:500;font-size:28px;line-height:1.1;margin:0 0 12px;text-wrap:balance}
+h3{font-size:17px;margin:22px 0 6px}
+p{max-width:72ch;margin:0 0 14px}
+.lede{font-size:17px;color:var(--mute)}
+.note{font-size:14px;color:var(--mute)}
+code{font-size:14px;overflow-wrap:anywhere}
+pre{overflow-x:auto;background:var(--plane);padding:14px 16px;font-size:13px;line-height:1.5;margin:0}
+.cp{display:flex;justify-content:flex-end;margin:18px 0 0}
+button{font:inherit;font-size:14px;min-height:44px;padding:0 16px;background:var(--bg);color:var(--ink);border:1px solid var(--ink);cursor:pointer}
+button:focus-visible{outline:3px solid var(--y);outline-offset:2px}
+/* timeline */
+.tl{margin:22px 0 8px}
+.tr{display:grid;grid-template-columns:minmax(0,190px) minmax(0,1fr);gap:12px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)}
+.tr .nm{font-size:14px;font-weight:700;line-height:1.25}.tr .nm span{display:block;font-weight:400;color:var(--mute);font-size:13px}
+.trk{position:relative;height:30px}
+.bar{position:absolute;top:3px;height:24px;background:var(--plane);font-size:12.5px;padding:3px 8px;white-space:nowrap;overflow:hidden}
+.bar.sp{background:var(--y);color:#111}.bar.up{background:none;border:1px dashed var(--ink)}
+.lb{position:absolute;top:7px;font-size:12.5px;white-space:nowrap;color:var(--mute)}
+.gate{position:absolute;top:0;width:2px;height:30px;background:var(--ink)}
+.ax{display:grid;grid-template-columns:minmax(0,190px) minmax(0,1fr);gap:12px;font-size:12px;color:var(--mute)}
+.ax .ticks{position:relative;height:18px}.ax .ticks span{position:absolute;transform:translateX(-50%)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:26px 48px}
+ul,ol{padding-left:20px;margin:0}li{margin:0 0 9px;max-width:72ch}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;vertical-align:top;padding:9px 12px 9px 0;border-bottom:1px solid var(--line)}
+th{font-size:14px}
+td:first-child{font-weight:500}
+.go td:first-child{white-space:nowrap}
+.k{display:inline-block;padding:0 8px;font-size:13px;border:1px solid var(--ink);white-space:nowrap}
+.k.y{background:var(--y);color:#111;border-color:var(--y)}
+.phase{border-top:2px solid var(--ink);padding-top:14px}
+.phase h3{margin-top:0;font-size:20px;font-weight:500}
+.phase .wk{font-size:14px;color:var(--mute);margin:0 0 8px}
+.scroll{overflow-x:auto}
+@page{size:A4;margin:12mm}
+@media print{:root{color-scheme:light}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}body{font-size:13px}.band{padding:14px 0}.cp{display:none}h1{font-size:30px}h2{font-size:22px}tr,li,.phase,.tr,pre{break-inside:avoid}h2,h3{break-after:avoid}}
+@media(max-width:600px){.tr,.ax{grid-template-columns:minmax(0,1fr)}.ax>span:first-child{display:none}.bar{font-size:11px;padding:3px 4px}table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;font-weight:700}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<section class="band"><div class="wrap">
+<h1>Implementation plan: a Velox-class engine on TornadoVM</h1>
+<p class="lede">Build nothing broad until a four-week spike answers one question: on real TPC-H, does a standalone TornadoVM engine beat Velox, and by how much, end to end and with data on the device? The spike measures Velox in week 1, before any engine code, so every target after it is a number.</p>
+<div class="tl" id="tl" role="img" aria-label="Timeline over 48 weeks: spike weeks 1 to 4 with a go, pivot or stop gate at week 4; core library weeks 5 to 10; device-resident pipelines weeks 9 to 16; operator breadth weeks 17 to 28; scale-out and front ends weeks 29 to 38; AI operators and TPC-DS weeks 39 to 48; TornadoVM upstream work runs alongside from week 3."></div>
+<div class="ax"><span></span><div class="ticks" id="ticks"></div></div>
+<p class="note" style="margin-top:14px">Weeks count from the spike's start. One engineer full time on the engine, plus upstream TornadoVM work as it becomes blocking. The black line at week 4 is the decision gate.</p>
+</div></section>
+
+<section class="band plane"><div class="wrap">
+<h2>Spike: four weeks, four queries, three engines</h2>
+<p>A standalone Java harness with no Spark, so it is compared like for like with Velox's own TPC-H benchmark binary. It reuses jitsql's kernels and expression code; nothing is extracted into a library yet.</p>
+<div class="cols">
+<div>
+<h3>Queries, chosen for what each tests</h3>
+<table class="stack"><thead><tr><th>Query</th><th>Tests</th></tr></thead><tbody>
+<tr><td>Q1</td><td>Decimal aggregation over one scan. jitsql's best case (4.76× vs Spark).</td></tr>
+<tr><td>Q6</td><td>Selective scan with one sum. jitsql's worst case (0.48×): transfer-bound.</td></tr>
+<tr><td>Q3</td><td>Two joins, aggregate, top-10. The first real join on the device.</td></tr>
+<tr><td>Q12</td><td>Join plus <code>case when</code> and a string <code>in</code> on dictionary ids.</td></tr>
+</tbody></table>
+</div>
+<div>
+<h3>Compared against</h3>
+<table class="stack"><thead><tr><th>Engine</th><th>Role</th></tr></thead><tbody>
+<tr><td>Velox CPU</td><td>Primary baseline: its <code>velox_tpch_benchmark</code>, all physical cores, hot cache.</td></tr>
+<tr><td>Velox + cuDF</td><td>The GPU competitor: Velox's experimental cuDF backend, where it builds.</td></tr>
+<tr><td>DuckDB</td><td>Answer checker and a second, well-known CPU number.</td></tr>
+<tr><td>jitsql (Spark)</td><td>Context only: shows what dropping Spark buys.</td></tr>
+</tbody></table>
+</div>
+</div>
+
+<h3>Week by week</h3>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Week</th><th>Work</th><th>Done when</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Generate TPC-H SF10 and SF100 Parquet once for all engines. Build Velox (release, pinned commit) on caprica and cyclone; build the cuDF backend where it builds. Run Velox, DuckDB and jitsql on the four queries. Write the result schema and run script.</td><td>A baseline table with every number below except ours, results cross-checked.</td></tr>
+<tr><td>2</td><td>Harness: Parquet into TornadoVM native arrays, a hand-built plan per query, jitsql's generated filter, project and aggregate kernels. Q1 and Q6 end to end. Pinned host staging, if TornadoVM allows it; else recorded as a gap.</td><td>Q1 and Q6 correct at SF10, with a time breakdown.</td></tr>
+<tr><td>3</td><td>Q3 and Q12: device hash build and probe from jitsql's columnar join kernels, top-N on the host. Device-resident mode: tables uploaded once, each query captured as one TaskGraph and replayed under CUDA graphs.</td><td>All four correct at SF10 and SF100, both modes.</td></tr>
+<tr><td>4</td><td>Measurement campaign on the A100 (primary) and 5070 Ti, then one Nsight Systems trace per query. Report with the gate decision.</td><td>Report published; go, pivot or stop decided.</td></tr>
+</tbody></table></div>
+</div></section>
+
+<section class="band"><div class="wrap cols">
+<div>
+<h2>Measurement protocol</h2>
+<ul>
+<li><b>Same files.</b> One Parquet generation per scale factor, same row-group size, read by every engine. Column types (decimal or double) recorded and identical across engines.</li>
+<li><b>Two timing scopes.</b> <i>End to end</i>: Parquet in the OS page cache, query start to last row on the host. <i>Device-resident</i>: tables already on the GPU, query start to result on the host. Velox has no device-resident mode on CPU; its hot-cache run is the counterpart.</li>
+<li><b>Breakdown for us.</b> Decode, host-to-device, kernels, device-to-host, host work. Cold first run (JIT compile) reported apart, never mixed into medians.</li>
+<li><b>Runs.</b> One warm-up, then 9 runs; median and fastest. Engines interleaved per round, so drift hits all of them.</li>
+<li><b>Machine.</b> One experiment per machine, GPU idle-checked before every run. caprica's CPU baselines varied up to 2.5× on a busy host, so CPU runs need the machine to themselves.</li>
+<li><b>Correctness.</b> Every result diffed against DuckDB; decimals exact, doubles to 1e-9 relative.</li>
+<li><b>Provenance.</b> Commits of Velox, TornadoVM, jitsql; driver, CUDA, JDK; written next to every number.</li>
+</ul>
+</div>
+<div>
+<h2>Machines</h2>
+<table class="stack"><thead><tr><th>Host</th><th>Use</th></tr></thead><tbody>
+<tr><td>caprica</td><td>Primary. A100 80 GB PCIe, aarch64, 128 cores. Where jitsql's numbers come from; SF100 fits on the device.</td></tr>
+<tr><td>cyclone</td><td>RTX 5070 Ti, i9-13900K, x86. SF10 only on the device. Fallback host for Velox + cuDF if it does not build on aarch64.</td></tr>
+<tr><td>Mac M4 Pro</td><td>Metal portability check, Q1 and Q6 only. Not timed against Velox.</td></tr>
+</tbody></table>
+<h3>Velox baseline, week 1</h3>
+<pre id="cmd">velox_tpch_benchmark \
+  --data_path=/data/tpch-sf100 --data_format=parquet \
+  --run_query_verbose=1 --num_drivers=128 \
+  --num_repeats=9
+# check every flag against the pinned commit's --help</pre>
+<div class="cp"><button id="copy" type="button">Copy command</button></div>
+</div>
+</div></section>
+
+<section class="band plane"><div class="wrap">
+<h2>The gate at week 4</h2>
+<p>Proposed thresholds, measured at SF100 on the A100. Adjust them before week 1 ends, once Velox's numbers are known.</p>
+<div class="scroll"><table class="stack go">
+<thead><tr><th>Outcome</th><th>If</th><th>Then</th></tr></thead>
+<tbody>
+<tr><td><span class="k y">Go</span></td><td>Device-resident at least 3× faster than Velox CPU on 3 of 4 queries; end to end at least at parity on Q1 and Q3; within 2× of Velox + cuDF; every result identical.</td><td>Start phase 1 as planned.</td></tr>
+<tr><td><span class="k">Pivot</span></td><td>Device-resident wins, but host-to-device copies take more than half of end-to-end time.</td><td>Move device Parquet decode and a GPU-resident table cache to the front of phase 2; position the engine for repeated queries over hot data first.</td></tr>
+<tr><td><span class="k">Stop</span></td><td>Device-resident under 1.5× of Velox CPU on most queries.</td><td>The kernels are not competitive. Fix kernels and TornadoVM code generation before any engine work.</td></tr>
+</tbody></table></div>
+</div></section>
+
+<section class="band"><div class="wrap">
+<h2>Phases after the gate</h2>
+<div class="cols" id="phases"></div>
+</div></section>
+
+<section class="band plane"><div class="wrap cols">
+<div>
+<h2>TornadoVM upstream track</h2>
+<p>Runs beside the engine from week 3. Each item lands as its own TornadoVM pull request, with a test.</p>
+<ul>
+<li><b>Pinned host arrays.</b> jitsql's spike found staging copies 4 to 5× slower on some runs from pageable memory. Needed by phase 2.</li>
+<li><b>Device-side sizes between tasks.</b> Filter and join output counts passed on the device, no host round trip. Needed by phase 2.</li>
+<li><b>Stream per execution plan.</b> Concurrent pipelines overlap upload and compute. Phase 2.</li>
+<li><b>Strings.</b> Offsets plus bytes, with compare, <code>like</code> and substring kernels on every backend. Phase 3.</li>
+<li><b>Persistent plan cache.</b> Compiled kernels kept across JVM restarts, so new query shapes skip JIT time. Phase 3.</li>
+<li><b>Dynamic local memory and 16-byte copies on HIP and Metal.</b> CUDA is in PRs #1382 and #1384. Phase 6.</li>
+</ul>
+</div>
+<div>
+<h2>Risks</h2>
+<ul>
+<li><b>Velox build cost.</b> A large C++ build with many dependencies. Use its setup scripts or container; budget two days in week 1.</li>
+<li><b>Velox + cuDF on aarch64.</b> May not build there. Then run it on an x86 CUDA host and compare against our run on the same GPU.</li>
+<li><b>Unequal plans.</b> Velox's plans for these queries are hand-built in its query builder. Match join order and filters in our plans, and record both.</li>
+<li><b>Transfer-bound queries.</b> Q6 may stay slower end to end until device decode exists. The pivot path covers it.</li>
+<li><b>JIT latency.</b> First-run compile can exceed a short query's time. Reported apart in the spike; persistent cache in phase 3.</li>
+<li><b>Device memory.</b> SF100 fits 80 GB; SF1000 does not on one GPU. Spill and multi-GPU wait for phases 3 and 4.</li>
+</ul>
+</div>
+</div></section>
+
+<section class="band"><div class="wrap">
+<p class="note">Thresholds, weeks and the engine name (jitexec, a working name) are proposals. jitsql figures are from its phase 0 and phase 1 reports (TPC-H SF10, A100).</p>
+</div></section>
+
+<script>
+{
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const W=48;
+const rows=[
+ {n:'Spike',d:'Velox comparison',s:1,e:4,c:'sp',t:'Q1, Q3, Q6, Q12 vs Velox'},
+ {n:'1. Core library',d:'extract from jitsql',s:5,e:10,t:'columnar, expr, runtime, kernels'},
+ {n:'2. Device pipelines',d:'performance base',s:9,e:16,t:'resident data, replay, decode'},
+ {n:'3. Operator breadth',d:'TPC-H 22/22',s:17,e:28,t:'joins, sort, window, strings, spill'},
+ {n:'4. Scale out',d:'front ends',s:29,e:38,t:'NCCL, Flight, Spark Connect'},
+ {n:'5. AI operators',d:'TPC-DS',s:39,e:48,t:'llm, forecast, knn, graph'},
+ {n:'TornadoVM upstream',d:'alongside',s:3,e:40,c:'up',t:'pinned arrays, sizes, streams, strings'}
+];
+const pct=w=>((w-1)/W*100);
+document.getElementById('tl').innerHTML=rows.map(r=>{
+ const l=pct(r.s),w=(r.e-r.s+1)/W*100,end=l+w;
+ const lab=w>=40?'':end<=70?`<span class="lb" style="left:calc(${end}% + 8px)">${esc(r.t)}</span>`:`<span class="lb" style="right:calc(${100-l}% + 8px);text-align:right">${esc(r.t)}</span>`;
+ return `<div class="tr"><div class="nm">${esc(r.n)}<span>${esc(r.d)}</span></div><div class="trk"><div class="bar ${r.c||''}" style="left:${l}%;width:${w}%">${w>=40?esc(r.t):''}</div>${lab}<div class="gate" style="left:${pct(5)}%"></div></div></div>`}).join('');
+document.getElementById('ticks').innerHTML=[1,5,13,25,37,48].map(w=>w===48?`<span style="right:0;transform:none">wk 48</span>`:`<span style="left:${pct(w)}%">wk ${w}</span>`).join('');
+
+const ph=[
+ {t:'1. Core library',w:'Weeks 5 to 10',g:['Split jitsql into jitexec-columnar, -expr, -runtime and -kernels, with no Spark dependency; jitsql depends on them.','Java PlanNode API; the spike harness rewritten on it.','Recorded performance run per merge on the four spike queries, as jitllm records its runs.'],x:'Exit: spike numbers reproduced on the library, jitsql tests pass.'},
+ {t:'2. Device-resident pipelines',w:'Weeks 9 to 16',g:['Operators pass device columns; a scan uploads once per query.','Pipeline capture into one TaskGraph, plan cache keyed by shape, CUDA graph replay.','Device Parquet decode: fixed width, dictionary, RLE.','Pinned staging and one stream per pipeline, from the upstream track.'],x:'Exit: all four spike queries at least at Velox CPU parity end to end at SF100.'},
+ {t:'3. Operator breadth',w:'Weeks 17 to 28',g:['Joins of every type, sort, top-N, window, decimal128, timestamps, strings.','Spill to host and disk; per-query device budget and admission.','Substrait importer; Spark and Presto function registries.'],x:'Exit: TPC-H 22 of 22 correct at SF100; full table vs Velox CPU and Velox + cuDF.'},
+ {t:'4. Scale out and front ends',w:'Weeks 29 to 38',g:['Columnar exchange: NCCL inside a node, Arrow Flight across nodes.','Spark Connect server; jitsql moves onto the engine.','Multi-GPU TPC-H on s3 (4× A6000), in one exclusive 6-hour booking per campaign.'],x:'Exit: TPC-H SF1000 across 4 GPUs, compared with Velox on the same host.'},
+ {t:'5. AI operators and TPC-DS',w:'Weeks 39 to 48',g:['jitllm, jitcast, jitNN, jitlucene and tornado-gds as table functions sharing device memory with the query.','TPC-DS subset driven by measured operator gaps.'],x:'Exit: one end-to-end demo query mixing SQL with LLM or forecast operators; TPC-DS coverage report.'},
+ {t:'6. Portability',w:'After week 48',g:['AMD R9700 (HIP) and Apple Metal performance runs of the spike queries.','Matrix fragments for GEMM-backed operators on AMD and Apple.'],x:'Exit: spike queries within 2× of CUDA per unit of memory bandwidth.'}
+];
+document.getElementById('phases').innerHTML=ph.map(p=>`<div class="phase"><h3>${esc(p.t)}</h3><p class="wk">${esc(p.w)}</p><ul>${p.g.map(g=>`<li>${esc(g)}</li>`).join('')}</ul><p style="margin-top:10px"><b>${esc(p.x)}</b></p></div>`).join('');
+
+const b=document.getElementById('copy');
+b.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(document.getElementById('cmd').textContent);b.textContent='Copied'}catch(e){b.textContent='Copy blocked'}setTimeout(()=>{b.textContent='Copy command'},1600)});
+}
+</script>
+</body>
+</html>

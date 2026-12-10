@@ -1,0 +1,21 @@
+Results:
+ROW<a0:DOUBLE>
+{1230113636.0101001}
+
+Execution time: 2.68s
+Splits total: 15, finished: 15
+-- Aggregation[4][FINAL a0 := sum("a0")] -> a0:DOUBLE
+   Output: 2 rows (16B, 2 batches), Cpu time: 2.45ms, Wall time: 2.91ms, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, CPU breakdown: B/I/O/F (108.60us/47.20us/2.26ms/31.32us)
+   CudfToVelox: Input: 1 rows (8B, 1 batches), Output: 1 rows (8B, 1 batches), Cpu time: 236.44us, Wall time: 275.76us, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 1, CPU breakdown: B/I/O/F (34.44us/3.04us/192.20us/6.76us)
+   CudfReduceFINAL: Input: 15 rows (120B, 15 batches), Output: 1 rows (8B, 1 batches), Cpu time: 2.21ms, Wall time: 2.63ms, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 1, CPU breakdown: B/I/O/F (74.16us/44.16us/2.07ms/24.56us)
+  -- LocalPartition[3][GATHER] -> a0:DOUBLE
+     Output: 15 rows (120B, 15 batches), Cpu time: 2.25ms, Wall time: 3.23ms, Blocked wall time: 2.66s, Peak memory: 0B, Memory allocations: 0, CPU breakdown: B/I/O/F (581.08us/99.24us/1.24ms/331.24us)
+     CudfLocalPartition: Input: 15 rows (120B, 15 batches), Output: 15 rows (120B, 15 batches), Cpu time: 2.14ms, Wall time: 3.08ms, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 64, CPU breakdown: B/I/O/F (550.28us/99.24us/1.16ms/330.76us)
+     LocalExchange: Input: 15 rows (120B, 15 batches), Output: 15 rows (120B, 15 batches), Cpu time: 103.16us, Wall time: 151.16us, Blocked wall time: 2.66s, Peak memory: 0B, Memory allocations: 0, Threads: 1, CPU breakdown: B/I/O/F (30.80us/0ns/71.88us/480ns)
+    -- Aggregation[2][PARTIAL a0 := sum(ROW["p0"])] -> a0:DOUBLE
+       Output: 15 rows (120B, 15 batches), Cpu time: 16.13ms, Wall time: 123.36ms, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 64, CPU breakdown: B/I/O/F (533.68us/47.36us/15.34ms/210.76us)
+      -- Project[1][expressions: (p0:DOUBLE, multiply(ROW["l_extendedprice"],ROW["l_discount"]))] -> p0:DOUBLE
+         Output: 1139264 rows (8.69MB, 15 batches), Cpu time: 2.29s, Wall time: 34.28s, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 64, CPU breakdown: B/I/O/F (401.00us/46.84us/2.29s/254.68us)
+        -- TableScan[0][table: lineitem, range filters: [(l_discount, DoubleRange: [0.050000, 0.070000] no nulls), (l_quantity, DoubleRange: (-inf, 24.000000) no nulls), (l_shipdate, BigintRange: [8766, 9130] no nulls)]] -> l_shipdate:DATE, l_extendedprice:DOUBLE, l_quantity:DOUBLE, l_discount:DOUBLE
+           Input: 1139264 rows (30.42MB, 15 batches), Raw Input: 1139264 rows (2.08GB), Output: 1139264 rows (30.42MB, 15 batches), Cpu time: 1.48s, Wall time: 5.10s, Blocked wall time: 49.78ms, Peak memory: 6.86MB, Memory allocations: 975, Threads: 64, Splits: 15, CPU breakdown: B/I/O/F (232.64us/0ns/1.48s/35.56us)
+

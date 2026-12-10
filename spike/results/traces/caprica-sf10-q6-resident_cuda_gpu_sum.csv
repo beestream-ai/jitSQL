@@ -1,0 +1,5 @@
+Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Category,Operation
+91.8,38066002,527,72231.5,1088.0,1056,18722920,954072.2,MEMORY_OPER,[CUDA memcpy Host-to-Device]
+6.0,2498990,4,624747.5,622403.0,620772,633412,5955.3,CUDA_KERNEL,Kernels_q6n
+1.9,795972,516,1542.6,1536.0,1472,3264,117.5,MEMORY_OPER,[CUDA memcpy Device-to-Host]
+0.2,89697,4,22424.3,22416.5,22336,22528,80.0,CUDA_KERNEL,JoinKernels_reduceChunks

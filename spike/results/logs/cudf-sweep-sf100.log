@@ -1,0 +1,5 @@
+--num_drivers=4: q1 2.54s q6 1.52s 
+--num_drivers=8: q1 1.86s q6 960.90ms 
+--num_drivers=16: q1 2.09s q6 1.12s 
+--num_drivers=8 --cudf_hive_use_buffered_input=false: q1 2.05s q6 1.10s 
+--num_drivers=8 --cudf_gpu_batch_size_rows=1000000: q1 1.88s q6 956.18ms 

@@ -1,0 +1,32 @@
+Results:
+ROW<l_shipmode:VARCHAR,high_line_count:BIGINT,low_line_count:BIGINT>
+{MAIL, 62071, 93045}
+{SHIP, 62426, 93261}
+
+Execution time: 3.87s
+Splits total: 19, finished: 19
+-- OrderBy[8][l_shipmode ASC NULLS LAST] -> l_shipmode:VARCHAR, high_line_count:BIGINT, low_line_count:BIGINT
+   Output: 4 rows (116B, 2 batches), Cpu time: 5.30ms, Wall time: 5.34ms, Blocked wall time: 0ns, Peak memory: 128B, Memory allocations: 1, CPU breakdown: B/I/O/F (32.84us/3.88us/236.96us/5.02ms)
+   CudfToVelox: Input: 2 rows (52B, 1 batches), Output: 2 rows (64B, 1 batches), Cpu time: 252.28us, Wall time: 274.56us, Blocked wall time: 0ns, Peak memory: 128B, Memory allocations: 1, Threads: 1, CPU breakdown: B/I/O/F (17.28us/2.52us/226.72us/5.76us)
+   CudfOrderBy: Input: 2 rows (52B, 1 batches), Output: 2 rows (52B, 1 batches), Cpu time: 5.04ms, Wall time: 5.07ms, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 1, CPU breakdown: B/I/O/F (15.56us/1.36us/10.24us/5.02ms)
+  -- Aggregation[7][FINAL [l_shipmode] high_line_count := sum("high_line_count"), low_line_count := sum("low_line_count")] -> l_shipmode:VARCHAR, high_line_count:BIGINT, low_line_count:BIGINT
+     Output: 2 rows (52B, 1 batches), Cpu time: 2.17ms, Wall time: 2.38ms, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 1, CPU breakdown: B/I/O/F (17.48us/2.12ms/22.28us/6.04us)
+    -- LocalPartition[6][GATHER] -> l_shipmode:VARCHAR, high_line_count:BIGINT, low_line_count:BIGINT
+       Output: 8 rows (464B, 4 batches), Cpu time: 2.68ms, Wall time: 4.59ms, Blocked wall time: 3.83s, Peak memory: 0B, Memory allocations: 0, CPU breakdown: B/I/O/F (938.20us/38.44us/1.12ms/588.20us)
+       CudfLocalPartition: Input: 8 rows (464B, 4 batches), Output: 8 rows (464B, 4 batches), Cpu time: 2.63ms, Wall time: 4.54ms, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 64, CPU breakdown: B/I/O/F (928.92us/38.44us/1.08ms/587.80us)
+       LocalExchange: Input: 8 rows (464B, 4 batches), Output: 8 rows (464B, 4 batches), Cpu time: 47.60us, Wall time: 58.20us, Blocked wall time: 3.83s, Peak memory: 0B, Memory allocations: 0, Threads: 1, CPU breakdown: B/I/O/F (9.28us/0ns/37.92us/400ns)
+      -- Aggregation[5][PARTIAL [l_shipmode] high_line_count := sum(ROW["high_line_count_partial"]), low_line_count := sum(ROW["low_line_count_partial"])] -> l_shipmode:VARCHAR, high_line_count:BIGINT, low_line_count:BIGINT
+         Output: 8 rows (464B, 4 batches), Cpu time: 22.70ms, Wall time: 67.95ms, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 64, CPU breakdown: B/I/O/F (981.12us/20.54ms/767.44us/410.28us)
+        -- Project[4][expressions: (l_shipmode:VARCHAR, ROW["l_shipmode"]), (high_line_count_partial:BIGINT, if(or(eq(ROW["o_orderpriority"],1-URGENT),eq(ROW["o_orderpriority"],2-HIGH)),1,0)), (low_line_count_partial:BIGINT, if(and(neq(ROW["o_orderpriority"],1-URGENT),neq(ROW["o_orderpriority"],2-HIGH)),1,0))] -> l_shipmode:VARCHAR, high_line_count_partial:BIGINT, low_line_count_partial:BIGINT
+           Output: 310803 rows (7.15MB, 4 batches), Cpu time: 1.05s, Wall time: 4.17s, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 64, CPU breakdown: B/I/O/F (698.72us/9.64us/1.05s/365.92us)
+          -- HashJoin[3][INNER o_orderkey=l_orderkey] -> l_shipmode:VARCHAR, o_orderpriority:VARCHAR
+             Output: 310803 rows (6.12MB, 4 batches), Cpu time: 22.68ms, Wall time: 2.00s, Blocked wall time: 4m 53s, Peak memory: 0B, Memory allocations: 0, CPU breakdown: B/I/O/F (5.08ms/95.32us/6.83ms/10.68ms)
+             CudfHashJoinBuild: Input: 310803 rows (8.30MB, 15 batches), Output: 0 rows (0B, 0 batches), Cpu time: 11.77ms, Wall time: 15.73ms, Blocked wall time: 2m 7s, Peak memory: 0B, Memory allocations: 0, Threads: 64, CPU breakdown: B/I/O/F (468.04us/73.76us/986.28us/10.24ms)
+             CudfHashJoinProbe: Input: 15000000 rows (291.83MB, 4 batches), Output: 310803 rows (6.12MB, 4 batches), Cpu time: 10.91ms, Wall time: 1.98s, Blocked wall time: 2m 46s, Peak memory: 0B, Memory allocations: 0, Threads: 64, CPU breakdown: B/I/O/F (4.61ms/21.56us/5.84ms/436.44us)
+            -- TableScan[2][table: orders] -> o_orderkey:BIGINT, o_orderpriority:VARCHAR
+               Input: 15000000 rows (291.83MB, 4 batches), Raw Input: 15000000 rows (553.47MB), Output: 15000000 rows (291.83MB, 4 batches), Cpu time: 147.31ms, Wall time: 225.01ms, Blocked wall time: 0ns, Peak memory: 9.00MB, Memory allocations: 124, Threads: 64, Splits: 4, CPU breakdown: B/I/O/F (166.72us/0ns/147.07ms/72.84us)
+            -- Filter[1][expression: lt(ROW["l_shipdate"],ROW["l_commitdate"])] -> l_receiptdate:DATE, l_orderkey:BIGINT, l_commitdate:DATE, l_shipmode:VARCHAR, l_shipdate:DATE
+               Output: 310803 rows (8.30MB, 15 batches), Cpu time: 21.22ms, Wall time: 130.72ms, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 64, CPU breakdown: B/I/O/F (389.20us/41.84us/20.59ms/205.36us)
+              -- TableScan[0][table: lineitem, range filters: [(l_commitdate, BigintRange: [-9223372036854775808, 9130] no nulls), (l_receiptdate, BigintRange: [8766, 9130] no nulls), (l_shipdate, BigintRange: [-9223372036854775808, 9130] no nulls), (l_shipmode, Filter(BytesValues, deterministic, no nulls))], remaining filter: (lt(ROW["l_commitdate"],ROW["l_receiptdate"]))] -> l_receiptdate:DATE, l_orderkey:BIGINT, l_commitdate:DATE, l_shipmode:VARCHAR, l_shipdate:DATE
+                 Input: 1644209 rows (43.91MB, 15 batches), Raw Input: 1644209 rows (2.08GB), Output: 1644209 rows (43.91MB, 15 batches), Cpu time: 3.80s, Wall time: 39.23s, Blocked wall time: 40.69ms, Peak memory: 3.13MB, Memory allocations: 1215, Threads: 64, Splits: 15, CPU breakdown: B/I/O/F (219.12us/0ns/3.80s/27.40us)
+

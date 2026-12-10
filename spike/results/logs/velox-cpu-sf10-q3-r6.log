@@ -1,0 +1,46 @@
+Results:
+ROW<l_orderkey:BIGINT,revenue:DOUBLE,o_orderdate:DATE,o_shippriority:INTEGER>
+{4791171, 440715.2185, 1995-02-23, 0}
+{46678469, 439855.32499999995, 1995-01-27, 0}
+{23906758, 432728.57369999995, 1995-03-14, 0}
+{23861382, 428739.1368, 1995-03-09, 0}
+{59393639, 426036.0662, 1995-02-12, 0}
+{3355202, 425100.6657, 1995-03-04, 0}
+{9806272, 425088.0568, 1995-03-13, 0}
+{22810436, 423231.969, 1995-01-02, 0}
+{16384100, 421478.72940000007, 1995-03-02, 0}
+{52974151, 415367.11950000003, 1995-02-05, 0}
+
+Execution time: 826ms
+Splits total: 200, finished: 200
+-- Limit[11][10] -> l_orderkey:BIGINT, revenue:DOUBLE, o_orderdate:DATE, o_shippriority:INTEGER
+   Output: 10 rows (287.62KB, 1 batches), Cpu time: 320.16us, Wall time: 564.25us, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 1, CPU breakdown: B/I/O/F (188.48us/960ns/79.32us/51.40us)
+  -- OrderBy[10][revenue DESC NULLS LAST, o_orderdate ASC NULLS LAST] -> l_orderkey:BIGINT, revenue:DOUBLE, o_orderdate:DATE, o_shippriority:INTEGER
+     Output: 10000 rows (287.62KB, 1 batches), Cpu time: 20.05ms, Wall time: 20.33ms, Blocked wall time: 0ns, Peak memory: 7.73MB, Memory allocations: 12, Threads: 1, CPU breakdown: B/I/O/F (212.52us/3.50ms/318.12us/16.02ms)
+    -- Project[9][expressions: (l_orderkey:BIGINT, ROW["l_orderkey"]), (revenue:DOUBLE, ROW["revenue"]), (o_orderdate:DATE, ROW["o_orderdate"]), (o_shippriority:INTEGER, ROW["o_shippriority"])] -> l_orderkey:BIGINT, revenue:DOUBLE, o_orderdate:DATE, o_shippriority:INTEGER
+       Output: 114003 rows (3.37MB, 12 batches), Cpu time: 427.24us, Wall time: 761.41us, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 1, CPU breakdown: B/I/O/F (246.68us/8.00us/113.84us/58.72us)
+      -- Aggregation[8][FINAL [l_orderkey, o_orderdate, o_shippriority] revenue := sum("revenue")] -> l_orderkey:BIGINT, o_orderdate:DATE, o_shippriority:INTEGER, revenue:DOUBLE
+         Output: 114003 rows (3.37MB, 12 batches), Cpu time: 23.11ms, Wall time: 43.79ms, Blocked wall time: 0ns, Peak memory: 6.64MB, Memory allocations: 24, Threads: 1, CPU breakdown: B/I/O/F (356.28us/21.34ms/1.29ms/112.40us)
+        -- LocalPartition[7][GATHER] -> l_orderkey:BIGINT, o_orderdate:DATE, o_shippriority:INTEGER, revenue:DOUBLE
+           Output: 114003 rows (35.95MB, 128 batches), Cpu time: 10.50ms, Wall time: 15.99ms, Blocked wall time: 714.03ms, Peak memory: 0B, Memory allocations: 0, CPU breakdown: B/I/O/F (5.74ms/2.66ms/1.44ms/676.48us)
+           LocalPartition: Input: 114003 rows (35.95MB, 128 batches), Output: 114003 rows (35.95MB, 128 batches), Cpu time: 9.64ms, Wall time: 14.86ms, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 128, CPU breakdown: B/I/O/F (5.56ms/2.66ms/753.44us/674.96us)
+           LocalExchange: Input: 114003 rows (35.95MB, 128 batches), Output: 114003 rows (35.95MB, 128 batches), Cpu time: 864.12us, Wall time: 1.13ms, Blocked wall time: 714.03ms, Peak memory: 0B, Memory allocations: 0, Threads: 1, CPU breakdown: B/I/O/F (179.00us/0ns/683.60us/1.52us)
+          -- Aggregation[6][PARTIAL [l_orderkey, o_orderdate, o_shippriority] revenue := sum(ROW["part_revenue"])] -> l_orderkey:BIGINT, o_orderdate:DATE, o_shippriority:INTEGER, revenue:DOUBLE
+             Output: 114003 rows (35.95MB, 128 batches), Cpu time: 1.18s, Wall time: 4.10s, Blocked wall time: 0ns, Peak memory: 16.05MB, Memory allocations: 4104, Threads: 128, CPU breakdown: B/I/O/F (14.48ms/1.08s/76.35ms/3.54ms)
+            -- HashJoin[5][INNER l_orderkey=o_orderkey] -> l_orderkey:BIGINT, o_orderdate:DATE, o_shippriority:INTEGER, part_revenue:DOUBLE
+               Output: 302114 rows (9.70MB, 6175 batches), Cpu time: 1.54s, Wall time: 2.02s, Blocked wall time: 39.75s, Peak memory: 22.09MB, Memory allocations: 2501, CPU breakdown: B/I/O/F (23.01ms/947.80ms/482.72ms/89.53ms)
+               HashBuild: Input: 1461923 rows (70.18MB, 1545 batches), Output: 0 rows (0B, 0 batches), Cpu time: 624.07ms, Wall time: 673.04ms, Blocked wall time: 17.27s, Peak memory: 21.85MB, Memory allocations: 955, Threads: 128, CPU breakdown: B/I/O/F (3.70ms/237.59ms/296.47ms/86.32ms)
+               HashProbe: Input: 32334250 rows (280.96MB, 6177 batches), Output: 302114 rows (9.70MB, 6175 batches), Cpu time: 918.99ms, Wall time: 1.35s, Blocked wall time: 22.48s, Peak memory: 245.00KB, Memory allocations: 1546, Threads: 128, CPU breakdown: B/I/O/F (19.31ms/710.21ms/186.26ms/3.21ms)
+              -- Project[4][expressions: (part_revenue:DOUBLE, multiply(ROW["l_extendedprice"],minus(1,ROW["l_discount"]))), (l_orderkey:BIGINT, ROW["l_orderkey"])] -> part_revenue:DOUBLE, l_orderkey:BIGINT
+                 Output: 32334250 rows (280.96MB, 6177 batches), Cpu time: 176.96ms, Wall time: 486.85ms, Blocked wall time: 0ns, Peak memory: 48.00KB, Memory allocations: 6177, Threads: 128, CPU breakdown: B/I/O/F (11.76ms/4.10ms/158.12ms/2.97ms)
+                -- TableScan[3][table: lineitem, range filters: [(l_shipdate, BigintRange: [9205, 9223372036854775807] no nulls)]] -> l_shipdate:DATE, l_orderkey:BIGINT, l_extendedprice:DOUBLE, l_discount:DOUBLE
+                   Input: 32334250 rows (1.10GB, 6177 batches), Raw Input: 59986052 rows (573.16MB), Output: 32334250 rows (1.10GB, 6177 batches), Cpu time: 2.80s, Wall time: 43.25s, Blocked wall time: 0ns, Peak memory: 565.61MB, Memory allocations: 14908, Threads: 128, Splits: 150, CPU breakdown: B/I/O/F (4.01ms/0ns/2.80s/66.20us)
+              -- HashJoin[2][INNER o_custkey=c_custkey] -> o_orderdate:DATE, o_shippriority:INTEGER, o_orderkey:BIGINT
+                 Output: 1461923 rows (70.18MB, 1545 batches), Cpu time: 99.37ms, Wall time: 625.28ms, Blocked wall time: 8.15s, Peak memory: 13.74MB, Memory allocations: 42, CPU breakdown: B/I/O/F (34.30ms/36.99ms/6.62ms/21.46ms)
+                 HashBuild: Input: 300276 rows (11.00MB, 154 batches), Output: 0 rows (0B, 0 batches), Cpu time: 56.89ms, Wall time: 62.26ms, Blocked wall time: 3.82s, Peak memory: 13.74MB, Memory allocations: 42, Threads: 128, CPU breakdown: B/I/O/F (945.96us/35.81ms/388.96us/19.74ms)
+                 HashProbe: Input: 1461923 rows (140.37MB, 1545 batches), Output: 1461923 rows (70.18MB, 1545 batches), Cpu time: 42.48ms, Wall time: 563.02ms, Blocked wall time: 4.33s, Peak memory: 0B, Memory allocations: 0, Threads: 128, CPU breakdown: B/I/O/F (33.35ms/1.18ms/6.24ms/1.72ms)
+                -- TableScan[1][table: orders, range filters: [(o_orderdate, BigintRange: [-9223372036854775808, 9203] no nulls)]] -> o_orderdate:DATE, o_shippriority:INTEGER, o_custkey:BIGINT, o_orderkey:BIGINT
+                   Input: 1461923 rows (159.20MB, 1545 batches), Raw Input: 15000000 rows (159.98MB), Output: 1461923 rows (159.20MB, 1545 batches), Cpu time: 955.76ms, Wall time: 1.26s, Blocked wall time: 0ns, Peak memory: 489.55MB, Memory allocations: 7528, Threads: 128, Splits: 40, DynamicFilter producer plan nodes: 2, CPU breakdown: B/I/O/F (1.02ms/0ns/954.65ms/96.88us)
+                -- TableScan[0][table: customer, range filters: [(c_mktsegment, Filter(BytesValues, deterministic, no nulls))]] -> c_custkey:BIGINT, c_mktsegment:VARCHAR
+                   Input: 300276 rows (13.62MB, 154 batches), Raw Input: 1500000 rows (8.77MB), Output: 300276 rows (13.62MB, 154 batches), Cpu time: 47.37ms, Wall time: 65.60ms, Blocked wall time: 404.67ms, Peak memory: 16.40MB, Memory allocations: 417, Threads: 128, Splits: 10, CPU breakdown: B/I/O/F (428.60us/0ns/46.85ms/91.60us)
+

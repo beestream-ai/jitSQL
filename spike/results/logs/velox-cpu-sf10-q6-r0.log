@@ -1,0 +1,19 @@
+Results:
+ROW<a0:DOUBLE>
+{1230113636.0100994}
+
+Execution time: 179ms
+Splits total: 150, finished: 150
+-- Aggregation[4][FINAL a0 := sum("a0")] -> a0:DOUBLE
+   Output: 1 rows (32B, 1 batches), Cpu time: 66.32us, Wall time: 82.32us, Blocked wall time: 0ns, Peak memory: 64.50KB, Memory allocations: 5, Threads: 1, CPU breakdown: B/I/O/F (9.56us/42.72us/10.28us/3.76us)
+  -- LocalPartition[3][GATHER] -> a0:DOUBLE
+     Output: 1 rows (32B, 1 batches), Cpu time: 5.53ms, Wall time: 10.13ms, Blocked wall time: 152.99ms, Peak memory: 0B, Memory allocations: 0, CPU breakdown: B/I/O/F (4.28ms/19.56us/640.64us/583.40us)
+     LocalPartition: Input: 1 rows (32B, 1 batches), Output: 1 rows (32B, 1 batches), Cpu time: 5.51ms, Wall time: 10.10ms, Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0, Threads: 128, CPU breakdown: B/I/O/F (4.28ms/19.56us/628.08us/582.92us)
+     LocalExchange: Input: 1 rows (32B, 1 batches), Output: 1 rows (32B, 1 batches), Cpu time: 19.04us, Wall time: 27.04us, Blocked wall time: 152.99ms, Peak memory: 0B, Memory allocations: 0, Threads: 1, CPU breakdown: B/I/O/F (6.00us/0ns/12.56us/480ns)
+    -- Aggregation[2][PARTIAL a0 := sum(ROW["p0"])] -> a0:DOUBLE
+       Output: 1 rows (32B, 1 batches), Cpu time: 46.35ms, Wall time: 150.40ms, Blocked wall time: 3.47s, Peak memory: 64.62KB, Memory allocations: 641, Threads: 128, CPU breakdown: B/I/O/F (14.51ms/20.23ms/4.91ms/6.70ms)
+      -- Project[1][expressions: (p0:DOUBLE, multiply(ROW["l_extendedprice"],ROW["l_discount"]))] -> p0:DOUBLE
+         Output: 1139264 rows (10.35MB, 6177 batches), Cpu time: 84.97ms, Wall time: 124.52ms, Blocked wall time: 0ns, Peak memory: 3.00KB, Memory allocations: 6177, Threads: 128, CPU breakdown: B/I/O/F (12.23ms/4.06ms/65.66ms/3.02ms)
+        -- TableScan[0][table: lineitem, range filters: [(l_discount, DoubleRange: [0.050000, 0.070000] no nulls), (l_quantity, DoubleRange: (-inf, 24.000000) no nulls), (l_shipdate, BigintRange: [8766, 9130] no nulls)]] -> l_shipdate:DATE, l_extendedprice:DOUBLE, l_quantity:DOUBLE, l_discount:DOUBLE
+           Input: 1139264 rows (769.37MB, 6177 batches), Raw Input: 59986052 rows (527.18MB), Output: 1139264 rows (769.37MB, 6177 batches), Cpu time: 3.39s, Wall time: 15.32s, Blocked wall time: 199.92ms, Peak memory: 170.39MB, Memory allocations: 31632, Threads: 128, Splits: 150, CPU breakdown: B/I/O/F (3.81ms/0ns/3.39s/71.88us)
+

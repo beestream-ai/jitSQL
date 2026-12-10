@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Velox-class engine on TornadoVM</title>
+<meta name="claude:search" content="Architecture proposal for a Velox-style columnar query execution engine built on TornadoVM GPU JIT compilation. A layered diagram shows front ends, planner, kernel compiler, runtime, operators, kernel library and hardware, marking which parts exist in jitsql, jitNN, jitllm, jitcast, jitlucene, tornado-gds and tornado-blas. Includes a query pipeline walk-through, a Velox component mapping table, TornadoVM gaps and a phased roadmap.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: an engineering proposal; calm, exact, decision-oriented.
+   IDEA: an architect's section drawing of a building: floors stacked, load paths drawn.
+   PICTURE: one large layered section of the engine, then one query's path through it.
+   COLOUR and TYPE: white, black, concrete planes for what exists, safety yellow on the one new core piece; Hanken Grotesk.
+   LAYOUT: modest title, wide margins, the big drawing first, then mapping table, gaps, roadmap. */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#1a1a19);--ink:light-dark(#111111,#ecebe6);--mute:light-dark(#5d5d58,#a4a39c);--plane:light-dark(#d8d8d4,#33332f);--line:light-dark(#b9b9b3,#4a4a45);--y:#ffe600}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,64px) max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-weight:500;font-size:clamp(30px,4vw,44px);line-height:1.05;margin:0 0 14px;text-wrap:balance;max-width:22ch}
+h2{font-weight:500;font-size:28px;line-height:1.1;margin:0 0 12px;text-wrap:balance}
+p{max-width:70ch;margin:0 0 14px}
+.lede{font-size:17px;color:var(--mute)}
+.legend{display:flex;flex-wrap:wrap;gap:8px 22px;margin:18px 0 10px;font-size:14px}
+.legend span{display:inline-flex;align-items:center;gap:8px}
+.sw{width:22px;height:14px;display:inline-block;border:1px solid var(--ink)}
+.sw.have{background:var(--plane);border-color:var(--plane)}.sw.new{background:var(--bg);border-style:dashed}.sw.core{background:var(--y);border-color:var(--y)}
+.figwrap{overflow-x:auto;margin:8px -4px 0;padding:4px}
+.figwrap svg{display:block;width:100%;min-width:980px;height:auto;color:var(--ink)}
+figure{margin:0}figcaption{font-size:14px;color:var(--mute);margin-top:10px;max-width:80ch}
+svg text{fill:currentColor;font-family:"Hanken Grotesk",system-ui,sans-serif}
+.bd{fill:none;stroke:var(--line)}
+.bl{font-size:12px;font-weight:700}
+.b-have{fill:var(--plane)}.b-new{fill:var(--bg);stroke:var(--ink);stroke-dasharray:5 3}.b-core{fill:var(--y)}.b-hw{fill:none;stroke:var(--mute)}
+.t1{font-size:13px;font-weight:700}.t2{font-size:11.5px}.t3{font-size:11px;fill:var(--mute)!important;font-style:italic}
+.core text{fill:#111!important}
+.ar{stroke:currentColor;stroke-width:1.4;fill:none}.al{font-size:11.5px;fill:var(--mute)!important}
+.dev{fill:none;stroke:var(--ink);stroke-dasharray:6 4}
+.plane{background:var(--plane)}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;vertical-align:top;padding:10px 12px 10px 0;border-bottom:1px solid var(--line)}
+th{font-weight:700;font-size:14px}
+td:first-child{font-weight:500}
+.tag{display:inline-block;padding:1px 8px;font-size:13px;white-space:nowrap}
+.tag.have{background:var(--bg);border:1px solid var(--ink)}.tag.part{background:var(--bg);border:1px dashed var(--ink)}.tag.new{color:var(--mute);border:1px dashed var(--mute)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:28px 48px}
+ul{padding-left:20px;margin:0}li{margin:0 0 10px;max-width:70ch}
+.num{font-size:clamp(34px,5vw,52px);font-weight:500;line-height:1}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:24px;margin:18px 0 20px}
+.stats div p{font-size:14px;color:var(--mute);margin-top:6px}
+ol{padding-left:22px;margin:0}ol li{margin-bottom:14px}
+code{overflow-wrap:anywhere;font-size:14px}
+.note{font-size:14px;color:var(--mute)}
+pre,.scroll{overflow-x:auto}
+@page{size:A4;margin:12mm}
+@media print{:root{color-scheme:light}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}body{font-size:13px}.band{padding:14px 0}.figwrap{overflow:visible;margin:0;padding:0}.figwrap svg{min-width:0}h1{font-size:30px}h2{font-size:22px}.num{font-size:34px}figure,tr,li,.stats>div{break-inside:avoid}h2{break-after:avoid}section{break-inside:auto}}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;font-weight:700}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<section class="band"><div class="wrap">
+<h1>A Velox-class execution engine, built on TornadoVM</h1>
+<p class="lede">Velox interprets columnar vectors in C++. The TornadoVM version compiles each pipeline into one fused GPU kernel graph, written in Java, and replays it. About half the floors of this building already exist in jitsql, jitNN, jitllm, jitcast, jitlucene, tornado-gds and tornado-blas. The new floor is the compiler that turns plans into kernels.</p>
+<div class="legend">
+<span><i class="sw have"></i>Exists in a repo today (repo named in italics)</span>
+<span><i class="sw new"></i>To build</span>
+<span><i class="sw core"></i>The new core: plan-to-kernel compiler</span>
+</div>
+<figure>
+<div class="figwrap"><svg id="arch" viewBox="0 0 1200 1100" role="img" aria-label="Layered architecture: front ends feed a plan intake, planner, plan-to-kernel compiler, pipeline runtime, operators, kernel library and TornadoVM, which JIT-compiles to NVIDIA, AMD, Apple, Intel and CPU. Columnar vectors, memory and exchange cut across the middle layers."></svg></div>
+<figcaption>Section through the engine. Plans enter at the top, become fused pipelines, compile to KernelContext kernels and run as one cached TornadoVM TaskGraph per pipeline. Vectors, memory and exchange are shared by every middle layer.</figcaption>
+</figure>
+</div></section>
+
+<section class="band" style="padding-top:0"><div class="wrap">
+<h2>One query, one pass over the device</h2>
+<p>TPC-H Q1 as the example. The scan is uploaded once. Filter, project and partial aggregation run as one generated kernel. Data crosses back to the host only as the result.</p>
+<figure>
+<div class="figwrap"><svg id="flow" viewBox="0 0 1200 250" role="img" aria-label="Q1 pipeline: Parquet pages on host are uploaded once, decoded on the device, passed through one fused filter, project and partial-aggregate kernel, reduced into group slots, exchanged over NCCL to the final aggregate, and only the result rows return to the host."></svg></div>
+<figcaption>Everything inside the dashed line is one TaskGraph, captured on the first batch and replayed for every later batch of the same shape.</figcaption>
+</figure>
+</div></section>
+
+<section class="band plane"><div class="wrap">
+<h2>What jitsql has already measured</h2>
+<p>jitsql is the Spark plugin that seeds this engine. Its TPC-H SF10 numbers on an A100 (Spark 4.2.1, 128 cores, medians of 3) show where the engine must go.</p>
+<div class="stats">
+<div><div class="num">4.76×</div><p>Q1 vs Spark CPU: aggregation-heavy, one scan. GPU wins when the work is compute-dense.</p></div>
+<div><div class="num">0.48×</div><p>Q6 vs Spark CPU (426 ms vs 204 ms): a short query. Transfers and launches dominate; device-resident batches and graph replay fix this.</p></div>
+<div><div class="num">22 / 22</div><p>Queries with results identical to Spark. Proof-or-fallback keeps correctness independent of coverage.</p></div>
+</div>
+<p class="note">Joins at SF10 cost row movement, not probing. That is why the engine is columnar end to end, including shuffle.</p>
+</div></section>
+
+<section class="band"><div class="wrap">
+<h2>Velox component by component</h2>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Velox</th><th>TornadoVM engine</th><th>Start from</th><th>State</th></tr></thead>
+<tbody id="map"></tbody>
+</table></div>
+</div></section>
+
+<section class="band plane"><div class="wrap cols">
+<div>
+<h2>Design decisions</h2>
+<ul>
+<li><b>Compile, do not interpret.</b> One fused kernel per pipeline shape, generated as Java <code>KernelContext</code> source and cached by shape. Velox's vectorized interpreter becomes the CPU twin, on the Java Vector API.</li>
+<li><b>Prove or fall back.</b> Per-batch bounds prove no overflow; batches with nulls or failed proofs run on the CPU path. Results always match the dialect (Spark, Presto).</li>
+<li><b>Data stays on the device.</b> Operators pass device columns. Weights, hash tables and dictionaries persist across plans with TornadoVM 8.2.0 cross-plan buffers.</li>
+<li><b>Capture and replay.</b> The jitNN pattern: record a pipeline, compile it into one TaskGraph, replay it under CUDA graphs.</li>
+<li><b>AI is an operator.</b> LLM generation, forecasting, embeddings, kNN and graph analytics run in the same pipelines as joins and aggregates. Velox has no equivalent.</li>
+<li><b>Kernel rules.</b> <code>KernelContext</code> or Tile API only, explicit bounds checks, an explicit <code>WorkerGrid</code> local size for every task.</li>
+</ul>
+</div>
+<div>
+<h2>What TornadoVM must add</h2>
+<ul>
+<li><b>Device-side output sizes.</b> Filter, join and compaction produce counts known only on the device. Pipelines need sizes passed between tasks without a host round trip.</li>
+<li><b>Variable-length data.</b> Strings as offsets and bytes, with string kernels (compare, <code>like</code>, substring) on every backend.</li>
+<li><b>Dynamic local memory and 16-byte copies.</b> Upstream PRs #1382 and #1384 cover CUDA; hash and sort kernels need them on HIP and Metal too.</li>
+<li><b>Streams per pipeline.</b> Concurrent pipelines on one device, each with its own queue, overlapping upload with compute.</li>
+<li><b>Compile latency.</b> A plan cache that survives restarts, so new query shapes do not pay JIT time on the critical path.</li>
+<li><b>Portable matrix fragments.</b> The parked matrixFragment API, so GEMM-backed operators use WMMA on AMD and simdgroup matrices on Apple.</li>
+</ul>
+</div>
+</div></section>
+
+<section class="band"><div class="wrap">
+<h2>Roadmap</h2>
+<ol>
+<li><b>Extract the core.</b> Split jitsql's columnar, expression, runtime and kernel modules into an engine library with no Spark dependency. jitsql becomes its first front end.</li>
+<li><b>Standalone engine.</b> Substrait importer and Java PlanNode API. Device-resident filter and project, pipeline capture and replay, plan cache. Exit: TPC-H through Substrait, correct at SF100.</li>
+<li><b>Operator breadth.</b> Sort, top-N, window, decimal128, timestamps, strings. Spill to host and disk. Exit: Spark's <code>SQLQueryTestSuite</code> pass rate tracked per commit.</li>
+<li><b>Scale out.</b> Columnar exchange over NCCL inside a node and Arrow Flight across nodes. A second front end (Trino worker or Spark Connect server).</li>
+<li><b>AI operators.</b> Register jitllm, jitcast, jitNN, jitlucene and tornado-gds as table functions sharing device memory with the query.</li>
+</ol>
+<p class="note" style="margin-top:20px">Working name for the engine library: jitexec. Measurements quoted are from jitsql's phase 1 results; everything else is proposed design.</p>
+</div></section>
+
+<script>
+{
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const H=(k,t,s,r,u)=>({k,t,s,r,u:u||1});
+const bands=[
+ {l:'Front ends: user code unchanged',a:'SQL, DataFrames, procedures',i:[H('have','Spark SQL','plugin, 2 settings','jitsql'),H('new','Trino / Presto','native worker'),H('new','Flink','table runtime'),H('have','Lucene','vector index codec','jitlucene'),H('have','Neo4j GDS','procedures','tornado-gds'),H('have','Java apps','Spring, LangChain4j','jitllm')]},
+ {l:'Plan intake',a:'PlanNode tree',i:[H('new','Substrait','plan importer'),H('new','PlanNode API','Java builder'),H('new','Spark Connect','standalone server'),H('have','Catalyst bridge','ColumnarRule','jitsql-plugin')]},
+ {l:'Planner',a:'fused pipelines + placement',i:[H('new','Device placement','GPU, CPU or split'),H('have','Pipeline fusion','filter, project, agg','jitsql'),H('new','Cost model','transfer + launch aware'),H('have','Proof or fallback','bounds, nulls, ANSI','jitsql-expr')]},
+ {l:'Compilers',a:'kernel source per pipeline',i:[H('core','Plan-to-kernel compiler','typed IR to one fused KernelContext kernel','grows from jitsql-expr',2),H('new','Function registry','Spark + Presto rules'),H('have','AI operators','llm, forecast, knn','jitllm, jitcast, jitNN'),H('have','CPU twin','Vector API kernels','jitNN CPU backend')]},
+ {l:'Runtime: task, driver, pipeline',a:'device-resident batches',i:[H('have','Pipeline capture','one TaskGraph each','jitNN engine'),H('have','Plan cache','keyed by shape','jitcast PlanCache'),H('have','Graph replay','CUDA graphs, async','jitllm'),H('have','Batch coalescing','small to device batch','jitsql runtime'),H('have','Admission','GPU semaphore','jitsql runtime')]},
+ {l:'Operators',a:'kernel calls',i:[H('new','Scan + decode','Parquet on device'),H('have','Filter / project','compaction','jitsql (partial)'),H('have','Hash aggregate','partials + atomics','jitsql'),H('have','Hash join','columnar build/probe','jitsql'),H('new','Sort / top-N','radix sort'),H('new','Window','segmented scans')]},
+ {l:'Kernel library: KernelContext and Tile API only',a:'tasks in a TaskGraph',i:[H('have','Primitives','scan, compact, sort','jitsql-kernels'),H('have','Hashing','build, probe, partition','jitsql-kernels'),H('have','GEMM','FP16, TF32, FP32','tornado-blas'),H('have','Matrix fragments','tensor cores, WMMA','TornadoVM-amd'),H('have','Vendor tasks','cuVS, cuBLAS, cuDNN','jitlucene, jitNN')]},
+ {l:'TornadoVM',a:'JIT to native code',i:[H('have','TaskGraph','ExecutionPlan','8.2.0'),H('have','KernelContext','Tile, GridScheduler','8.2.0'),H('have','JIT compiler','Graal, TC','8.2.0'),H('have','Device buffers','shared across plans','8.2.0'),H('have','Multi-device','NCCL, async','jitllm, jitNN'),H('have','Backends','PTX, OpenCL, Metal, HIP','8.2.0')]},
+ {l:'Hardware',a:'',i:[H('hw','NVIDIA','A100, RTX, A6000'),H('hw','AMD','R9700 (RDNA4)'),H('hw','Apple','M-series, Metal'),H('hw','Intel','OpenCL, SPIR-V'),H('hw','CPU','Java Vector API')]}
+];
+const BW=880,BH=98,G=26,BX=12,BI=856;
+let o='<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>';
+const box=(x,y,w,h,b)=>{
+ const cx=x+w/2,cls='b-'+b.k;
+ return `<g class="${b.k==='core'?'core':''}"><rect class="${cls}" x="${x}" y="${y}" width="${w}" height="${h}"/>`+
+ `<text class="t1" x="${cx}" y="${y+20}" text-anchor="middle">${esc(b.t)}</text>`+
+ `<text class="t2" x="${cx}" y="${y+36}" text-anchor="middle">${esc(b.s)}</text>`+
+ (b.r?`<text class="t3" x="${cx}" y="${y+51}" text-anchor="middle">${esc(b.r)}</text>`:'')+'</g>';
+};
+bands.forEach((bd,j)=>{
+ const y=j*(BH+G);
+ o+=`<rect class="bd" x="0" y="${y}" width="${BW}" height="${BH}"/><text class="bl" x="12" y="${y+18}">${esc(bd.l)}</text>`;
+ const units=bd.i.reduce((a,b)=>a+b.u,0),n=bd.i.length,gap=10,uw=(BI-gap*(n-1))/units;
+ let x=BX;
+ bd.i.forEach(b=>{const w=uw*b.u+gap*(b.u-1);o+=box(x,y+28,w,58,b);x+=w+gap});
+ if(bd.a){const y1=y+BH,y2=y1+G;o+=`<line class="ar" x1="440" y1="${y1}" x2="440" y2="${y2-1}" marker-end="url(#ah)"/><text class="al" x="452" y="${y1+17}">${esc(bd.a)}</text>`}
+});
+const side=[
+ {y:2*(BH+G),h:190,t:'Columnar vectors',ls:['TornadoVM native arrays, off-heap','Arrow C Data import, zero copy','flat, dictionary, constant','validity bitmaps','strings as offsets + bytes'],r:'jitsql-columnar'},
+ {y:2*(BH+G)+206,h:170,t:'Memory',ls:['device budget per query','buffers shared across plans','host and disk spill','arbitration between queries'],r:'TornadoVM 8.2.0, jitcast'},
+ {y:2*(BH+G)+392,h:6*(BH+G)+BH-(2*(BH+G)+392),t:'Exchange',ls:['columnar shuffle','NCCL inside a node','Arrow Flight across nodes'],r:'jitsql, jitNN, jitllm'}
+];
+const sy=2*(BH+G)-28,sh=6*(BH+G)+BH-sy;
+o+=`<rect class="bd" x="904" y="${sy}" width="296" height="${sh+8}"/><text class="bl" x="916" y="${sy+18}">Shared by every middle layer</text>`;
+side.forEach(s=>{
+ o+=`<rect class="b-have" x="916" y="${s.y}" width="272" height="${s.h}"/><text class="t1" x="930" y="${s.y+24}">${esc(s.t)}</text>`;
+ s.ls.forEach((l,i)=>{o+=`<text class="t2" x="930" y="${s.y+46+i*19}">${esc(l)}</text>`});
+ o+=`<text class="t3" x="930" y="${s.y+s.h-14}">${esc(s.r)}</text>`;
+});
+o+=`<line class="ar" x1="884" y1="${sy+60}" x2="900" y2="${sy+60}" stroke-dasharray="3 3"/><line class="ar" x1="884" y1="${sy+sh-40}" x2="900" y2="${sy+sh-40}" stroke-dasharray="3 3"/>`;
+document.getElementById('arch').innerHTML=o;
+
+const st=[
+ {x:20,w:140,t:'Parquet pages',s:'host or storage',k:'b-hw'},
+ {x:220,w:150,t:'Decode',s:'device columns',k:'b-have'},
+ {x:430,w:230,t:'Fused kernel',s:'filter, project, partial agg',k:'b-core'},
+ {x:720,w:140,t:'Group slots',s:'per-thread partials',k:'b-have'},
+ {x:920,w:120,t:'Final agg',s:'after exchange',k:'b-have'},
+ {x:1080,w:100,t:'Result',s:'host rows',k:'b-hw'}
+];
+const lab=['upload once','columns','partials','NCCL','rows out'];
+let f=o.slice(0,o.indexOf('</defs>')+7);
+f+='<rect class="dev" x="196" y="40" width="864" height="150"/><text class="bl" x="208" y="60">Device: one TaskGraph, replayed per batch</text>';
+st.forEach((b,i)=>{
+ f+=`<g class="${b.k==='b-core'?'core':''}"><rect class="${b.k}" x="${b.x}" y="90" width="${b.w}" height="64"/><text class="t1" x="${b.x+b.w/2}" y="116" text-anchor="middle">${esc(b.t)}</text><text class="t2" x="${b.x+b.w/2}" y="134" text-anchor="middle">${esc(b.s)}</text></g>`;
+ if(i<st.length-1){const x1=b.x+b.w,x2=st[i+1].x;f+=`<line class="ar" x1="${x1}" y1="122" x2="${x2-2}" y2="122" marker-end="url(#ah)"/><text class="al" x="${(x1+x2)/2}" y="${i===1||i===3?84:210}" text-anchor="middle">${esc(lab[i])}</text>`}
+});
+f+='<text class="al" x="628" y="240" text-anchor="middle">bounds proven per batch; failed batches run on the CPU twin</text>';
+document.getElementById('flow').innerHTML=f;
+
+const rows=[
+ ['Vectors (flat, dictionary, constant, lazy)','Columnar batches on TornadoVM native arrays; Arrow C Data import','jitsql-columnar','part'],
+ ['Type system','Spark and Presto types; decimal64 now, decimal128 next','jitsql','part'],
+ ['Expression evaluation (vectorized, CSE, peeling)','Compiled: typed IR to fused Java kernel source, JIT per backend','jitsql-expr','part'],
+ ['Function packages (Presto, Spark)','Function registry with per-dialect semantics, golden-tested','new','new'],
+ ['Operators','Hash aggregate and join on GPU; scan, sort, window to build','jitsql','part'],
+ ['Task, Driver, Pipeline','Pipeline captured as one TaskGraph, cached by shape, replayed','jitNN engine, jitcast PlanCache, jitllm','have'],
+ ['Memory pools, arbitration, spill','Device budget, admission, cross-plan buffers, host and disk spill','TornadoVM 8.2.0, jitsql runtime','part'],
+ ['Connectors and file formats','Parquet and ORC decoded on the device, DataSource V2','jitsql-io (planned)','new'],
+ ['Exchange','Columnar shuffle; NCCL in a node; Arrow Flight between nodes','jitsql-shuffle, jitNN collectives, jitllm','part'],
+ ['Substrait','Substrait importer to PlanNode','new','new'],
+ ['Prestissimo, Gluten','Spark plugin today; Trino worker or Spark Connect next','jitsql','part'],
+ ['None in Velox','AI operators: LLM, forecasting, embeddings, kNN, graph, GEMM','jitllm, jitcast, jitNN, jitlucene, tornado-gds, tornado-blas','have']
+];
+const nm={have:'exists',part:'partial',new:'to build'};
+document.getElementById('map').innerHTML=rows.map(r=>`<tr><td>${esc(r[0])}</td><td>${esc(r[1])}</td><td>${esc(r[2])}</td><td><span class="tag ${r[3]}">${nm[r[3]]}</span></td></tr>`).join('');
+}
+</script>
+</body>
+</html>

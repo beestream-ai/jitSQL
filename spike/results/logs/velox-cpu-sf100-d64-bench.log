@@ -1,0 +1,13 @@
+For before/after comparisons, try `folly/tool/benchmark_ab.py --help`.
+NOTE: Default may change to [1mfaster & more robust `--bm_mode=adaptive`.[0m
+      Details in BenchmarkAdaptive.md.
+Pass `--bm_mode=best-of` to keep current behavior -- report trial with lowest
+iteration cost, each `1-2 * bm_slice_usec` long, repeated per benchmark up to
+`bm_max_trials` or `bm_max_secs`.
+============================================================================
+[...]lox/benchmarks/tpch/TpchBenchmark.cpp     relative  time/iter   iters/s
+============================================================================
+q1                                                        934.84ms      1.07
+q3                                                           1.76s   567.24m
+q6                                                        358.37ms      2.79
+q12                                                       654.93ms      1.53
