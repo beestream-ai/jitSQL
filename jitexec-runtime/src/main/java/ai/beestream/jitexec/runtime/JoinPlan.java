@@ -161,6 +161,7 @@ final class JoinPlan {
             case PlanNode.Sort s -> hasJoin(s.input());
             case PlanNode.Limit l -> hasJoin(l.input());
             case PlanNode.Select s -> hasJoin(s.input());
+            case PlanNode.Project p -> hasJoin(p.input());
         };
     }
 
@@ -287,7 +288,11 @@ final class JoinPlan {
                 key = c;
             }
         }
-        if (key == null || key.type().kind() != SqlType.Kind.INTEGER) {
+        if (key == null) {
+            // Every group column comes from a join: the first is the key (an order's customer, say).
+            key = keys.get(0);
+        }
+        if (key.type().kind() != SqlType.Kind.INTEGER) {
             throw new UnsupportedOperationException("too many groups for per-thread sums, and no integer key to sum per key");
         }
         for (Column c : keys) {
@@ -295,8 +300,9 @@ final class JoinPlan {
                 continue;
             }
             Stage s = stageProviding(c.name());
-            if (!s.probeKey.equals(key.name())) {
-                throw new UnsupportedOperationException(c.name() + " comes from a join on " + s.probeKey + ", not on the group key " + key.name());
+            if (s == null || !s.probeKey.equals(key.name())) {
+                throw new UnsupportedOperationException(c.name() + " does not come from a join on the group key " + key.name()
+                        + "; join it after the aggregate instead");
             }
             deps.add(c);
             depStages.add(s);

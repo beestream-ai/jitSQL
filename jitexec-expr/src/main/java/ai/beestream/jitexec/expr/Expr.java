@@ -24,7 +24,7 @@ public sealed interface Expr {
     record Str(String value) implements Expr {
     }
 
-    /** {@code +}, {@code -} or {@code *}. */
+    /** {@code +}, {@code -}, {@code *} or {@code /}; division only in expressions over a result ({@code project}). */
     record Arith(char op, Expr left, Expr right) implements Expr {
     }
 
@@ -48,6 +48,10 @@ public sealed interface Expr {
         public In {
             list = List.copyOf(list);
         }
+    }
+
+    /** {@code value LIKE pattern}: {@code %} matches any run of characters, {@code _} any one. */
+    record Like(Expr value, String pattern) implements Expr {
     }
 
     /** {@code CASE WHEN cond THEN then ELSE otherwise END}. */
@@ -85,6 +89,39 @@ public sealed interface Expr {
 
     static Expr mul(Expr a, Expr b) {
         return new Arith('*', a, b);
+    }
+
+    static Expr div(Expr a, Expr b) {
+        return new Arith('/', a, b);
+    }
+
+    static Expr like(Expr a, String pattern) {
+        return new Like(a, pattern);
+    }
+
+    /** True if {@code s} matches the SQL LIKE {@code pattern}. */
+    static boolean matches(String s, String pattern) {
+        return matches(s, 0, pattern, 0);
+    }
+
+    private static boolean matches(String s, int i, String p, int j) {
+        while (j < p.length()) {
+            char c = p.charAt(j);
+            if (c == '%') {
+                for (int k = i; k <= s.length(); k++) {
+                    if (matches(s, k, p, j + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (i >= s.length() || (c != '_' && c != s.charAt(i))) {
+                return false;
+            }
+            i++;
+            j++;
+        }
+        return i == s.length();
     }
 
     static Expr neg(Expr a) {
@@ -182,6 +219,7 @@ public sealed interface Expr {
                 collect(o.right(), out);
             }
             case Not n -> collect(n.child(), out);
+            case Like l -> collect(l.value(), out);
             case In i -> {
                 collect(i.value(), out);
                 i.list().forEach(x -> collect(x, out));

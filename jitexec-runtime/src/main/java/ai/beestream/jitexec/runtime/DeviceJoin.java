@@ -69,7 +69,7 @@ final class DeviceJoin implements Query {
         final TornadoExecutionPlan plan;
 
         Load(ParquetTable t, List<Column> cols) {
-            batches = DeviceReader.batches(t, o.batchFiles());
+            batches = DeviceReader.batches(t, cols, o.batchFiles());
             reader = new DeviceReader(t, cols, DeviceReader.maxRows(batches));
             table = new Batch(cols, Math.toIntExact(t.rows()));
             String name = Engine.graphName("jload");
@@ -253,7 +253,7 @@ final class DeviceJoin implements Query {
                     .withoutIntraPlanConcurrency();
         }
 
-        probeBatches = DeviceReader.batches(p.probe.table, o.batchFiles());
+        probeBatches = DeviceReader.batches(p.probe.table, p.probe.rowColumns, o.batchFiles());
         int stride = DeviceReader.maxRows(probeBatches);
         probes = new Probe[Math.max(1, Math.min(o.plans(), probeBatches.size()))];
         for (int i = 0; i < probes.length; i++) {

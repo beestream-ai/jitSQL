@@ -38,6 +38,11 @@ public sealed interface PlanNode {
     /**
      * An inner equi-join on one integer key. The build side's key must be unique (a primary key): the build
      * stores its rows in an array indexed by the key.
+     *
+     * <p>A join whose probe side is an aggregate (usually after {@code ORDER BY ... LIMIT}) runs on the host
+     * over the result's rows: it looks up only the keys the result has, which is how wide columns such as
+     * names and comments join a top-N without travelling through the GPU. Its build side is scans and joins,
+     * without filters, and result rows keep their order.
      */
     record Join(PlanNode probe, PlanNode build, String probeKey, String buildKey) implements PlanNode {
     }
@@ -51,6 +56,21 @@ public sealed interface PlanNode {
         public Select {
             columns = List.copyOf(columns);
         }
+    }
+
+    /** The named expressions over the input's result columns, computed on the host: {@code SUM(a) / SUM(b)}, say. */
+    record Project(PlanNode input, List<Out> outputs) implements PlanNode {
+        public Project {
+            outputs = List.copyOf(outputs);
+        }
+    }
+
+    /** One output of a {@link Project}. */
+    record Out(String name, Expr expr) {
+    }
+
+    static Out as(String name, Expr expr) {
+        return new Out(name, expr);
     }
 
     static PlanNode scan(String table) {
@@ -76,6 +96,10 @@ public sealed interface PlanNode {
 
     default PlanNode limit(int n) {
         return new Limit(this, n);
+    }
+
+    default PlanNode project(Out... outputs) {
+        return new Project(this, List.of(outputs));
     }
 
     default PlanNode select(String... columns) {

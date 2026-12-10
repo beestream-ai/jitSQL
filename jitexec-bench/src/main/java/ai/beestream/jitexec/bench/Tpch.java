@@ -17,6 +17,8 @@ import static ai.beestream.jitexec.expr.Expr.in;
 import static ai.beestream.jitexec.expr.Expr.ne;
 import static ai.beestream.jitexec.expr.Expr.or;
 import static ai.beestream.jitexec.expr.Expr.str;
+import static ai.beestream.jitexec.expr.Expr.div;
+import static ai.beestream.jitexec.expr.Expr.like;
 import static ai.beestream.jitexec.expr.Expr.when;
 import static ai.beestream.jitexec.expr.Expr.le;
 import static ai.beestream.jitexec.expr.Expr.lit;
@@ -118,13 +120,86 @@ public final class Tpch {
                 .orderBy("l_shipmode");
     }
 
+    private static Expr revenue() {
+        return mul(col("l_extendedprice"), sub(lit(1), col("l_discount")));
+    }
+
+    /** Local supplier volume: revenue in ASIA from orders of 1994 whose customer and supplier share a nation. */
+    public static PlanNode q5() {
+        PlanNode asia = PlanNode.scan("region").filter(eq(col("r_name"), str("ASIA")));
+        PlanNode nations = PlanNode.scan("nation").join(asia, "n_regionkey", "r_regionkey");
+        PlanNode suppliers = PlanNode.scan("supplier").join(nations, "s_nationkey", "n_nationkey");
+        PlanNode orders = PlanNode.scan("orders").filter(and(ge(col("o_orderdate"), date("1994-01-01")), lt(col("o_orderdate"), date("1995-01-01"))))
+                .join(PlanNode.scan("customer"), "o_custkey", "c_custkey");
+        return PlanNode.scan("lineitem")
+                .join(orders, "l_orderkey", "o_orderkey")
+                .join(suppliers, "l_suppkey", "s_suppkey")
+                .filter(eq(col("c_nationkey"), col("s_nationkey")))
+                .aggregate(List.of("n_name"), Agg.sum("revenue", revenue()))
+                .orderBy("-revenue");
+    }
+
+    /**
+     * Returned item reporting: the 20 customers with the most revenue lost to returns in a quarter. The
+     * customers' names, addresses and comments join the top 20 after the aggregate.
+     */
+    public static PlanNode q10() {
+        PlanNode orders = PlanNode.scan("orders").filter(and(ge(col("o_orderdate"), date("1993-10-01")), lt(col("o_orderdate"), date("1994-01-01"))));
+        return PlanNode.scan("lineitem")
+                .filter(eq(col("l_returnflag"), str("R")))
+                .join(orders, "l_orderkey", "o_orderkey")
+                .aggregate(List.of("o_custkey"), Agg.sum("revenue", revenue()))
+                .orderBy("-revenue", "o_custkey")
+                .limit(20)
+                .join(PlanNode.scan("customer").join(PlanNode.scan("nation"), "c_nationkey", "n_nationkey"), "o_custkey", "c_custkey")
+                .select("c_custkey", "c_name", "revenue", "c_acctbal", "n_name", "c_address", "c_phone", "c_comment");
+    }
+
+    /** Promotion effect: the share of a month's revenue from promoted parts, in percent. */
+    public static PlanNode q14() {
+        return PlanNode.scan("lineitem")
+                .filter(and(ge(col("l_shipdate"), date("1995-09-01")), lt(col("l_shipdate"), date("1995-10-01"))))
+                .join(PlanNode.scan("part"), "l_partkey", "p_partkey")
+                .aggregate(List.of(),
+                        Agg.sum("promo", when(like(col("p_type"), "PROMO%"), revenue(), lit(0))),
+                        Agg.sum("revenue", revenue()))
+                .project(PlanNode.as("promo_revenue", div(mul(dec("100.00"), col("promo")), col("revenue"))));
+    }
+
+    /** Discounted revenue: three brand, container, size and quantity combinations shipped by air in person. */
+    public static PlanNode q19() {
+        Expr[] brands = { str("Brand#12"), str("Brand#23"), str("Brand#34") };
+        Expr[][] containers = { { str("SM CASE"), str("SM BOX"), str("SM PACK"), str("SM PKG") },
+                { str("MED BAG"), str("MED BOX"), str("MED PKG"), str("MED PACK") },
+                { str("LG CASE"), str("LG BOX"), str("LG PACK"), str("LG PKG") } };
+        int[] minQty = { 1, 10, 20 };
+        int[] maxSize = { 5, 10, 15 };
+        Expr parts = null;
+        Expr lines = null;
+        for (int i = 0; i < 3; i++) {
+            Expr part = and(eq(col("p_brand"), brands[i]), in(col("p_container"), containers[i]), between(col("p_size"), lit(1), lit(maxSize[i])));
+            Expr line = and(part, between(col("l_quantity"), lit(minQty[i]), lit(minQty[i] + 10)));
+            parts = parts == null ? part : or(parts, part);
+            lines = lines == null ? line : or(lines, line);
+        }
+        return PlanNode.scan("lineitem")
+                .filter(and(in(col("l_shipmode"), str("AIR"), str("AIR REG")), eq(col("l_shipinstruct"), str("DELIVER IN PERSON"))))
+                .join(PlanNode.scan("part").filter(parts), "l_partkey", "p_partkey")
+                .filter(lines)
+                .aggregate(List.of(), Agg.sum("revenue", revenue()));
+    }
+
     public static PlanNode query(int q) {
         return switch (q) {
             case 1 -> q1();
             case 3 -> q3();
+            case 5 -> q5();
             case 6 -> q6();
+            case 10 -> q10();
             case 12 -> q12();
-            default -> throw new IllegalArgumentException("query " + q + " is not a plan yet (1, 3, 6 and 12 are)");
+            case 14 -> q14();
+            case 19 -> q19();
+            default -> throw new IllegalArgumentException("query " + q + " is not a plan yet (1, 3, 5, 6, 10, 12, 14 and 19 are)");
         };
     }
 }

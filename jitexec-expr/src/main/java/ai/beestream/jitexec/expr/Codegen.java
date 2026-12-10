@@ -141,6 +141,7 @@ public final class Codegen {
             case Expr.Or o -> bool("(" + cond(o.left()) + " || " + cond(o.right()) + ")");
             case Expr.Not n -> bool("(!" + cond(n.child()) + ")");
             case Expr.In i -> in(gen(i.value()), i.list());
+            case Expr.Like l -> like(gen(l.value()), l.pattern());
             case Expr.Case k -> {
                 String cond = cond(k.cond());
                 Code a = num(k.then());
@@ -235,6 +236,7 @@ public final class Codegen {
                     "(" + a.asLong() + " + " + b.asLong() + ")");
             case '-' -> numeric(Kind.NUM, s, a.lo().subtract(b.hi()), a.hi().subtract(b.lo()), !a.wide() && !b.wide(), "(" + a.src() + " - " + b.src() + ")",
                     "(" + a.asLong() + " - " + b.asLong() + ")");
+            case '/' -> throw new UnsupportedOperationException("division on the device; divide in a projection of the result");
             default -> throw new IllegalArgumentException("operator " + op);
         };
     }
@@ -274,6 +276,20 @@ public final class Codegen {
             case ">=" -> "<=";
             default -> op;
         };
+    }
+
+    /** LIKE on a string column: the codes of the dictionary's matching values. */
+    private static Code like(Code v, String pattern) {
+        if (v.kind() != Kind.CODE) {
+            throw new IllegalArgumentException("LIKE needs a string column");
+        }
+        List<String> terms = new ArrayList<>();
+        for (int k = 0; k < v.dict().size(); k++) {
+            if (Expr.matches(v.dict().value(k), pattern)) {
+                terms.add("(" + v.src() + " == " + k + ")");
+            }
+        }
+        return bool(terms.isEmpty() ? "false" : "(" + String.join(" || ", terms) + ")");
     }
 
     private Code in(Code v, List<Expr> list) {

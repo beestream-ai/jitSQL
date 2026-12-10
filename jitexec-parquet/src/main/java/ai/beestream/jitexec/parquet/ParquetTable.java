@@ -41,8 +41,11 @@ import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
  * values must fit 32 bits.
  */
 public final class ParquetTable {
-    /** Where one column chunk lives: its first byte, its size, and whether it starts with a dictionary page. */
-    public record Chunk(long start, long size, long firstDataPage, boolean dictionary) {
+    /**
+     * Where one column chunk lives: its first byte, its size, and whether it starts with a dictionary page; for
+     * integer columns with statistics, its smallest and largest value (else {@code min > max}).
+     */
+    public record Chunk(long start, long size, long firstDataPage, boolean dictionary, long min, long max) {
     }
 
     /** One row group of one file. */
@@ -106,7 +109,15 @@ public final class ParquetTable {
                     boolean snappy = false;
                     for (ColumnChunkMetaData cc : blocks.get(i).getColumns()) {
                         String name = cc.getPath().toDotString();
-                        chunks.put(name, new Chunk(cc.getStartingPos(), cc.getTotalSize(), cc.getFirstDataPageOffset(), cc.hasDictionaryPage()));
+                        Statistics<?> cs = cc.getStatistics();
+                        long min = 1;
+                        long max = 0;
+                        if (cs != null && !cs.isEmpty() && cs.hasNonNullValue() && cs.genericGetMin() instanceof Number lo
+                                && cs.genericGetMax() instanceof Number hi && !(lo instanceof Double)) {
+                            min = lo.longValue();
+                            max = hi.longValue();
+                        }
+                        chunks.put(name, new Chunk(cc.getStartingPos(), cc.getTotalSize(), cc.getFirstDataPageOffset(), cc.hasDictionaryPage(), min, max));
                         if (cc.getCodec() == CompressionCodecName.SNAPPY) {
                             snappy = true;
                         } else if (cc.getCodec() != CompressionCodecName.UNCOMPRESSED) {
@@ -372,6 +383,61 @@ public final class ParquetTable {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /**
+     * The values of column {@code name} in row group {@code rg} at rows {@code at}, as Java values: {@code Long}
+     * for integers, {@code LocalDate} for dates, {@code BigDecimal} (exact at the column's scale) for decimals and
+     * {@code String} for strings. Reads without a dictionary, for the few rows a result looks up.
+     */
+    public Object[] values(RowGroup rg, String name, int[] at) {
+        Chunk ch = rg.chunks().get(name);
+        PageDecoder dec = DECODER.get();
+        SqlType type = def.column(name).type();
+        int n = rg.rows();
+        Object[] out = new Object[at.length];
+        try {
+            switch (type.kind()) {
+                case INTEGER, DATE -> {
+                    int[] v = new int[n];
+                    PageDecoder.Type t = physical(name) == PrimitiveTypeName.INT64 ? PageDecoder.Type.INT64 : PageDecoder.Type.INT32;
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
+                    for (int i = 0; i < at.length; i++) {
+                        long x = v[at[i]];
+                        out[i] = type.kind() == SqlType.Kind.DATE ? (Object) java.time.LocalDate.ofEpochDay(x) : (Object) x;
+                    }
+                }
+                case DECIMAL -> {
+                    double[] v = new double[n];
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.DOUBLE, n, null, v);
+                    double pow = Math.pow(10, type.scale());
+                    for (int i = 0; i < at.length; i++) {
+                        double d = v[at[i]];
+                        long x = Math.round(d * pow);
+                        if (x / pow != d) {
+                            throw new IllegalStateException(def.name() + "." + name + " value " + d + " is not exact at scale " + type.scale());
+                        }
+                        out[i] = BigDecimal.valueOf(x, type.scale());
+                    }
+                }
+                case STRING -> {
+                    int[] v = new int[n];
+                    List<String> seen = new ArrayList<>();
+                    dec.code = s -> {
+                        seen.add(s);
+                        return seen.size() - 1;
+                    };
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
+                    for (int i = 0; i < at.length; i++) {
+                        out[i] = seen.get(v[at[i]]);
+                    }
+                }
+                default -> throw new IllegalStateException();
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return out;
     }
 
     private static IllegalStateException outOfRange(Column c, long x) {

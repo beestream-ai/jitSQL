@@ -3,7 +3,7 @@
 # Streamed runs warm up longer: the host decoder needs a few runs before the JIT has compiled it.
 set -u
 VX=${VX:-$HOME/vx}
-QUERIES=${QUERIES:-"1 3 6 12"}
+QUERIES=${QUERIES:-"1 3 5 6 10 12 14 19"}
 MODES=${MODES:-"resident streamed device"}
 for sf in 10 100; do
   if [ $sf -ge 100 ]; then export DEVMEM=56GB HEAP=32g; else export DEVMEM=24GB HEAP=16g; fi

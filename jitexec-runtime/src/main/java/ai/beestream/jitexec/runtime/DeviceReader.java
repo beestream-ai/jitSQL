@@ -39,7 +39,9 @@ final class DeviceReader {
     /** Threads of every narrowing kernel; each strides over the batch's rows. */
     static final int GRID = 1 << 20;
     /** Dictionaries matched on the device are short lists of literals. */
-    static final int MAX_DICTIONARY = 64;
+    static final int MAX_DICTIONARY = 256;
+    /** Bytes of string staging per reader: string columns cut the files of a batch to stay under it. */
+    static final long STRING_STAGING = 1L << 29;
 
     // rp: per-execution parameters.
     static final int ROWS = 0, OFFSET = 1, THREADS = 2, RP_SIZE = 4;
@@ -62,9 +64,28 @@ final class DeviceReader {
         }
     }
 
-    /** The batches of at most {@code batchFiles} files of {@code table}. */
-    static List<List<ParquetTable.FileRows>> batches(ParquetTable table, int batchFiles) {
+    /**
+     * The batches of at most {@code batchFiles} files of {@code table}, fewer where the string staging of
+     * {@code columns} would pass {@link #STRING_STAGING}.
+     */
+    static List<List<ParquetTable.FileRows>> batches(ParquetTable table, List<Column> columns, int batchFiles) {
         List<ParquetTable.FileRows> files = table.files();
+        // Every string column gets a slot as wide as the longest value of any of them (see addTo).
+        long strings = 0;
+        int longest = 1;
+        for (Column c : columns) {
+            if (c.type().kind() == SqlType.Kind.STRING) {
+                strings++;
+                for (int k = 0; k < c.dictionary().size(); k++) {
+                    longest = Math.max(longest, c.dictionary().value(k).getBytes(StandardCharsets.UTF_8).length);
+                }
+            }
+        }
+        long bytesPerRow = strings * longest;
+        long maxFileRows = files.stream().mapToLong(ParquetTable.FileRows::rows).max().orElse(1);
+        if (bytesPerRow > 0) {
+            batchFiles = (int) Math.max(1, Math.min(batchFiles, STRING_STAGING / (bytesPerRow * maxFileRows)));
+        }
         List<List<ParquetTable.FileRows>> out = new ArrayList<>();
         for (int i = 0; i < files.size(); i += batchFiles) {
             out.add(files.subList(i, Math.min(files.size(), i + batchFiles)));

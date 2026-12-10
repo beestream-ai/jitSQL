@@ -73,7 +73,14 @@ public final class BuildKernel {
             Column c = payload.get(i);
             types.add(c.wire().arrayClass);
             names.add("o" + i);
-            stores.append("                    o").append(i).append(".set(j, ").append(inputs.read(c.name())).append(");\n");
+            // A joined value is held in an int or long local: narrow it back to the column's width.
+            String cast = switch (c.wire()) {
+                case I8 -> "(byte) ";
+                case I16 -> "(short) ";
+                case I32 -> "(int) ";
+                case I64 -> "";
+            };
+            stores.append("                    o").append(i).append(".set(j, ").append(cast).append(inputs.read(c.name())).append(");\n");
         }
         if (sentinelColumn < 0) {
             types.add("ByteArray");

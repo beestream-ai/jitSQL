@@ -20,7 +20,7 @@ import ai.beestream.jitexec.runtime.Result;
  * Runs TPC-H plans and checks every answer.
  *
  * <pre>
- *   Bench --data DIR --query 1|3|6|12 [--mode resident|streamed|device] [--batch-files 16] [--plans 3] [--runs 9] [--warmup 1] [--sf N] [--answers DIR]
+ *   Bench --data DIR --query 1|3|5|6|10|12|14|19 [--mode resident|streamed|device] [--batch-files 16] [--plans 3] [--runs 9] [--warmup 1] [--sf N] [--answers DIR]
  *         [--out FILE] [--device 0:0] [--threads N] [--batch-rows N] [--rows-per-thread N] [--cuda-graph true|false]
  *         [--profile]
  * </pre>
@@ -89,14 +89,14 @@ public final class Bench {
         if (csv == null || !Files.exists(csv)) {
             return "no answer";
         }
-        List<String> lines = Files.readAllLines(csv);
+        List<String[]> lines = csv(Files.readString(csv));
         if (lines.size() - 1 != r.rows().size()) {
             return "rows " + r.rows().size() + " vs " + (lines.size() - 1);
         }
         int bad = 0;
         double worst = 0;
         for (int i = 0; i < r.rows().size(); i++) {
-            String[] want = lines.get(i + 1).split(",", -1);
+            String[] want = lines.get(i + 1);
             Object[] got = r.rows().get(i);
             if (want.length != got.length) {
                 return "columns " + got.length + " vs " + want.length;
@@ -118,6 +118,44 @@ public final class Bench {
             }
         }
         return (bad == 0 ? "match" : bad + " fields differ") + String.format(Locale.ROOT, " (max rel %.1e)", worst);
+    }
+
+    /** The records of a CSV text: fields split at commas, a quoted field may hold commas, newlines and doubled quotes. */
+    static List<String[]> csv(String text) {
+        List<String[]> out = new java.util.ArrayList<>();
+        List<String> rec = new java.util.ArrayList<>();
+        StringBuilder f = new StringBuilder();
+        boolean quoted = false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (quoted) {
+                if (c == '"' && i + 1 < text.length() && text.charAt(i + 1) == '"') {
+                    f.append('"');
+                    i++;
+                } else if (c == '"') {
+                    quoted = false;
+                } else {
+                    f.append(c);
+                }
+            } else if (c == '"') {
+                quoted = true;
+            } else if (c == ',') {
+                rec.add(f.toString());
+                f.setLength(0);
+            } else if (c == '\n') {
+                rec.add(f.toString());
+                f.setLength(0);
+                out.add(rec.toArray(String[]::new));
+                rec.clear();
+            } else if (c != '\r') {
+                f.append(c);
+            }
+        }
+        if (f.length() > 0 || !rec.isEmpty()) {
+            rec.add(f.toString());
+            out.add(rec.toArray(String[]::new));
+        }
+        return out;
     }
 
     static {

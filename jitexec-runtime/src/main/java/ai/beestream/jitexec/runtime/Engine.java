@@ -65,28 +65,12 @@ public final class Engine implements AutoCloseable {
 
     /** Generates the plan's device code and, in resident mode, decodes its tables. */
     public Query prepare(PlanNode plan, Mode mode) {
-        if (plan instanceof PlanNode.Select s) {
-            Query q = prepare(s.input(), mode);
+        if (ResultOps.isResultOp(plan)) {
+            Query q = prepare(ResultOps.input(plan), mode);
             return new Query() {
                 @Override
                 public Result execute() {
-                    Result r = q.execute();
-                    int[] idx = s.columns().stream().mapToInt(c -> {
-                        int i = r.columns().indexOf(c);
-                        if (i < 0) {
-                            throw new IllegalArgumentException("selected column " + c + " is not an output column");
-                        }
-                        return i;
-                    }).toArray();
-                    List<Object[]> rows = new ArrayList<>();
-                    for (Object[] row : r.rows()) {
-                        Object[] o = new Object[idx.length];
-                        for (int i = 0; i < idx.length; i++) {
-                            o[i] = row[idx[i]];
-                        }
-                        rows.add(o);
-                    }
-                    return new Result(s.columns(), rows);
+                    return ResultOps.apply(plan, q.execute(), Engine.this);
                 }
 
                 @Override
