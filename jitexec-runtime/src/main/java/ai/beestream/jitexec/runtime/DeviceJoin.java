@@ -149,7 +149,7 @@ final class DeviceJoin implements Query {
                 gs.addWorkerGrid(name + ".reduce", rg);
             } else if (p.sink == JoinPlan.Sink.DISTINCT) {
                 params.set(Params.GRID, ResidentJoin.GRID);
-                dflags = p.addDistinctProbe(g, name, ctx, gs, in, slots[0], stride, params);
+                dflags = p.addDistinctProbe(new Tasks.Tornado(g, ctx, gs, name), in, slots[0], stride, params);
                 consumed.add(slots[0]);
             } else {
                 List<Object> args = new ArrayList<>(Arrays.asList(in));
@@ -257,7 +257,7 @@ final class DeviceJoin implements Query {
             }
             int task = 0;
             for (JoinPlan.Stage s : p.stages) {
-                s.addBuild(g, "build" + task++, ctx, gs, name, ResidentJoin.inputArrays(s.pipe, byTable.get(s.pipe.table).table, stageArrays),
+                s.addBuild(new Tasks.Tornado(g, ctx, gs, name), "build" + task++, ResidentJoin.inputArrays(s.pipe, byTable.get(s.pipe.table).table, stageArrays),
                         stageArrays.get(s));
             }
             if (p.sink == JoinPlan.Sink.DISTINCT) {
@@ -298,7 +298,7 @@ final class DeviceJoin implements Query {
             String fname = Engine.graphName("jdcount");
             TaskGraph f = new TaskGraph(fname);
             GridScheduler fg = new GridScheduler();
-            p.addDistinctCount(f, fname, new KernelContext(), fg, slots[0], slots[1]);
+            p.addDistinctCount(new Tasks.Tornado(f, new KernelContext(), fg, fname), slots[0], slots[1]);
             f.consumeFromDevice(build, slots[0], slots[1]);
             dcnt = slots[1];
             topPlan = new TornadoExecutionPlan(f.snapshot()).withGridScheduler(fg).withDevice(TornadoExecutionPlan.getDevice(o.backend(), o.device()));

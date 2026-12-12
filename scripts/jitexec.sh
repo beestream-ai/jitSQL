@@ -21,7 +21,7 @@ case ${1:-} in
     # Device mode loads libcudf (the version TornadoVM 8.2.0's cudf library links), staged in $CUDF_LIBS.
     export LD_LIBRARY_PATH=${CUDF_LIBS:-$VX/cudf2608/lib}:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
     SF=$2; Q=$3; shift 3
-    ${PREFIX:-} java @"$TORNADOVM_HOME/tornado-argfile" -Xmx${HEAP:-16g} -Dtornado.device.memory=${DEVMEM:-24GB} ${JVM_OPTS:-} \
+    ${PREFIX:-} java @"$TORNADOVM_HOME/tornado-argfile" -Xmx${HEAP:-16g} -Dtornado.device.memory=${DEVMEM:-24GB} --add-modules jdk.incubator.vector ${JVM_OPTS:-} \
       -cp "$JX/lib/*" ai.beestream.jitexec.bench.Bench \
       --query "$Q" --sf "$SF" --data "$VX_DATA/sf$SF" --answers "$VX_RES/answers/sf$SF" --out "$VX_RES/jitexec.jsonl" "$@" ;;
   *) echo "usage: jitexec.sh ship 'ssh ... host' | run <sf> <query> [args]" >&2; exit 2 ;;

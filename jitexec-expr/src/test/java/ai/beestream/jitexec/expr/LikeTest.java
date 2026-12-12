@@ -20,6 +20,15 @@ class LikeTest {
     void patterns() {
         assertTrue(Expr.matches("PROMO BURNISHED COPPER", "PROMO%"));
         assertFalse(Expr.matches("STANDARD PROMO", "PROMO%"));
+        assertTrue(Expr.matches("the special pending requests", "%special%requests%"));
+        assertFalse(Expr.matches("requests that are special", "%special%requests%"));
+        assertTrue(Expr.matches("abab", "a%b%ab"));
+        assertFalse(Expr.matches("aab", "a%ab%b"));
+        assertTrue(Expr.matches("aabb", "a%ab%b"));
+        assertTrue(Expr.matches("forest green", "forest%"));
+        assertFalse(Expr.matches("xx", "x%x%x"));
+        assertTrue(Expr.matches("", "%"));
+        assertTrue(Expr.matches("exact", "exact"));
         assertTrue(Expr.matches("STANDARD PROMO", "%PROMO"));
         assertTrue(Expr.matches("abc", "a_c"));
         assertFalse(Expr.matches("abbc", "a_c"));

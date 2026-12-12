@@ -186,6 +186,16 @@ public final class AggregateKernel {
         source = src.replace(placeholder, className);
     }
 
+    private CpuKernel cpu;
+
+    /** The kernel compiled for the host, on first use; its parameters are the columns, the partials, the parameters. */
+    public synchronized CpuKernel cpu() {
+        if (cpu == null) {
+            cpu = new CpuKernel(className, source, "partial");
+        }
+        return cpu;
+    }
+
     /** Generates the kernel for {@code spec}; javac compiles it on first {@link #addTo}. */
     public static AggregateKernel generate(Spec spec) {
         return new AggregateKernel(spec);

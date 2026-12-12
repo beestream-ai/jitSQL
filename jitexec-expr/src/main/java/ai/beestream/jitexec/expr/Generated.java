@@ -21,11 +21,14 @@ public final class Generated {
     public final String source;
     /** Java array class names of the kernel's parameters after the {@code KernelContext}. */
     public final List<String> params;
+    private final String method;
     private Method add;
+    private CpuKernel cpu;
 
     /** {@code body} is the kernel method's body; its parameters are {@code ctx} then {@code names} of {@code types}. */
     public Generated(String prefix, String method, List<String> types, List<String> names, String body) {
         this.params = List.copyOf(types);
+        this.method = method;
         StringBuilder decl = new StringBuilder("KernelContext ctx");
         StringBuilder casts = new StringBuilder("ctx");
         for (int i = 0; i < types.size(); i++) {
@@ -47,6 +50,14 @@ public final class Generated {
                 + "}\n";
         this.className = prefix + hash(src);
         this.source = src.replace(placeholder, className);
+    }
+
+    /** The kernel compiled for the host, on first use. */
+    public synchronized CpuKernel cpu() {
+        if (cpu == null) {
+            cpu = new CpuKernel(className, source, method);
+        }
+        return cpu;
     }
 
     static String hash(String s) {

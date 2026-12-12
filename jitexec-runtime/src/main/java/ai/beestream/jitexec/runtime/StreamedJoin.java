@@ -110,7 +110,7 @@ final class StreamedJoin implements Query {
         }
         int task = 0;
         for (JoinPlan.Stage s : p.stages) {
-            s.addBuild(g, "build" + task++, ctx, gs, name, ResidentJoin.inputArrays(s.pipe, buildTables.get(s.pipe.table), stageArrays), stageArrays.get(s));
+            s.addBuild(new Tasks.Tornado(g, ctx, gs, name), "build" + task++, ResidentJoin.inputArrays(s.pipe, buildTables.get(s.pipe.table), stageArrays), stageArrays.get(s));
         }
         // Hash stages' probes read the build tables' rows in place: they stay on the device too.
         shared.addAll(borrowed);
@@ -147,7 +147,7 @@ final class StreamedJoin implements Query {
             String fname = Engine.graphName("jdcount");
             TaskGraph f = new TaskGraph(fname);
             GridScheduler fg = new GridScheduler();
-            p.addDistinctCount(f, fname, new KernelContext(), fg, slots[0], slots[1]);
+            p.addDistinctCount(new Tasks.Tornado(f, new KernelContext(), fg, fname), slots[0], slots[1]);
             f.consumeFromDevice(build, slots[0], slots[1]);
             dcnt = slots[1];
             topPlan = profiled(new TornadoExecutionPlan(f.snapshot()).withGridScheduler(fg).withDevice(TornadoExecutionPlan.getDevice(o.backend(), o.device())));
@@ -229,7 +229,7 @@ final class StreamedJoin implements Query {
                 gs.addWorkerGrid(name + ".reduce", rg);
             } else if (p.sink == JoinPlan.Sink.DISTINCT) {
                 params.set(Params.GRID, ResidentJoin.GRID);
-                dflags = p.addDistinctProbe(g, name, ctx, gs, in, slots[0], cap, params);
+                dflags = p.addDistinctProbe(new Tasks.Tornado(g, ctx, gs, name), in, slots[0], cap, params);
                 consumed.add(slots[0]);
             } else {
                 List<Object> args = new ArrayList<>(Arrays.asList(in));

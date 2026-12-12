@@ -38,6 +38,11 @@ public final class PageDecoder {
     /** Maps string values to ints for {@link Type#STRING}; set before each decode. */
     public ToIntFunction<String> code;
 
+    /**
+     * The column is optional in the file: its v1 data pages start with definition levels, which must all say
+     * "present" (nulls are not supported). Set before each decode.
+     */
+    public boolean optional;
     private byte[] chunk = new byte[1 << 20];
     private byte[] page = new byte[1 << 20];
     private int[] ids = new int[1 << 16];
@@ -77,11 +82,15 @@ public final class PageDecoder {
                 case DATA_PAGE -> {
                     DataPageHeader dh = h.getData_page_header();
                     byte[] d = uncompress(body, csize, usize, snappy, 0);
-                    // Required, flat column: no repetition or definition levels in a v1 page.
-                    row += values(d, 0, usize, dh.getEncoding(), dh.getNum_values(), type, row, ints, doubles);
+                    // A flat column: no repetition levels; definition levels only if it is optional.
+                    int off = optional ? 4 + present(d, dh.getNum_values()) : 0;
+                    row += values(d, off, usize - off, dh.getEncoding(), dh.getNum_values(), type, row, ints, doubles);
                 }
                 case DATA_PAGE_V2 -> {
                     DataPageHeaderV2 dh = h.getData_page_header_v2();
+                    if (dh.getNum_nulls() != 0) {
+                        throw new IllegalStateException(dh.getNum_nulls() + " nulls in a page: nulls are not supported");
+                    }
                     int levels = dh.getRepetition_levels_byte_length() + dh.getDefinition_levels_byte_length();
                     byte[] d;
                     int off;
@@ -151,6 +160,48 @@ public final class PageDecoder {
         } finally {
             code = saved;
         }
+    }
+
+    /**
+     * Checks that the definition levels at the start of a v1 page ({@code n} values, bit width 1, length-prefixed
+     * RLE/bit-packed hybrid) mark every value present, and returns the levels' length in bytes.
+     */
+    private static int present(byte[] d, int n) {
+        int len = (d[0] & 0xFF) | (d[1] & 0xFF) << 8 | (d[2] & 0xFF) << 16 | (d[3] & 0xFF) << 24;
+        int p = 4;
+        int end = 4 + len;
+        int seen = 0;
+        while (seen < n && p < end) {
+            int header = 0;
+            int shift = 0;
+            int b;
+            do {
+                b = d[p++] & 0xFF;
+                header |= (b & 0x7F) << shift;
+                shift += 7;
+            } while ((b & 0x80) != 0);
+            if ((header & 1) == 0) {
+                int count = header >>> 1;
+                if ((d[p++] & 1) == 0) {
+                    throw new IllegalStateException("a null in an optional column: nulls are not supported");
+                }
+                seen += count;
+            } else {
+                int groups = header >>> 1;
+                for (int g = 0; g < groups; g++) {
+                    int bits = d[p++] & 0xFF;
+                    int valid = Math.min(8, n - seen);
+                    if ((bits & ((1 << valid) - 1)) != (1 << valid) - 1) {
+                        throw new IllegalStateException("a null in an optional column: nulls are not supported");
+                    }
+                    seen += valid;
+                }
+            }
+        }
+        if (seen < n) {
+            throw new IllegalStateException("definition levels cover " + seen + " of " + n + " values");
+        }
+        return len;
     }
 
     private void ensurePage(int n) {
@@ -272,6 +323,8 @@ public final class PageDecoder {
     }
 
     /** RLE / bit-packed hybrid decoding of {@code n} values of width {@code bw} from {@code d[p, end)}. */
+    private static final java.lang.invoke.VarHandle INT_LE = java.lang.invoke.MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
+
     static void hybrid(byte[] d, int p, int end, int bw, int n, int[] out) {
         int i = 0;
         long mask = bw == 32 ? 0xFFFFFFFFL : (1L << bw) - 1;
@@ -302,6 +355,14 @@ public final class PageDecoder {
                 long buf = 0;
                 int bits = 0;
                 int stop = Math.min(n, i + count);
+                if (bw <= 24 && q + bytes + 4 <= d.length) {
+                    // Each value from one unaligned 32-bit load at its first byte: no carried bit buffer.
+                    int imask = (int) mask;
+                    for (int k = 0; i < stop; i++, k++) {
+                        int bit = k * bw;
+                        out[i] = ((int) INT_LE.get(d, q + (bit >>> 3)) >>> (bit & 7)) & imask;
+                    }
+                }
                 while (i < stop) {
                     while (bits < bw) {
                         buf |= (long) (d[q++] & 0xFF) << bits;

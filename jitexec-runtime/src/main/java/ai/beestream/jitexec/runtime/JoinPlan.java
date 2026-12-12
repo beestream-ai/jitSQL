@@ -151,89 +151,74 @@ final class JoinPlan {
          * rounds, and a count of unplaced rows. {@code inputs} are the build pipeline's arrays and {@code arrays}
          * this stage's own.
          */
-        void addBuild(TaskGraph g, String task, KernelContext ctx, GridScheduler gs, String graph, Object[] inputs,
-                Map<String, TornadoNativeArray> arrays) {
+        void addBuild(Tasks t, String task, Object[] inputs, Map<String, TornadoNativeArray> arrays) {
             int rows = (int) pipe.table.rows();
             if (min != null) {
                 TornadoNativeArray rep = arrays.get(aggColumns.get(0).name());
                 hashFlags = new IntArray(2);
-                g.transferToDevice(DataTransferMode.FIRST_EXECUTION, hashFlags);
-                ResidentJoin.addFill(g, task + "r", ctx, rep, WireType.I32, keys(), MinKernel.ABSENT, gs, graph);
-                ResidentJoin.addFill(g, task + "f", ctx, hashFlags, WireType.I32, 2, 0, gs, graph);
+                t.toDevice(hashFlags);
+                t.fill(task + "r", rep, WireType.I32, keys(), MinKernel.ABSENT);
+                t.fill(task + "f", hashFlags, WireType.I32, 2, 0);
                 List<Object> args = new ArrayList<>(Arrays.asList(inputs));
-                args.addAll(List.of(rep, hashFlags, ResidentJoin.params(g, rows, ResidentJoin.GRID, 0, 0)));
+                args.addAll(List.of(rep, hashFlags, t.params(rows)));
                 for (int r = 0; r < MinKernel.ROUNDS; r++) {
-                    min.round.addTo(g, task + "m" + r, ctx, args.toArray());
-                    ResidentJoin.grid(gs, graph + "." + task + "m" + r, ResidentJoin.GRID, ResidentJoin.LOCAL);
+                    t.kernel(task + "m" + r, min.round, args.toArray());
                 }
-                min.check.addTo(g, task + "c", ctx, args.toArray());
-                ResidentJoin.grid(gs, graph + "." + task + "c", ResidentJoin.GRID, ResidentJoin.LOCAL);
-                g.transferToHost(DataTransferMode.EVERY_EXECUTION, hashFlags);
+                t.kernel(task + "c", min.check, args.toArray());
+                t.toHost(hashFlags);
                 return;
             }
             if (mixed != null) {
                 TornadoNativeArray rep = arrays.get(aggColumns.get(0).name());
                 TornadoNativeArray flag = arrays.get(aggColumns.get(1).name());
-                ResidentJoin.addFill(g, task + "r", ctx, rep, WireType.I32, keys(), MixedKernel.ABSENT, gs, graph);
-                ResidentJoin.addFill(g, task + "z", ctx, flag, WireType.I8, keys(), 0, gs, graph);
+                t.fill(task + "r", rep, WireType.I32, keys(), MixedKernel.ABSENT);
+                t.fill(task + "z", flag, WireType.I8, keys(), 0);
                 List<Object> args = new ArrayList<>(Arrays.asList(inputs));
-                args.addAll(List.of(rep, flag, ResidentJoin.params(g, rows, ResidentJoin.GRID, 0, 0)));
-                mixed.claim.addTo(g, task + "c", ctx, args.toArray());
-                ResidentJoin.grid(gs, graph + "." + task + "c", ResidentJoin.GRID, ResidentJoin.LOCAL);
-                mixed.mark.addTo(g, task + "m", ctx, args.toArray());
-                ResidentJoin.grid(gs, graph + "." + task + "m", ResidentJoin.GRID, ResidentJoin.LOCAL);
+                args.addAll(List.of(rep, flag, t.params(rows)));
+                t.kernel(task + "c", mixed.claim, args.toArray());
+                t.kernel(task + "m", mixed.mark, args.toArray());
                 return;
             }
             if (agg != null) {
                 List<Object> args = new ArrayList<>(Arrays.asList(inputs));
                 for (int s = 0; s < aggColumns.size(); s++) {
                     TornadoNativeArray slot = arrays.get(aggColumns.get(s).name());
-                    ResidentJoin.addFill(g, task + "z" + s, ctx, slot, WireType.I64, keys(), 0, gs, graph);
+                    t.fill(task + "z" + s, slot, WireType.I64, keys(), 0);
                     args.add(slot);
                 }
-                args.add(ResidentJoin.params(g, rows, ResidentJoin.GRID, 0, 0));
-                agg.kernel.addTo(g, task, ctx, args.toArray());
-                ResidentJoin.grid(gs, graph + "." + task, ResidentJoin.GRID, ResidentJoin.LOCAL);
+                args.add(t.params(rows));
+                t.kernel(task, agg.kernel, args.toArray());
                 if (countCheck) {
                     hashFlags = new IntArray(2);
-                    g.transferToDevice(DataTransferMode.FIRST_EXECUTION, hashFlags);
-                    ResidentJoin.addFill(g, task + "f", ctx, hashFlags, WireType.I32, 2, 0, gs, graph);
+                    t.toDevice(hashFlags);
+                    t.fill(task + "f", hashFlags, WireType.I32, 2, 0);
                     TornadoNativeArray count = arrays.get(aggColumns.get(0).name());
-                    countCheckKernel(aggColumns.get(0).hi()).addTo(g, task + "k", ctx, count, hashFlags, ResidentJoin.params(g, keys(), ResidentJoin.GRID, 0, 0));
-                    ResidentJoin.grid(gs, graph + "." + task + "k", ResidentJoin.GRID, ResidentJoin.LOCAL);
-                    g.transferToHost(DataTransferMode.EVERY_EXECUTION, hashFlags);
+                    t.kernel(task + "k", countCheckKernel(aggColumns.get(0).hi()), count, hashFlags, t.params(keys()));
+                    t.toHost(hashFlags);
                 }
                 return;
             }
             if (hash == null) {
-                ResidentJoin.addFill(g, task + "fill", ctx, arrays.get(presence.name()), presence.wire(), keys(), kernel.absent(), gs, graph);
+                t.fill(task + "fill", arrays.get(presence.name()), presence.wire(), keys(), kernel.absent());
                 List<Object> args = new ArrayList<>(Arrays.asList(inputs));
                 outputs().forEach(c -> args.add(arrays.get(c.name())));
-                args.add(ResidentJoin.params(g, rows, ResidentJoin.GRID, 0, 0));
-                kernel.kernel.addTo(g, task, ctx, args.toArray());
-                ResidentJoin.grid(gs, graph + "." + task, ResidentJoin.GRID, ResidentJoin.LOCAL);
+                args.add(t.params(rows));
+                t.kernel(task, kernel.kernel, args.toArray());
                 return;
             }
             IntArray table = (IntArray) arrays.get(presence.name());
             IntArray pos = new IntArray(rows);
             hashFlags = new IntArray(2);
-            g.transferToDevice(DataTransferMode.FIRST_EXECUTION, pos, hashFlags);
-            ResidentJoin.addFill(g, task + "t", ctx, table, WireType.I32, 1 << hash.bits, -1, gs, graph);
-            ResidentJoin.addFill(g, task + "p", ctx, pos, WireType.I32, rows, -1, gs, graph);
-            ResidentJoin.addFill(g, task + "f", ctx, hashFlags, WireType.I32, 2, 0, gs, graph);
-            IntArray p = ResidentJoin.params(g, rows, ResidentJoin.GRID, 0, 0);
+            t.toDevice(pos, hashFlags);
+            t.fill(task + "t", table, WireType.I32, 1 << hash.bits, -1);
+            t.fill(task + "p", pos, WireType.I32, rows, -1);
+            t.fill(task + "f", hashFlags, WireType.I32, 2, 0);
+            IntArray p = t.params(rows);
             List<Object> args = new ArrayList<>(Arrays.asList(inputs));
             args.addAll(List.of(table, pos, hashFlags, p));
             Object[] a = args.toArray();
-            for (int r = 0; r < HASH_ROUNDS; r++) {
-                hash.claim.addTo(g, task + "c" + r, ctx, a);
-                ResidentJoin.grid(gs, graph + "." + task + "c" + r, ResidentJoin.GRID, ResidentJoin.LOCAL);
-                hash.verify.addTo(g, task + "v" + r, ctx, a);
-                ResidentJoin.grid(gs, graph + "." + task + "v" + r, ResidentJoin.GRID, ResidentJoin.LOCAL);
-            }
-            hash.count.addTo(g, task + "n", ctx, a);
-            ResidentJoin.grid(gs, graph + "." + task + "n", ResidentJoin.GRID, ResidentJoin.LOCAL);
-            g.transferToHost(DataTransferMode.EVERY_EXECUTION, hashFlags);
+            t.rounds(task, HASH_ROUNDS, hash.claim, hash.verify, hash.count, hashFlags, a);
+            t.toHost(hashFlags);
         }
 
         private static ai.beestream.jitexec.expr.Generated countCheckKernel(long hi) {
@@ -317,32 +302,24 @@ final class JoinPlan {
      * count of rows left out (into {@code flags[1]}, which the graph copies back). {@code params} holds the
      * batch's rows; returns the flags.
      */
-    IntArray addDistinctProbe(TaskGraph g, String graph, KernelContext ctx, GridScheduler gs, Object[] in, LongArray set, int capRows, IntArray params) {
+    IntArray addDistinctProbe(Tasks t, Object[] in, LongArray set, int capRows, IntArray params) {
         IntArray pos = new IntArray(capRows);
         IntArray flags = new IntArray(2);
-        g.transferToDevice(DataTransferMode.FIRST_EXECUTION, pos, flags);
-        ResidentJoin.addFill(g, "dpos", ctx, pos, WireType.I32, capRows, -1, gs, graph);
-        ResidentJoin.addFill(g, "dflags", ctx, flags, WireType.I32, 2, 0, gs, graph);
+        t.toDevice(pos, flags);
+        t.fill("dpos", pos, WireType.I32, capRows, -1);
+        t.fill("dflags", flags, WireType.I32, 2, 0);
         List<Object> args = new ArrayList<>(Arrays.asList(in));
         args.addAll(List.of(set, pos, flags, params));
         Object[] a = args.toArray();
-        for (int r = 0; r < DISTINCT_ROUNDS; r++) {
-            distinct.claim.addTo(g, "dc" + r, ctx, a);
-            ResidentJoin.grid(gs, graph + ".dc" + r, ResidentJoin.GRID, ResidentJoin.LOCAL);
-            distinct.verify.addTo(g, "dv" + r, ctx, a);
-            ResidentJoin.grid(gs, graph + ".dv" + r, ResidentJoin.GRID, ResidentJoin.LOCAL);
-        }
-        distinct.unplaced.addTo(g, "dleft", ctx, a);
-        ResidentJoin.grid(gs, graph + ".dleft", ResidentJoin.GRID, ResidentJoin.LOCAL);
-        g.transferToHost(DataTransferMode.EVERY_EXECUTION, flags);
+        t.rounds("d", DISTINCT_ROUNDS, distinct.claim, distinct.verify, distinct.unplaced, flags, a);
+        t.toHost(flags);
         return flags;
     }
 
     /** Adds the per-group count of the set's pairs into {@code cnt}, which the graph copies back. */
-    void addDistinctCount(TaskGraph g, String graph, KernelContext ctx, GridScheduler gs, LongArray set, LongArray cnt) {
-        distinct.count.addTo(g, "dcount", ctx, set, cnt, ResidentJoin.params(g, 1 << distinct.bits, ResidentJoin.GRID, 0, 0));
-        ResidentJoin.grid(gs, graph + ".dcount", ResidentJoin.GRID, ResidentJoin.LOCAL);
-        g.transferToHost(DataTransferMode.EVERY_EXECUTION, cnt);
+    void addDistinctCount(Tasks t, LongArray set, LongArray cnt) {
+        t.kernel("dcount", distinct.count, set, cnt, t.params(1 << distinct.bits));
+        t.toHost(cnt);
     }
 
     /** Throws if a batch left rows out of the distinct-count set. */

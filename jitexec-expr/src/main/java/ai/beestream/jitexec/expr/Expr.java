@@ -155,7 +155,42 @@ public sealed interface Expr {
 
     /** True if {@code s} matches the SQL LIKE {@code pattern}. */
     static boolean matches(String s, String pattern) {
+        if (pattern.indexOf('_') < 0) {
+            return matchesPercent(s, pattern);
+        }
         return matches(s, 0, pattern, 0);
+    }
+
+    /**
+     * LIKE with {@code %} as the only wildcard: the first piece must be a prefix, the last a suffix, and those
+     * between are found leftmost-first in order, which is enough because each may match anywhere.
+     */
+    private static boolean matchesPercent(String s, String p) {
+        int first = p.indexOf('%');
+        if (first < 0) {
+            return s.equals(p);
+        }
+        int last = p.lastIndexOf('%');
+        String head = p.substring(0, first);
+        String tail = p.substring(last + 1);
+        if (s.length() < head.length() + tail.length() || !s.startsWith(head) || !s.endsWith(tail)) {
+            return false;
+        }
+        int at = head.length();
+        int limit = s.length() - tail.length();
+        int j = first + 1;
+        while (j < last) {
+            int k = p.indexOf('%', j);
+            if (k > j) {
+                int f = s.indexOf(p.substring(j, k), at);
+                if (f < 0 || f + (k - j) > limit) {
+                    return false;
+                }
+                at = f + (k - j);
+            }
+            j = k + 1;
+        }
+        return true;
     }
 
     private static boolean matches(String s, int i, String p, int j) {

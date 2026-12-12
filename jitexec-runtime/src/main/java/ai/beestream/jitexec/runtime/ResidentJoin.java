@@ -102,7 +102,7 @@ final class ResidentJoin implements Query {
 
         int task = 0;
         for (JoinPlan.Stage s : p.stages) {
-            s.addBuild(g, "build" + task++, ctx, gs, name, inputArrays(s.pipe, batches.get(s.pipe.table), stageArrays), stageArrays.get(s));
+            s.addBuild(new Tasks.Tornado(g, ctx, gs, name), "build" + task++, inputArrays(s.pipe, batches.get(s.pipe.table), stageArrays), stageArrays.get(s));
         }
         Object[] probeIn = inputArrays(p.probe, batches.get(p.probe.table), stageArrays);
         int rows = Math.toIntExact(p.probe.table.rows());
@@ -128,8 +128,8 @@ final class ResidentJoin implements Query {
             g.transferToDevice(DataTransferMode.FIRST_EXECUTION, set, dcnt);
             addFill(g, "dset", ctx, set, WireType.I64, 1 << p.distinct.bits, DistinctKernel.EMPTY, gs, name);
             addFill(g, "dzero", ctx, dcnt, WireType.I64, p.distinct.groupCount, 0, gs, name);
-            dflags = p.addDistinctProbe(g, name, ctx, gs, probeIn, set, rows, params(g, rows, GRID, 0, 0));
-            p.addDistinctCount(g, name, ctx, gs, set, dcnt);
+            dflags = p.addDistinctProbe(new Tasks.Tornado(g, ctx, gs, name), probeIn, set, rows, params(g, rows, GRID, 0, 0));
+            p.addDistinctCount(new Tasks.Tornado(g, ctx, gs, name), set, dcnt);
         } else {
             var k = p.keyed;
             LongArray[] slots = new LongArray[k.slots];

@@ -1,0 +1,195 @@
+package ai.beestream.jitexec.parquet;
+
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+
+import ai.beestream.jitexec.columnar.Column;
+import ai.beestream.jitexec.columnar.WireType;
+import jdk.incubator.vector.DoubleVector;
+import jdk.incubator.vector.IntVector;
+import jdk.incubator.vector.LongVector;
+import jdk.incubator.vector.VectorMask;
+import jdk.incubator.vector.VectorOperators;
+import jdk.incubator.vector.VectorSpecies;
+
+/**
+ * Checks decoded values against their column and stores them at the column's device width, a vector of values
+ * at a time: range checks as lane-wise compares, the narrowing into a reused Java array of the target width,
+ * then one bulk copy into the column's segment. A value that fails a check is found again by the scalar path,
+ * which names it in the error.
+ */
+final class Narrow {
+    private static final VectorSpecies<Integer> INT = IntVector.SPECIES_PREFERRED;
+    private static final VectorSpecies<Double> DOUBLE = DoubleVector.SPECIES_PREFERRED;
+    private static final VectorSpecies<Long> LONG = LongVector.SPECIES_PREFERRED;
+
+    private static final ThreadLocal<Buffers> BUFFERS = ThreadLocal.withInitial(Buffers::new);
+
+    private static final class Buffers {
+        byte[] bytes = new byte[0];
+        short[] shorts = new short[0];
+        long[] longs = new long[0];
+        int[] ints = new int[0];
+
+        int[] ints(int n) {
+            if (ints.length < n) {
+                ints = new int[n];
+            }
+            return ints;
+        }
+    }
+
+    private Narrow() {
+    }
+
+    /** Stores {@code v[0, n)}, each within {@code [c.lo(), c.hi()]}, at {@code seg[off, off + n)}. */
+    static void ints(Column c, int[] v, int n, MemorySegment seg, long off) {
+        long lo = c.lo();
+        long hi = c.hi();
+        int ilo = (int) Math.max(Integer.MIN_VALUE, lo);
+        int ihi = (int) Math.min(Integer.MAX_VALUE, hi);
+        int i = 0;
+        int bound = INT.loopBound(n);
+        boolean bad = false;
+        for (; i < bound; i += INT.length()) {
+            IntVector x = IntVector.fromArray(INT, v, i);
+            VectorMask<Integer> out = x.compare(VectorOperators.LT, ilo).or(x.compare(VectorOperators.GT, ihi));
+            bad |= out.anyTrue();
+        }
+        for (; i < n; i++) {
+            bad |= v[i] < lo || v[i] > hi;
+        }
+        if (bad) {
+            for (int j = 0; j < n; j++) {
+                if (v[j] < lo || v[j] > hi) {
+                    throw new IllegalStateException(c.table() + "." + c.name() + " value " + v[j] + " outside [" + lo + ", " + hi + "]");
+                }
+            }
+        }
+        store(c.wire(), v, n, seg, off);
+    }
+
+    /**
+     * Scales {@code v[0, n)} by {@code 10^scale} to exact integers, checks each is exact and within the column's
+     * range, and stores them at {@code seg[off, off + n)}.
+     */
+    static void decimals(Column c, double[] v, int n, MemorySegment seg, long off) {
+        int scale = c.type().scale();
+        double pow = Math.pow(10, scale);
+        Buffers b = BUFFERS.get();
+        if (b.longs.length < n) {
+            b.longs = new long[n];
+        }
+        long[] x = b.longs;
+        int i = 0;
+        int lanes = Math.min(DOUBLE.length(), LONG.length());
+        int bound = n - n % lanes;
+        boolean bad = false;
+        if (DOUBLE.length() == LONG.length()) {
+            for (; i < bound; i += lanes) {
+                DoubleVector d = DoubleVector.fromArray(DOUBLE, v, i);
+                DoubleVector s = d.mul(pow);
+                if (s.compare(VectorOperators.LT, 0.0).anyTrue()) {
+                    // Math.round below zero: these lanes take the scalar path.
+                    for (int j = i; j < i + lanes; j++) {
+                        x[j] = Math.round(v[j] * pow);
+                        bad |= x[j] / pow != v[j] || x[j] < c.lo() || x[j] > c.hi();
+                    }
+                    continue;
+                }
+                LongVector r = (LongVector) s.add(0.5).convertShape(VectorOperators.D2L, LONG, 0);
+                DoubleVector back = ((DoubleVector) r.convertShape(VectorOperators.L2D, DOUBLE, 0)).div(pow);
+                bad |= back.compare(VectorOperators.NE, d).anyTrue();
+                bad |= r.compare(VectorOperators.LT, c.lo()).anyTrue() || r.compare(VectorOperators.GT, c.hi()).anyTrue();
+                r.intoArray(x, i);
+            }
+        }
+        if (bad) {
+            i = 0;
+        }
+        for (; i < n; i++) {
+            long y = Math.round(v[i] * pow);
+            if (y / pow != v[i]) {
+                throw new IllegalStateException(c.table() + "." + c.name() + " value " + v[i] + " is not exact at scale " + scale);
+            }
+            if (y < c.lo() || y > c.hi()) {
+                throw new IllegalStateException(c.table() + "." + c.name() + " value " + y + " outside [" + c.lo() + ", " + c.hi() + "]");
+            }
+            x[i] = y;
+        }
+        store(c.wire(), x, n, seg, off);
+    }
+
+    /** Stores ints already checked to fit {@code w}. */
+    static void store(WireType w, int[] v, int n, MemorySegment seg, long off) {
+        Buffers b = BUFFERS.get();
+        switch (w) {
+            case I8 -> {
+                if (b.bytes.length < n) {
+                    b.bytes = new byte[n];
+                }
+                byte[] t = b.bytes;
+                for (int i = 0; i < n; i++) {
+                    t[i] = (byte) v[i];
+                }
+                MemorySegment.copy(t, 0, seg, ValueLayout.JAVA_BYTE, off, n);
+            }
+            case I16 -> {
+                if (b.shorts.length < n) {
+                    b.shorts = new short[n];
+                }
+                short[] t = b.shorts;
+                for (int i = 0; i < n; i++) {
+                    t[i] = (short) v[i];
+                }
+                MemorySegment.copy(t, 0, seg, ValueLayout.JAVA_SHORT_UNALIGNED, off * 2, n);
+            }
+            case I32 -> MemorySegment.copy(v, 0, seg, ValueLayout.JAVA_INT_UNALIGNED, off * 4, n);
+            case I64 -> {
+                if (b.longs.length < n) {
+                    b.longs = new long[n];
+                }
+                long[] t = b.longs;
+                for (int i = 0; i < n; i++) {
+                    t[i] = v[i];
+                }
+                MemorySegment.copy(t, 0, seg, ValueLayout.JAVA_LONG_UNALIGNED, off * 8, n);
+            }
+        }
+    }
+
+    /** Stores longs already checked to fit {@code w}. */
+    static void store(WireType w, long[] v, int n, MemorySegment seg, long off) {
+        Buffers b = BUFFERS.get();
+        switch (w) {
+            case I8 -> {
+                if (b.bytes.length < n) {
+                    b.bytes = new byte[n];
+                }
+                byte[] t = b.bytes;
+                for (int i = 0; i < n; i++) {
+                    t[i] = (byte) v[i];
+                }
+                MemorySegment.copy(t, 0, seg, ValueLayout.JAVA_BYTE, off, n);
+            }
+            case I16 -> {
+                if (b.shorts.length < n) {
+                    b.shorts = new short[n];
+                }
+                short[] t = b.shorts;
+                for (int i = 0; i < n; i++) {
+                    t[i] = (short) v[i];
+                }
+                MemorySegment.copy(t, 0, seg, ValueLayout.JAVA_SHORT_UNALIGNED, off * 2, n);
+            }
+            case I32 -> {
+                int[] t = b.ints(n);
+                for (int i = 0; i < n; i++) {
+                    t[i] = (int) v[i];
+                }
+                MemorySegment.copy(t, 0, seg, ValueLayout.JAVA_INT_UNALIGNED, off * 4, n);
+            }
+            case I64 -> MemorySegment.copy(v, 0, seg, ValueLayout.JAVA_LONG_UNALIGNED, off * 8, n);
+        }
+    }
+}

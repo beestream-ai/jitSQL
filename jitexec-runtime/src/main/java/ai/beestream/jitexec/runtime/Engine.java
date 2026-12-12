@@ -36,7 +36,11 @@ public final class Engine implements AutoCloseable {
          * Each execution reads the files again and decodes them on the GPU with libcudf, several batches at once;
          * needs TornadoVM's CUDA backend with its cudf library.
          */
-        DEVICE
+        DEVICE,
+        /** On the host's cores, no GPU: each execution reads and decodes the files again, as DuckDB does. */
+        CPU,
+        /** On the host's cores, no GPU: the tables are decoded into host memory once, when the query is prepared. */
+        CPU_RESIDENT
     }
 
     private static final AtomicInteger GRAPHS = new AtomicInteger();
@@ -71,6 +75,11 @@ public final class Engine implements AutoCloseable {
     /** Device bytes of the columns resident queries share. */
     public long residentBytes() {
         return deviceTables.bytes();
+    }
+
+    /** The engine's worker threads ({@link Options#decodeThreads} of them): decoding, and kernels on the host. */
+    ExecutorService pool() {
+        return decodePool;
     }
 
     /** The table's files, opened (footers read) on first use. */
@@ -109,12 +118,15 @@ public final class Engine implements AutoCloseable {
                 }
             };
         }
-        if (mode == Mode.DEVICE || JoinPlan.hasJoin(plan) || wideGroups(plan)) {
+        boolean cpu = mode == Mode.CPU || mode == Mode.CPU_RESIDENT;
+        if (mode == Mode.DEVICE || cpu || JoinPlan.hasJoin(plan) || wideGroups(plan)) {
             JoinPlan j = JoinPlan.of(plan, this);
             Query q = switch (mode) {
                 case RESIDENT -> new ResidentJoin(j, this);
                 case STREAMED -> new StreamedJoin(j, this);
                 case DEVICE -> new DeviceJoin(j, this);
+                case CPU -> new CpuJoin(j, this, false);
+                case CPU_RESIDENT -> new CpuJoin(j, this, true);
             };
             Expr having = j.hostHaving();
             if (having == null) {
@@ -136,7 +148,7 @@ public final class Engine implements AutoCloseable {
         return switch (mode) {
             case RESIDENT -> new ResidentAggregate(p, this);
             case STREAMED -> new StreamedAggregate(p, this);
-            case DEVICE -> throw new IllegalStateException();
+            case DEVICE, CPU, CPU_RESIDENT -> throw new IllegalStateException();
         };
     }
 

@@ -23,7 +23,7 @@ Java 22, TornadoVM 8.2.0, no Spark.
 | `jitexec-kernels` | Fixed kernels: chunked slot reduction, device residency |
 | `jitexec-expr` | Expression IR with exact decimal typing and range checks; generates fused filter + group + sum kernels and compiles them at run time |
 | `jitexec-parquet` | Parquet footers, statistics and dictionaries; a page decoder that narrows each value to its column's device width |
-| `jitexec-runtime` | The `PlanNode` API, the planner, and resident and streamed executors |
+| `jitexec-runtime` | The `PlanNode` API, the planner, and the GPU and CPU executors |
 | `jitexec-bench` | TPC-H schema and queries as plans; a runner that checks every answer |
 
 Every value travels as an exact integer: decimals unscaled, dates as days, strings as dictionary codes.
@@ -90,6 +90,13 @@ Each mode runs every plan:
   each column to its device width with the host decoder's checks (strings matched against the column's
   dictionary). Several plans read batches at once. It needs TornadoVM's CUDA backend with its cudf library
   (`tornado-cudf`, and libcudf on `LD_LIBRARY_PATH`).
+- **cpu** runs the same plan on the host's cores, with no GPU: it decodes the files on every run, as
+  DuckDB does, then runs the generated kernels as Java, each grid-stride loop rewritten into one
+  contiguous range of rows per thread, with real atomics on the arrays' memory. Hash inserts stop as soon
+  as every row has a slot. **cpu_resident** decodes once and keeps the columns in host memory. The
+  decoder checks and narrows values with the Vector API, so the JVM needs `--add-modules
+  jdk.incubator.vector` (`scripts/jitexec.sh` passes it). Like device mode, both lower every plan, joins
+  or not, through the join planner.
 
 ```java
 PlanNode customers = PlanNode.scan("customer").filter(eq(col("c_mktsegment"), str("BUILDING")));

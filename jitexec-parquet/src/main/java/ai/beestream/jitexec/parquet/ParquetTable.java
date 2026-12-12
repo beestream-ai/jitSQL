@@ -45,7 +45,7 @@ public final class ParquetTable {
      * Where one column chunk lives: its first byte, its size, and whether it starts with a dictionary page; for
      * integer columns with statistics, its smallest and largest value (else {@code min > max}).
      */
-    public record Chunk(long start, long size, long firstDataPage, boolean dictionary, long min, long max, long rawSize) {
+    public record Chunk(long start, long size, long firstDataPage, boolean dictionary, long min, long max, long rawSize, boolean optional) {
     }
 
     /** One row group of one file. */
@@ -118,7 +118,7 @@ public final class ParquetTable {
                             max = hi.longValue();
                         }
                         chunks.put(name, new Chunk(cc.getStartingPos(), cc.getTotalSize(), cc.getFirstDataPageOffset(), cc.hasDictionaryPage(), min, max,
-                                cc.getTotalUncompressedSize()));
+                                cc.getTotalUncompressedSize(), nullable.contains(name)));
                         if (cc.getCodec() == CompressionCodecName.SNAPPY) {
                             snappy = true;
                         } else if (cc.getCodec() != CompressionCodecName.UNCOMPRESSED) {
@@ -380,6 +380,7 @@ public final class ParquetTable {
             for (RowGroup rg : rowGroups) {
                 Chunk c = rg.chunks().get(name);
                 int size = Math.toIntExact(c.dictionary() ? c.firstDataPage() - c.start() : c.size());
+                dec.optional = c.optional();
                 dec.strings(channel(rg.file()), c.start(), size, rg.snappy(), rg.rows(), dict::add);
             }
         } catch (IOException e) {
@@ -441,37 +442,22 @@ public final class ParquetTable {
                 case INTEGER, DATE -> {
                     int[] v = ints(n);
                     PageDecoder.Type t = physical.get(c.name()) == PrimitiveTypeName.INT64 ? PageDecoder.Type.INT64 : PageDecoder.Type.INT32;
+                    dec.optional = ch.optional();
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
-                    for (int i = 0; i < n; i++) {
-                        long x = v[i];
-                        if (x < c.lo() || x > c.hi()) {
-                            throw outOfRange(c, x);
-                        }
-                        w.set(seg, (long) off + i, x);
-                    }
+                    Narrow.ints(c, v, n, seg, off);
                 }
                 case DECIMAL -> {
                     double[] v = doubles(n);
+                    dec.optional = ch.optional();
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.DOUBLE, n, null, v);
-                    double pow = Math.pow(10, c.type().scale());
-                    for (int i = 0; i < n; i++) {
-                        long x = Math.round(v[i] * pow);
-                        if (x / pow != v[i]) {
-                            throw new IllegalStateException(c.table() + "." + c.name() + " value " + v[i] + " is not exact at scale " + c.type().scale());
-                        }
-                        if (x < c.lo() || x > c.hi()) {
-                            throw outOfRange(c, x);
-                        }
-                        w.set(seg, (long) off + i, x);
-                    }
+                    Narrow.decimals(c, v, n, seg, off);
                 }
                 case STRING -> {
                     int[] v = ints(n);
                     dec.code = c.dictionary()::lookup;
+                    dec.optional = ch.optional();
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
-                    for (int i = 0; i < n; i++) {
-                        w.set(seg, (long) off + i, v[i]);
-                    }
+                    Narrow.store(w, v, n, seg, off);
                 }
             }
         } catch (IOException e) {
@@ -495,6 +481,7 @@ public final class ParquetTable {
                 case INTEGER, DATE -> {
                     int[] v = new int[n];
                     PageDecoder.Type t = physical(name) == PrimitiveTypeName.INT64 ? PageDecoder.Type.INT64 : PageDecoder.Type.INT32;
+                    dec.optional = ch.optional();
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
                     for (int i = 0; i < at.length; i++) {
                         long x = v[at[i]];
@@ -503,6 +490,7 @@ public final class ParquetTable {
                 }
                 case DECIMAL -> {
                     double[] v = new double[n];
+                    dec.optional = ch.optional();
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.DOUBLE, n, null, v);
                     double pow = Math.pow(10, type.scale());
                     for (int i = 0; i < at.length; i++) {
@@ -521,6 +509,7 @@ public final class ParquetTable {
                         seen.add(s);
                         return seen.size() - 1;
                     };
+                    dec.optional = ch.optional();
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
                     for (int i = 0; i < at.length; i++) {
                         out[i] = seen.get(v[at[i]]);
@@ -545,9 +534,11 @@ public final class ParquetTable {
             if (d.strings() != null) {
                 // Each distinct string (a dictionary entry, or each value of a plain chunk) is tested once.
                 dec.code = s -> Math.toIntExact(d.strings().applyAsLong(s));
+                dec.optional = ch.optional();
                 dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
             } else {
                 PageDecoder.Type t = physical(d.source()) == PrimitiveTypeName.INT64 ? PageDecoder.Type.INT64 : PageDecoder.Type.INT32;
+                dec.optional = ch.optional();
                 dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
             }
             for (int i = 0; i < n; i++) {
