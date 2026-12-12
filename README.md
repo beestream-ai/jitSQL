@@ -26,6 +26,10 @@ Java 22, TornadoVM 8.2.0, no Spark.
 | `jitexec-runtime` | The `PlanNode` API, the planner, and the GPU and CPU executors |
 | `jitexec-bench` | TPC-H schema and queries as plans; a runner that checks every answer |
 
+Kernels are generated per plan, compiled with the JDK's compiler and then by TornadoVM. Their bytecode is
+kept in `~/.cache/jitexec/kernels` (the `jitexec.kernelCache` property moves it, `off` turns it off), so a
+later JVM preparing the same plan skips javac. TornadoVM's own compile for the device is not cached.
+
 Every value travels as an exact integer: decimals unscaled, dates as days, strings as dictionary codes.
 Each column gets the narrowest width its statistics allow, and the decoder rejects any value outside that
 range or not exact at its scale. Expressions that could overflow 64 bits are refused when the plan is built.

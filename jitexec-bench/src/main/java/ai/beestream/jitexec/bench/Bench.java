@@ -66,6 +66,8 @@ public final class Bench {
                 qs[i] = engine.prepare(Tpch.query(queries[i]), mode);
                 prepareMs[i] = (System.nanoTime() - p0) / 1e6;
             }
+            var ks = ai.beestream.jitexec.expr.KernelCompiler.stats();
+            System.err.printf("jitexec: kernels compiled %d (%.0f ms), loaded from cache %d%n", ks.compiled(), ks.compileMs(), ks.fromDisk());
             double residentMb = engine.residentBytes() / 1048576.0;
             for (int i = 0; i < queries.length; i++) {
                 int query = queries[i];
