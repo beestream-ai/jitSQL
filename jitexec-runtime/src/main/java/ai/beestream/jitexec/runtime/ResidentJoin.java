@@ -14,6 +14,7 @@ import java.util.Set;
 import ai.beestream.jitexec.columnar.Batch;
 import ai.beestream.jitexec.columnar.Column;
 import ai.beestream.jitexec.columnar.WireType;
+import ai.beestream.jitexec.expr.DistinctKernel;
 import ai.beestream.jitexec.kernels.Fill;
 import ai.beestream.jitexec.kernels.Params;
 import ai.beestream.jitexec.kernels.Reduce;
@@ -54,6 +55,10 @@ final class ResidentJoin implements Query {
     // DENSE
     private LongArray out;
     private Launch launch;
+    // DISTINCT
+    private LongArray dcnt;
+    private IntArray dflags;
+
     // KEYED
     private IntArray cand;
     private LongArray vals;
@@ -103,7 +108,7 @@ final class ResidentJoin implements Query {
         int rows = Math.toIntExact(p.probe.table.rows());
         if (p.sink == JoinPlan.Sink.DENSE) {
             int rpt = o.rowsPerThread() > 0 ? o.rowsPerThread() : 512;
-            launch = Launch.of(rows, rpt, p.denseKernel);
+            launch = Launch.of(rows, Launch.rowsPerThread(rows, rpt, p.denseKernel), p.denseKernel);
             IntArray params = new IntArray(Params.SIZE);
             launch.set(params, p.denseKernel);
             LongArray partials = new LongArray(p.denseKernel.slots * launch.threads());
@@ -117,6 +122,14 @@ final class ResidentJoin implements Query {
             launch.grids(pg, rg, p.denseKernel);
             gs.addWorkerGrid(name + ".partial", pg);
             gs.addWorkerGrid(name + ".reduce", rg);
+        } else if (p.sink == JoinPlan.Sink.DISTINCT) {
+            LongArray set = new LongArray(1 << p.distinct.bits);
+            dcnt = new LongArray(p.distinct.groupCount);
+            g.transferToDevice(DataTransferMode.FIRST_EXECUTION, set, dcnt);
+            addFill(g, "dset", ctx, set, WireType.I64, 1 << p.distinct.bits, DistinctKernel.EMPTY, gs, name);
+            addFill(g, "dzero", ctx, dcnt, WireType.I64, p.distinct.groupCount, 0, gs, name);
+            dflags = p.addDistinctProbe(g, name, ctx, gs, probeIn, set, rows, params(g, rows, GRID, 0, 0));
+            p.addDistinctCount(g, name, ctx, gs, set, dcnt);
         } else {
             var k = p.keyed;
             LongArray[] slots = new LongArray[k.slots];
@@ -223,6 +236,9 @@ final class ResidentJoin implements Query {
             Arrays.fill(totals, BigInteger.ZERO);
             AggregatePlan.addChunks(totals, out, launch.chunks());
             res = p.dense.finish(totals);
+        } else if (p.sink == JoinPlan.Sink.DISTINCT) {
+            p.checkDistinct(dflags);
+            res = p.finishDistinct(dcnt.getSegment().toArray(ValueLayout.JAVA_LONG));
         } else {
             res = p.finishKeyed(cand.getSegment().toArray(ValueLayout.JAVA_INT), vals.getSegment().toArray(ValueLayout.JAVA_LONG));
         }

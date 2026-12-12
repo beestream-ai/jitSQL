@@ -166,11 +166,11 @@ public final class ParquetTable {
     }
 
     /**
-     * How a derived column is computed from one source column, row by row: a test of a string (a predicate on
-     * a column too wide for a dictionary, giving 1 or 0), or a function of an integer or date (the year of a
-     * date). {@code spec} describes it for generators that compute it elsewhere, such as on the device.
+     * How a derived column is computed from one source column, row by row: a function of a string (a test of a
+     * column too wide for a dictionary, giving 1 or 0, or the number its leading digits spell), or a function of
+     * an integer or date (the year of a date). {@code spec} describes it for generators that compute it elsewhere, such as on the device.
      */
-    public record Derivation(String source, java.util.function.Predicate<String> strings, java.util.function.LongUnaryOperator numbers, Object spec) {
+    public record Derivation(String source, java.util.function.ToLongFunction<String> strings, java.util.function.LongUnaryOperator numbers, Object spec) {
     }
 
     private final Map<String, Derivation> derivations = new ConcurrentHashMap<>();
@@ -191,6 +191,31 @@ public final class ParquetTable {
             throw new IllegalArgumentException("derived column " + name + " is declared twice, differently");
         }
         return had != null ? had : c;
+    }
+
+    private final Map<String, String> aliases = new ConcurrentHashMap<>();
+
+    /**
+     * Declares {@code name} as another name for column {@code source}, with its type, range and dictionary, so
+     * that one table can play two parts in a plan (the supplier's nation and the customer's).
+     */
+    public Column alias(String name, String source) {
+        if (def.has(name)) {
+            throw new IllegalArgumentException(name + " is a column of " + def.name());
+        }
+        Column s = column(source);
+        String prev = aliases.putIfAbsent(name, source);
+        if (prev != null && !prev.equals(source)) {
+            throw new IllegalArgumentException(name + " already names " + prev);
+        }
+        Column c = new Column(def.name(), name, s.type(), s.wire(), s.lo(), s.hi(), s.dictionary());
+        Column had = columns.putIfAbsent(name, c);
+        return had != null ? had : c;
+    }
+
+    /** The column of the files that {@code name} reads: itself, or the source of an alias. */
+    public String sourceOf(String name) {
+        return aliases.getOrDefault(name, name);
     }
 
     /** How {@code name} is derived, or null for a column of the files. */
@@ -238,7 +263,7 @@ public final class ParquetTable {
 
     /** The position of top-level column {@code name} in the files' schema. */
     public int fieldIndex(String name) {
-        int i = fieldOrder.indexOf(name);
+        int i = fieldOrder.indexOf(sourceOf(name));
         if (i < 0) {
             throw new IllegalArgumentException("no column " + name + " in the files of " + def.name());
         }
@@ -247,7 +272,7 @@ public final class ParquetTable {
 
     /** The Parquet physical type of {@code name}. */
     public PrimitiveTypeName physical(String name) {
-        PrimitiveTypeName p = physical.get(name);
+        PrimitiveTypeName p = physical.get(sourceOf(name));
         if (p == null) {
             throw new IllegalArgumentException("no column " + name + " in the files of " + def.name());
         }
@@ -401,6 +426,11 @@ public final class ParquetTable {
             decodeDerived(rg, c, d, dst, off);
             return;
         }
+        String src = aliases.get(c.name());
+        if (src != null) {
+            decode(rg, column(src), dst, off);
+            return;
+        }
         Chunk ch = rg.chunks().get(c.name());
         PageDecoder dec = DECODER.get();
         int n = rg.rows();
@@ -514,7 +544,7 @@ public final class ParquetTable {
         try {
             if (d.strings() != null) {
                 // Each distinct string (a dictionary entry, or each value of a plain chunk) is tested once.
-                dec.code = s -> d.strings().test(s) ? 1 : 0;
+                dec.code = s -> Math.toIntExact(d.strings().applyAsLong(s));
                 dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
             } else {
                 PageDecoder.Type t = physical(d.source()) == PrimitiveTypeName.INT64 ? PageDecoder.Type.INT64 : PageDecoder.Type.INT32;

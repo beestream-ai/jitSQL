@@ -56,6 +56,9 @@ final class AggregatePlan {
                 slotOf[i] = 0;
                 continue;
             }
+            if (g.func() != Agg.Func.SUM && g.func() != Agg.Func.AVG) {
+                throw new UnsupportedOperationException("MIXED (" + g.name() + ") only in an aggregate joined as a build");
+            }
             int k = sums.indexOf(g.arg());
             if (k < 0) {
                 sums.add(g.arg());

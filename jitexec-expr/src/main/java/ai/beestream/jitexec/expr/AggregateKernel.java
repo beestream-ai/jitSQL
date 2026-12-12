@@ -11,6 +11,7 @@ import java.util.HexFormat;
 import java.util.List;
 
 import ai.beestream.jitexec.columnar.Column;
+import ai.beestream.jitexec.columnar.WireType;
 import ai.beestream.jitexec.kernels.Params;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
@@ -137,6 +138,9 @@ public final class AggregateKernel {
                 v = "(" + t + ")";
             } else {
                 v = "(" + spec.inputs().read(c.name()) + (c.lo() == 0 ? "" : " - " + c.lo()) + ")";
+                if (c.wire() == WireType.I64) {
+                    v = "((int) " + v + ")";
+                }
             }
             g *= keyCard[k];
             gid = k == 0 ? new StringBuilder(v) : new StringBuilder("(" + gid + " * " + keyCard[k] + " + " + v + ")");

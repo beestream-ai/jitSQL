@@ -21,7 +21,10 @@ import ai.beestream.jitexec.expr.Codegen;
 import ai.beestream.jitexec.expr.Expr;
 import ai.beestream.jitexec.expr.HashBuildKernel;
 import ai.beestream.jitexec.expr.Inputs;
+import ai.beestream.jitexec.expr.DistinctKernel;
 import ai.beestream.jitexec.expr.KeyedAggregateKernel;
+import ai.beestream.jitexec.expr.MinKernel;
+import ai.beestream.jitexec.expr.MixedKernel;
 import ai.beestream.jitexec.expr.TopNKernel;
 import ai.beestream.jitexec.parquet.ParquetTable;
 import uk.ac.manchester.tornado.api.GridScheduler;
@@ -29,6 +32,7 @@ import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.enums.DataTransferMode;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
+import uk.ac.manchester.tornado.api.types.arrays.LongArray;
 import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 
 /**
@@ -67,6 +71,16 @@ final class JoinPlan {
         Pipeline pipe;
         BuildKernel kernel;
         HashBuildKernel hash;
+        /** An aggregate's build: per-key count (the presence) and sums, indexed by {@code key - lo}. */
+        KeyedAggregateKernel agg;
+        /** Aggregate stage: the slot columns, the count first. */
+        List<Column> aggColumns;
+        /** Aggregate stage: check every run that no count passes its column's bound. */
+        boolean countCheck;
+        /** A {@code MIXED} aggregate's build: the stored values (the presence), then the flags. */
+        MixedKernel mixed;
+        /** A {@code MIN} aggregate's build: the minimum per key (the presence and the payload). */
+        MinKernel min;
         /** Hash stage: the build table's key columns and the payload, read at the row id. */
         List<Column> hashColumns;
         private IntArray hashFlags;
@@ -77,13 +91,31 @@ final class JoinPlan {
         boolean ownPresence;
 
         int keys() {
-            return (int) (kernel.hi - kernel.lo + 1);
+            return agg != null ? agg.keys : mixed != null ? mixed.keys : min != null ? min.keys : (int) (kernel.hi - kernel.lo + 1);
+        }
+
+        /** The lowest key: index 0 of the key-indexed arrays. */
+        long lo() {
+            return agg != null ? agg.lo : mixed != null ? mixed.lo : min != null ? min.lo : kernel.lo;
+        }
+
+        /** The presence value of a key with no build rows. */
+        long absent() {
+            return mixed != null ? MixedKernel.ABSENT : min != null ? MinKernel.ABSENT : agg != null ? 0 : kernel.absent();
+        }
+
+        /** The columns a probe of this stage can read. */
+        List<Column> payloadColumns() {
+            return hash != null ? hashColumns : agg != null || mixed != null || min != null ? aggColumns : kernel.payload;
         }
 
         /** The arrays this build writes (payload, then its own presence array), by column name. */
         List<Column> outputs() {
             if (hash != null) {
                 return List.of(presence);
+            }
+            if (agg != null || mixed != null || min != null) {
+                return aggColumns;
             }
             List<Column> out = new ArrayList<>(kernel.payload);
             if (ownPresence) {
@@ -122,6 +154,57 @@ final class JoinPlan {
         void addBuild(TaskGraph g, String task, KernelContext ctx, GridScheduler gs, String graph, Object[] inputs,
                 Map<String, TornadoNativeArray> arrays) {
             int rows = (int) pipe.table.rows();
+            if (min != null) {
+                TornadoNativeArray rep = arrays.get(aggColumns.get(0).name());
+                hashFlags = new IntArray(2);
+                g.transferToDevice(DataTransferMode.FIRST_EXECUTION, hashFlags);
+                ResidentJoin.addFill(g, task + "r", ctx, rep, WireType.I32, keys(), MinKernel.ABSENT, gs, graph);
+                ResidentJoin.addFill(g, task + "f", ctx, hashFlags, WireType.I32, 2, 0, gs, graph);
+                List<Object> args = new ArrayList<>(Arrays.asList(inputs));
+                args.addAll(List.of(rep, hashFlags, ResidentJoin.params(g, rows, ResidentJoin.GRID, 0, 0)));
+                for (int r = 0; r < MinKernel.ROUNDS; r++) {
+                    min.round.addTo(g, task + "m" + r, ctx, args.toArray());
+                    ResidentJoin.grid(gs, graph + "." + task + "m" + r, ResidentJoin.GRID, ResidentJoin.LOCAL);
+                }
+                min.check.addTo(g, task + "c", ctx, args.toArray());
+                ResidentJoin.grid(gs, graph + "." + task + "c", ResidentJoin.GRID, ResidentJoin.LOCAL);
+                g.transferToHost(DataTransferMode.EVERY_EXECUTION, hashFlags);
+                return;
+            }
+            if (mixed != null) {
+                TornadoNativeArray rep = arrays.get(aggColumns.get(0).name());
+                TornadoNativeArray flag = arrays.get(aggColumns.get(1).name());
+                ResidentJoin.addFill(g, task + "r", ctx, rep, WireType.I32, keys(), MixedKernel.ABSENT, gs, graph);
+                ResidentJoin.addFill(g, task + "z", ctx, flag, WireType.I8, keys(), 0, gs, graph);
+                List<Object> args = new ArrayList<>(Arrays.asList(inputs));
+                args.addAll(List.of(rep, flag, ResidentJoin.params(g, rows, ResidentJoin.GRID, 0, 0)));
+                mixed.claim.addTo(g, task + "c", ctx, args.toArray());
+                ResidentJoin.grid(gs, graph + "." + task + "c", ResidentJoin.GRID, ResidentJoin.LOCAL);
+                mixed.mark.addTo(g, task + "m", ctx, args.toArray());
+                ResidentJoin.grid(gs, graph + "." + task + "m", ResidentJoin.GRID, ResidentJoin.LOCAL);
+                return;
+            }
+            if (agg != null) {
+                List<Object> args = new ArrayList<>(Arrays.asList(inputs));
+                for (int s = 0; s < aggColumns.size(); s++) {
+                    TornadoNativeArray slot = arrays.get(aggColumns.get(s).name());
+                    ResidentJoin.addFill(g, task + "z" + s, ctx, slot, WireType.I64, keys(), 0, gs, graph);
+                    args.add(slot);
+                }
+                args.add(ResidentJoin.params(g, rows, ResidentJoin.GRID, 0, 0));
+                agg.kernel.addTo(g, task, ctx, args.toArray());
+                ResidentJoin.grid(gs, graph + "." + task, ResidentJoin.GRID, ResidentJoin.LOCAL);
+                if (countCheck) {
+                    hashFlags = new IntArray(2);
+                    g.transferToDevice(DataTransferMode.FIRST_EXECUTION, hashFlags);
+                    ResidentJoin.addFill(g, task + "f", ctx, hashFlags, WireType.I32, 2, 0, gs, graph);
+                    TornadoNativeArray count = arrays.get(aggColumns.get(0).name());
+                    countCheckKernel(aggColumns.get(0).hi()).addTo(g, task + "k", ctx, count, hashFlags, ResidentJoin.params(g, keys(), ResidentJoin.GRID, 0, 0));
+                    ResidentJoin.grid(gs, graph + "." + task + "k", ResidentJoin.GRID, ResidentJoin.LOCAL);
+                    g.transferToHost(DataTransferMode.EVERY_EXECUTION, hashFlags);
+                }
+                return;
+            }
             if (hash == null) {
                 ResidentJoin.addFill(g, task + "fill", ctx, arrays.get(presence.name()), presence.wire(), keys(), kernel.absent(), gs, graph);
                 List<Object> args = new ArrayList<>(Arrays.asList(inputs));
@@ -153,8 +236,29 @@ final class JoinPlan {
             g.transferToHost(DataTransferMode.EVERY_EXECUTION, hashFlags);
         }
 
-        /** Throws if the last build found repeated keys for an inner join, or left rows unplaced. */
+        private static ai.beestream.jitexec.expr.Generated countCheckKernel(long hi) {
+            String body = "        int t = ctx.globalIdx;\n"
+                    + "        int threads = p.get(" + ai.beestream.jitexec.kernels.Params.GRID + ");\n"
+                    + "        if (t < threads) {\n"
+                    + "            int n = p.get(" + ai.beestream.jitexec.kernels.Params.ROWS + ");\n"
+                    + "            for (int k = t; k < n; k += threads) {\n"
+                    + "                if (c.get(k) > " + hi + "L) {\n"
+                    + "                    f.set(0, 1);\n"
+                    + "                }\n"
+                    + "            }\n"
+                    + "        }\n";
+            return new ai.beestream.jitexec.expr.Generated("CountCheck", "check", List.of("LongArray", "IntArray", "IntArray"), List.of("c", "f", "p"), body);
+        }
+
+        /** Throws if the last build found repeated keys for an inner join, left rows unplaced, or a count too big. */
         void check() {
+            if (min != null && hashFlags.get(0) != 0) {
+                throw new IllegalStateException(pipe.table.def().name() + ": MIN " + aggColumns.get(0).name() + " needs more than " + MinKernel.ROUNDS + " rounds");
+            }
+            if (agg != null && countCheck && hashFlags.get(0) != 0) {
+                throw new IllegalStateException(pipe.table.def().name() + ": a key has more than " + aggColumns.get(0).hi() + " rows to count; grouping by "
+                        + aggColumns.get(0).name() + " takes at most that many");
+            }
             if (hash == null) {
                 return;
             }
@@ -168,7 +272,7 @@ final class JoinPlan {
     }
 
     enum Sink {
-        DENSE, KEYED
+        DENSE, KEYED, DISTINCT
     }
 
     final Engine engine;
@@ -184,6 +288,74 @@ final class JoinPlan {
     // DENSE
     AggregatePlan dense;
     AggregateKernel denseKernel;
+
+    /** The distinct-count sink's kernels. */
+    DistinctKernel distinct;
+    /** Claim and verify rounds of the distinct-count set. */
+    static final int DISTINCT_ROUNDS = 24;
+
+    /** The result of a distinct count: {@code cnt[g]} pairs in group {@code g}. */
+    Result finishDistinct(long[] cnt) {
+        List<Object[]> rows = new ArrayList<>();
+        for (int g = 0; g < cnt.length; g++) {
+            if (cnt[g] == 0) {
+                continue;
+            }
+            Object[] row = new Object[groupBy.size() + 1];
+            for (int i = 0; i < groupBy.size(); i++) {
+                row[i] = AggregatePlan.value(distinct.groups.get(i), distinct.groupValue(g, i));
+            }
+            row[groupBy.size()] = cnt[g];
+            rows.add(row);
+        }
+        List<String> cols = outputColumns();
+        return new Result(cols, AggregatePlan.sortAndLimit(rows, cols, sortBy, limit));
+    }
+
+    /**
+     * Adds a batch's distinct-count tasks to {@code g}: reset the row states and flags, the insert rounds, and a
+     * count of rows left out (into {@code flags[1]}, which the graph copies back). {@code params} holds the
+     * batch's rows; returns the flags.
+     */
+    IntArray addDistinctProbe(TaskGraph g, String graph, KernelContext ctx, GridScheduler gs, Object[] in, LongArray set, int capRows, IntArray params) {
+        IntArray pos = new IntArray(capRows);
+        IntArray flags = new IntArray(2);
+        g.transferToDevice(DataTransferMode.FIRST_EXECUTION, pos, flags);
+        ResidentJoin.addFill(g, "dpos", ctx, pos, WireType.I32, capRows, -1, gs, graph);
+        ResidentJoin.addFill(g, "dflags", ctx, flags, WireType.I32, 2, 0, gs, graph);
+        List<Object> args = new ArrayList<>(Arrays.asList(in));
+        args.addAll(List.of(set, pos, flags, params));
+        Object[] a = args.toArray();
+        for (int r = 0; r < DISTINCT_ROUNDS; r++) {
+            distinct.claim.addTo(g, "dc" + r, ctx, a);
+            ResidentJoin.grid(gs, graph + ".dc" + r, ResidentJoin.GRID, ResidentJoin.LOCAL);
+            distinct.verify.addTo(g, "dv" + r, ctx, a);
+            ResidentJoin.grid(gs, graph + ".dv" + r, ResidentJoin.GRID, ResidentJoin.LOCAL);
+        }
+        distinct.unplaced.addTo(g, "dleft", ctx, a);
+        ResidentJoin.grid(gs, graph + ".dleft", ResidentJoin.GRID, ResidentJoin.LOCAL);
+        g.transferToHost(DataTransferMode.EVERY_EXECUTION, flags);
+        return flags;
+    }
+
+    /** Adds the per-group count of the set's pairs into {@code cnt}, which the graph copies back. */
+    void addDistinctCount(TaskGraph g, String graph, KernelContext ctx, GridScheduler gs, LongArray set, LongArray cnt) {
+        distinct.count.addTo(g, "dcount", ctx, set, cnt, ResidentJoin.params(g, 1 << distinct.bits, ResidentJoin.GRID, 0, 0));
+        ResidentJoin.grid(gs, graph + ".dcount", ResidentJoin.GRID, ResidentJoin.LOCAL);
+        g.transferToHost(DataTransferMode.EVERY_EXECUTION, cnt);
+    }
+
+    /** Throws if a batch left rows out of the distinct-count set. */
+    void checkDistinct(IntArray flags) {
+        if (flags.get(1) != 0) {
+            throw new IllegalStateException(flags.get(1) + " rows found no slot in the COUNT(DISTINCT) set in " + DISTINCT_ROUNDS + " rounds");
+        }
+    }
+
+    /** Group names of the outer aggregate (an aggregate's build bounds a count grouped by). */
+    private final Set<String> groupNames = new LinkedHashSet<>();
+    /** Values a count may take where it is grouped by. */
+    static final int COUNT_GROUPS = 1 << 16;
 
     /** Candidates each top-N thread keeps when collecting every group. */
     static final int COLLECT = 128;
@@ -230,7 +402,30 @@ final class JoinPlan {
         this.limit = lim;
         this.sortBy = sort;
         this.groupBy = a.groupBy();
+        this.groupNames.addAll(a.groupBy());
         this.aggs = a.aggs();
+        if (aggs.stream().anyMatch(g -> g.func() == Agg.Func.COUNT_DISTINCT)) {
+            if (aggs.size() != 1 || !(aggs.get(0).arg() instanceof Expr.Col v)) {
+                throw new UnsupportedOperationException("COUNT(DISTINCT column) alone in its aggregate");
+            }
+            Set<String> needed = new LinkedHashSet<>(groupBy);
+            needed.add(v.name());
+            this.probe = pipeline(a.input(), needed);
+            List<Column> keys = groupBy.stream().map(this::inputColumn).toList();
+            for (Column c : keys) {
+                if (!Codegen.groupable(c)) {
+                    throw new UnsupportedOperationException("COUNT(DISTINCT) grouped by " + c.name() + ", which has too many values");
+                }
+            }
+            if (having != null) {
+                throw new UnsupportedOperationException("HAVING with COUNT(DISTINCT)");
+            }
+            long rows = Math.max(16, probe.table.rows());
+            int bits = Math.min(30, 64 - Long.numberOfLeadingZeros(2 * rows - 1));
+            sink = Sink.DISTINCT;
+            distinct = new DistinctKernel(probe.inputs, probe.predicate, keys, v.name(), bits);
+            return;
+        }
         AggregatePlan.Sums sums = AggregatePlan.sums(aggs);
         Set<String> needed = new LinkedHashSet<>(groupBy);
         sums.sums().forEach(e -> needed.addAll(Expr.columns(e)));
@@ -357,13 +552,33 @@ final class JoinPlan {
         rows.forEach(c -> provided.add(c.name()));
         for (PlanNode.Join j : joins) {
             Set<String> payload = new LinkedHashSet<>();
-            if (j.type() == PlanNode.JoinType.INNER) {
+            if (j.type() == PlanNode.JoinType.INNER || j.type() == PlanNode.JoinType.LEFT) {
                 Set<String> avail = available(j.build());
                 for (String c : all) {
                     if (avail.contains(c) && !provided.contains(c)) {
                         payload.add(c);
                     }
                 }
+            }
+            if (j.build() instanceof PlanNode.Aggregate a) {
+                String bk = j.buildKeys().isEmpty() ? null : j.buildKey();
+                Stage s = aggBuild(a, bk);
+                s.probeKey = bk == null ? "" : j.probeKey();
+                p.joins.add(s);
+                List<Column> pay = s.aggColumns.stream().filter(c -> payload.contains(c.name()) && c != s.presence).toList();
+                if (j.type() == PlanNode.JoinType.LEFT) {
+                    if (s.mixed != null || s.min != null) {
+                        throw new UnsupportedOperationException("a left join with a MIXED aggregate");
+                    }
+                    in.outerProbe(bk == null ? null : j.probeKey(), s.lo(), s.lo() + s.keys() - 1, s.presence, pay);
+                } else {
+                    in.probe(bk == null ? null : j.probeKey(), s.lo(), s.lo() + s.keys() - 1, s.presence, s.absent(), pay, j.type() == PlanNode.JoinType.ANTI);
+                }
+                provided.addAll(payload);
+                continue;
+            }
+            if (j.type() == PlanNode.JoinType.LEFT) {
+                throw new UnsupportedOperationException("a left join needs an aggregate grouped by its key as the build side");
             }
             if (j.probeKeys().size() > 1) {
                 Stage s = hashBuild(j.build(), j.buildKeys(), payload, j.type());
@@ -412,6 +627,109 @@ final class JoinPlan {
         return s;
     }
 
+    /**
+     * A join with an aggregate grouped by its one integer key: the build sums per key, with a count that marks
+     * the keys that have rows. Only {@code SUM} and {@code COUNT}; an average is a sum and a count.
+     */
+    private Stage aggBuild(PlanNode.Aggregate a, String key) {
+        if (key == null ? !a.groupBy().isEmpty() : a.groupBy().size() != 1 || !a.groupBy().get(0).equals(key)) {
+            throw new UnsupportedOperationException("a join with an aggregate needs it grouped by the join key " + key + " alone");
+        }
+        if (a.aggs().stream().anyMatch(g -> g.func() == Agg.Func.MIXED)) {
+            return mixedBuild(a, key);
+        }
+        if (a.aggs().stream().anyMatch(g -> g.func() == Agg.Func.MIN)) {
+            return minBuild(a, key);
+        }
+        Set<String> needed = new LinkedHashSet<>();
+        if (key != null) {
+            needed.add(key);
+        }
+        List<Expr> sums = new ArrayList<>();
+        String countName = "$count_" + (key == null ? "all" : key);
+        for (Agg g : a.aggs()) {
+            switch (g.func()) {
+                case SUM -> {
+                    sums.add(g.arg());
+                    needed.addAll(Expr.columns(g.arg()));
+                }
+                case COUNT -> countName = g.name();
+                default -> throw new UnsupportedOperationException(g.func() + " in an aggregate joined as a build; use SUM and COUNT");
+            }
+        }
+        Pipeline inner = pipeline(a.input(), needed);
+        Column k = key == null ? null : inner.inputs.columns().get(inner.inputs.indexOf(key));
+        if (k != null && k.type().kind() != SqlType.Kind.INTEGER) {
+            throw new UnsupportedOperationException("join key " + key + " is not an integer");
+        }
+        String table = inner.table.def().name();
+        KeyedAggregateKernel kk = new KeyedAggregateKernel(inner.inputs, inner.predicate, key, sums, true);
+        long rows = Math.max(1, inner.table.rows());
+        BigInteger cap = BigInteger.valueOf(Long.MAX_VALUE / 4);
+        if (kk.maxAbs.multiply(BigInteger.valueOf(rows)).compareTo(cap) > 0) {
+            throw new ArithmeticException("a per-key sum over " + rows + " rows may overflow 64 bits");
+        }
+        long bound = kk.maxAbs.multiply(BigInteger.valueOf(rows)).longValueExact();
+        Stage s = new Stage();
+        s.pipe = inner;
+        s.agg = kk;
+        List<Column> cols = new ArrayList<>();
+        // A count the outer aggregate groups by (Q13's orders per customer) is taken to be below 65,536, so the
+        // groups are few; the build checks it on every run.
+        long countHi = groupNames.contains(countName) ? Math.min(rows, COUNT_GROUPS - 1) : rows;
+        cols.add(new Column(table, countName, SqlType.INTEGER, WireType.I64, 0, countHi, null));
+        s.countCheck = countHi < rows;
+        int i = 0;
+        for (Agg g : a.aggs()) {
+            if (g.func() == Agg.Func.SUM) {
+                int scale = kk.sumScales[i];
+                long lo = kk.sumLo[i].signum() >= 0 ? 0 : -bound;
+                cols.add(new Column(table, g.name(), scale == 0 ? SqlType.INTEGER : SqlType.decimal(scale), WireType.I64, lo, bound, null));
+                i++;
+            }
+        }
+        s.aggColumns = cols;
+        s.presence = cols.get(0);
+        stages.add(s);
+        return s;
+    }
+
+    /** A join with one {@code MIN} aggregate per key: the smallest value of a 32-bit column. */
+    private Stage minBuild(PlanNode.Aggregate a, String key) {
+        if (key == null || a.aggs().size() != 1 || !(a.aggs().get(0).arg() instanceof Expr.Col v)) {
+            throw new UnsupportedOperationException("MIN: one aggregate of one column, grouped by the join key");
+        }
+        Agg g = a.aggs().get(0);
+        Pipeline inner = pipeline(a.input(), new LinkedHashSet<>(List.of(key, v.name())));
+        Stage s = new Stage();
+        s.pipe = inner;
+        s.min = new MinKernel(inner.inputs, inner.predicate, key, v.name());
+        Column src = inner.inputs.columns().get(inner.inputs.indexOf(v.name()));
+        Column out = new Column(inner.table.def().name(), g.name(), src.type(), WireType.I32, src.lo(), MinKernel.ABSENT, null);
+        s.aggColumns = List.of(out);
+        s.presence = out;
+        stages.add(s);
+        return s;
+    }
+
+    /** A join with one {@code MIXED} aggregate per key: are a key's values of a column not all the same? */
+    private Stage mixedBuild(PlanNode.Aggregate a, String key) {
+        if (key == null || a.aggs().size() != 1 || !(a.aggs().get(0).arg() instanceof Expr.Col v)) {
+            throw new UnsupportedOperationException("MIXED: one aggregate of one column, grouped by the join key");
+        }
+        Agg g = a.aggs().get(0);
+        Pipeline inner = pipeline(a.input(), new LinkedHashSet<>(List.of(key, v.name())));
+        Stage s = new Stage();
+        s.pipe = inner;
+        s.mixed = new MixedKernel(inner.inputs, inner.predicate, key, v.name());
+        String table = inner.table.def().name();
+        Column rep = new Column(table, "$rep_" + g.name(), SqlType.INTEGER, WireType.I32, MixedKernel.ABSENT, Integer.MAX_VALUE, null);
+        s.aggColumns = List.of(rep, new Column(table, g.name(), SqlType.INTEGER, WireType.I8, 0, 1, null));
+        s.presence = rep;
+        stages.add(s);
+        return s;
+    }
+
     /** A join on several keys: a hash table of the rows of a scan with filters. */
     private Stage hashBuild(PlanNode node, List<String> keys, Set<String> payload, PlanNode.JoinType type) {
         Set<String> needed = new LinkedHashSet<>(keys);
@@ -450,6 +768,11 @@ final class JoinPlan {
                 yield out;
             }
             case PlanNode.Filter f -> available(f.input());
+            case PlanNode.Aggregate a -> {
+                Set<String> out = new LinkedHashSet<>(a.groupBy());
+                a.aggs().forEach(g -> out.add(g.name()));
+                yield out;
+            }
             case PlanNode.Derive d -> {
                 Set<String> out = available(d.input());
                 out.add(d.name());
@@ -457,7 +780,7 @@ final class JoinPlan {
             }
             case PlanNode.Join j -> {
                 Set<String> out = available(j.probe());
-                if (j.type() == PlanNode.JoinType.INNER) {
+                if (j.type() == PlanNode.JoinType.INNER || j.type() == PlanNode.JoinType.LEFT) {
                     out.addAll(available(j.build()));
                 }
                 yield out;
@@ -567,7 +890,7 @@ final class JoinPlan {
         List<Long> offsets = new ArrayList<>();
         for (Stage s : depStages) {
             // A hash stage's columns are the build table's rows, indexed by the row id, the key.
-            offsets.add(s.hash != null ? 0L : key.lo() - s.kernel.lo);
+            offsets.add(s.hash != null ? 0L : key.lo() - s.lo());
         }
         // Without ORDER BY ... LIMIT every key is collected, and the host sorts and limits them.
         boolean collect = limit < 0 || sortBy.isEmpty();
@@ -594,7 +917,13 @@ final class JoinPlan {
             }
             valueColumns.add(new Column(key.table(), name, t, WireType.I64, k.counted && s == 0 ? 0 : -b, b, null));
         }
-        top = new TopNKernel(key.lo(), k.slots, k.presenceSlot(), deps, offsets, order, collect ? COLLECT : limit, having, valueColumns, collect);
+        // Collecting: each thread scans every TOP_THREADS-th key, so without a condition that many candidates
+        // a thread hold them all; with one, COLLECT, and the threads report any overflow.
+        int perThread = having != null ? COLLECT : Math.max(COLLECT, (k.keys + ResidentJoin.TOP_THREADS - 1) / ResidentJoin.TOP_THREADS);
+        if (collect && perThread > 4096) {
+            throw new UnsupportedOperationException(k.keys + " keys to collect; add ORDER BY ... LIMIT or a HAVING condition");
+        }
+        top = new TopNKernel(key.lo(), k.slots, k.presenceSlot(), deps, offsets, order, collect ? perThread : limit, having, valueColumns, collect);
         topOrder = order;
     }
 
@@ -604,7 +933,7 @@ final class JoinPlan {
 
     private Stage stageProviding(String name) {
         for (Stage s : probe.joins) {
-            List<Column> pay = s.hash != null ? s.hashColumns : s.kernel.payload;
+            List<Column> pay = s.payloadColumns();
             if (pay.stream().anyMatch(c -> c.name().equals(name))) {
                 return s;
             }
@@ -626,7 +955,7 @@ final class JoinPlan {
         if (top.collect) {
             for (int t = total; t < cand.length; t++) {
                 if (cand[t] != 0) {
-                    throw new IllegalStateException("more than " + COLLECT + " result groups for one of " + (cand.length - total)
+                    throw new IllegalStateException("more than " + top.limit + " result groups for one of " + (cand.length - total)
                             + " threads; add ORDER BY ... LIMIT or a HAVING condition");
                 }
             }

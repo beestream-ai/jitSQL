@@ -3,7 +3,7 @@
 # Streamed runs warm up longer: the host decoder needs a few runs before the JIT has compiled it.
 set -u
 VX=${VX:-$HOME/vx}
-QUERIES=${QUERIES:-"1 3 4 5 6 9 10 12 14 19 20"}
+QUERIES=${QUERIES:-"$(seq -s " " 1 22)"}
 MODES=${MODES:-"resident streamed device"}
 SFS=${SFS:-"10 100"}
 for sf in $SFS; do

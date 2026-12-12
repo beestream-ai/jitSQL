@@ -30,8 +30,8 @@ final class ResultOps {
             case PlanNode.Project p -> true;
             case PlanNode.Join j -> producesResult(j.probe());
             case PlanNode.Aggregate a -> producesResult(a.input());
-            case PlanNode.Filter f -> producesResult(f.input()) && !(f.input() instanceof PlanNode.Aggregate a && !producesResult(a.input())
-                    && JoinPlan.hasJoin(a.input()));
+            case PlanNode.Filter f -> producesResult(f.input()) && (Expr.overResult(f.predicate())
+                    || !(f.input() instanceof PlanNode.Aggregate a && !producesResult(a.input()) && JoinPlan.hasJoin(a.input())));
             case PlanNode.Sort s -> isResultOp(s.input());
             case PlanNode.Limit l -> isResultOp(l.input());
             default -> false;
@@ -82,6 +82,7 @@ final class ResultOps {
 
     /** The rows for which {@code p} holds. */
     static Result filter(Result r, Expr p) {
+        p = resolve(p, r);
         List<Object[]> rows = new ArrayList<>();
         for (Object[] row : r.rows()) {
             if (test(p, r, row)) {
@@ -159,6 +160,7 @@ final class ResultOps {
                     case COUNT -> n;
                     case SUM -> sum;
                     case AVG -> sum.divide(BigDecimal.valueOf(n), MathContext.DECIMAL64).doubleValue();
+                    case MIXED, COUNT_DISTINCT, MIN, SINGLE -> throw new UnsupportedOperationException(a.func() + " over a result");
                 };
             }
             rows.add(o);
@@ -189,7 +191,22 @@ final class ResultOps {
         return new Result(columns, rows);
     }
 
+    /** {@code e} with every aggregate over the result's rows replaced by its value, computed once. */
+    private static Expr resolve(Expr e, Result r) {
+        return switch (e) {
+            case Expr.Over o -> new Expr.Num(over(o, r));
+            case Expr.And a -> new Expr.And(resolve(a.left(), r), resolve(a.right(), r));
+            case Expr.Or o -> new Expr.Or(resolve(o.left(), r), resolve(o.right(), r));
+            case Expr.Not n -> new Expr.Not(resolve(n.child(), r));
+            case Expr.Cmp c -> new Expr.Cmp(c.op(), resolve(c.left(), r), resolve(c.right(), r));
+            case Expr.Arith a -> new Expr.Arith(a.op(), resolve(a.left(), r), resolve(a.right(), r));
+            case Expr.Neg n -> new Expr.Neg(resolve(n.child(), r));
+            default -> e;
+        };
+    }
+
     static Result project(Result r, List<PlanNode.Out> outs) {
+        outs = outs.stream().map(o -> new PlanNode.Out(o.name(), resolve(o.expr(), r))).toList();
         List<Object[]> rows = new ArrayList<>();
         for (Object[] row : r.rows()) {
             Object[] o = new Object[outs.size()];
@@ -208,6 +225,7 @@ final class ResultOps {
             case Expr.Num n -> n.value();
             case Expr.Str s -> s.value();
             case Expr.DateLit d -> d.value();
+            case Expr.Over o -> over(o, r);
             case Expr.Neg n -> num(eval(n.child(), r, row)).negate();
             case Expr.Arith a -> {
                 BigDecimal x = num(eval(a.left(), r, row));
@@ -222,6 +240,20 @@ final class ResultOps {
             }
             default -> throw new UnsupportedOperationException("in a projection of the result: " + e);
         };
+    }
+
+    /** An aggregate over every row of {@code r}. */
+    private static BigDecimal over(Expr.Over o, Result r) {
+        BigDecimal acc = null;
+        for (Object[] row : r.rows()) {
+            BigDecimal v = num(eval(o.value(), r, row));
+            acc = acc == null ? v : switch (o.func()) {
+                case "sum" -> acc.add(v);
+                case "max" -> acc.max(v);
+                default -> throw new IllegalArgumentException("aggregate " + o.func() + " over the result");
+            };
+        }
+        return acc == null ? BigDecimal.ZERO : acc;
     }
 
     private static BigDecimal num(Object v) {

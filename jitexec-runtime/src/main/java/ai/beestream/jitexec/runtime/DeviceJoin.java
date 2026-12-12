@@ -19,6 +19,7 @@ import java.util.concurrent.Future;
 import ai.beestream.jitexec.columnar.Batch;
 import ai.beestream.jitexec.columnar.Column;
 import ai.beestream.jitexec.columnar.WireType;
+import ai.beestream.jitexec.expr.DistinctKernel;
 import ai.beestream.jitexec.kernels.Params;
 import ai.beestream.jitexec.kernels.Reduce;
 import ai.beestream.jitexec.parquet.ParquetTable;
@@ -53,6 +54,8 @@ final class DeviceJoin implements Query {
     private final List<List<ParquetTable.FileRows>> probeBatches;
     private final Probe[] probes;
     private TornadoExecutionPlan topPlan;
+    private LongArray dcnt;
+    private final Object distinctLock = new Object();
     private IntArray cand;
     private LongArray vals;
 
@@ -108,6 +111,7 @@ final class DeviceJoin implements Query {
         final DeviceReader reader;
         final Batch batch;
         final IntArray params = new IntArray(Params.SIZE);
+        IntArray dflags;
         final TornadoExecutionPlan plan;
         LongArray out;
         WorkerGrid1D pg;
@@ -143,6 +147,10 @@ final class DeviceJoin implements Query {
                 max.grids(pg, rg, p.denseKernel);
                 gs.addWorkerGrid(name + ".partial", pg);
                 gs.addWorkerGrid(name + ".reduce", rg);
+            } else if (p.sink == JoinPlan.Sink.DISTINCT) {
+                params.set(Params.GRID, ResidentJoin.GRID);
+                dflags = p.addDistinctProbe(g, name, ctx, gs, in, slots[0], stride, params);
+                consumed.add(slots[0]);
             } else {
                 List<Object> args = new ArrayList<>(Arrays.asList(in));
                 args.addAll(Arrays.asList(slots));
@@ -178,7 +186,15 @@ final class DeviceJoin implements Query {
             } else {
                 params.set(Params.ROWS, rows);
             }
-            plan.execute();
+            if (dflags != null) {
+                // Insert rounds of two batches must not interleave: a claim could overwrite a verified slot.
+                synchronized (distinctLock) {
+                    plan.execute();
+                }
+                p.checkDistinct(dflags);
+            } else {
+                plan.execute();
+            }
             reader.check();
             if (l != null) {
                 synchronized (sums) {
@@ -191,7 +207,13 @@ final class DeviceJoin implements Query {
     DeviceJoin(JoinPlan p, Engine engine) {
         this.p = p;
         this.o = engine.options();
-        this.rowsPerThread = o.rowsPerThread() > 0 ? o.rowsPerThread() : 32;
+        int rpt = o.rowsPerThread() > 0 ? o.rowsPerThread() : 32;
+        if (p.sink == JoinPlan.Sink.DENSE && o.rowsPerThread() <= 0) {
+            // Roughly the rows of one batch: enough rows per thread that the partial sums fit.
+            int files = Math.max(1, p.probe.table.files().size());
+            rpt = Launch.rowsPerThread(p.probe.table.rows() * Math.min(files, o.batchFiles()) / files, rpt, p.denseKernel);
+        }
+        this.rowsPerThread = rpt;
         this.pool = Executors.newFixedThreadPool(Math.max(1, o.plans()), r -> {
             Thread t = new Thread(r, "jitexec-device");
             t.setDaemon(true);
@@ -201,9 +223,7 @@ final class DeviceJoin implements Query {
         // Whole build tables, read on the device.
         Map<ParquetTable, Set<Column>> need = new LinkedHashMap<>();
         for (JoinPlan.Stage s : p.stages) {
-            if (s.pipe.table == p.probe.table) {
-                throw new UnsupportedOperationException("a device-mode join of " + p.probe.table.def().name() + " with itself");
-            }
+            // A build may read the probe table too (an aggregate of it): it reads the whole table on its own.
             need.computeIfAbsent(s.pipe.table, t -> new LinkedHashSet<>()).addAll(s.pipe.rowColumns);
         }
         Map<ParquetTable, Load> byTable = new HashMap<>();
@@ -227,7 +247,7 @@ final class DeviceJoin implements Query {
         }
         LongArray[] slots = null;
         ImmutableTaskGraph build = null;
-        if (!p.stages.isEmpty() || p.sink == JoinPlan.Sink.KEYED) {
+        if (!p.stages.isEmpty() || p.sink != JoinPlan.Sink.DENSE) {
             String name = Engine.graphName("jdbuild");
             TaskGraph g = new TaskGraph(name);
             KernelContext ctx = new KernelContext();
@@ -239,6 +259,13 @@ final class DeviceJoin implements Query {
             for (JoinPlan.Stage s : p.stages) {
                 s.addBuild(g, "build" + task++, ctx, gs, name, ResidentJoin.inputArrays(s.pipe, byTable.get(s.pipe.table).table, stageArrays),
                         stageArrays.get(s));
+            }
+            if (p.sink == JoinPlan.Sink.DISTINCT) {
+                slots = new LongArray[] {new LongArray(1 << p.distinct.bits), new LongArray(p.distinct.groupCount)};
+                shared.addAll(Arrays.asList(slots));
+                g.transferToDevice(DataTransferMode.FIRST_EXECUTION, (Object[]) slots);
+                ResidentJoin.addFill(g, "dset", ctx, slots[0], WireType.I64, 1 << p.distinct.bits, DistinctKernel.EMPTY, gs, name);
+                ResidentJoin.addFill(g, "dzero", ctx, slots[1], WireType.I64, p.distinct.groupCount, 0, gs, name);
             }
             if (p.sink == JoinPlan.Sink.KEYED) {
                 slots = new LongArray[p.keyed.slots];
@@ -267,6 +294,15 @@ final class DeviceJoin implements Query {
             probes[i] = new Probe(stride, build, stageArrays, slots);
         }
 
+        if (p.sink == JoinPlan.Sink.DISTINCT) {
+            String fname = Engine.graphName("jdcount");
+            TaskGraph f = new TaskGraph(fname);
+            GridScheduler fg = new GridScheduler();
+            p.addDistinctCount(f, fname, new KernelContext(), fg, slots[0], slots[1]);
+            f.consumeFromDevice(build, slots[0], slots[1]);
+            dcnt = slots[1];
+            topPlan = new TornadoExecutionPlan(f.snapshot()).withGridScheduler(fg).withDevice(TornadoExecutionPlan.getDevice(o.backend(), o.device()));
+        }
         if (p.sink == JoinPlan.Sink.KEYED) {
             int cands = ResidentJoin.TOP_THREADS * p.top.limit;
             cand = new IntArray(cands + (p.top.collect ? ResidentJoin.TOP_THREADS : 0));
@@ -334,7 +370,10 @@ final class DeviceJoin implements Query {
             }
             run(work);
             Result res;
-            if (p.sink == JoinPlan.Sink.KEYED) {
+            if (p.sink == JoinPlan.Sink.DISTINCT) {
+                topPlan.execute();
+                res = p.finishDistinct(dcnt.getSegment().toArray(ValueLayout.JAVA_LONG));
+            } else if (p.sink == JoinPlan.Sink.KEYED) {
                 topPlan.execute();
                 res = p.finishKeyed(cand.getSegment().toArray(ValueLayout.JAVA_INT), vals.getSegment().toArray(ValueLayout.JAVA_LONG));
             } else {

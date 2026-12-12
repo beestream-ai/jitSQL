@@ -34,6 +34,9 @@ final class Derived {
             throw new UnsupportedOperationException("derived column " + name + " must read one column, not " + src);
         }
         String s = src.iterator().next();
+        if (expr instanceof Expr.Col) {
+            return t.alias(name, s);
+        }
         if (expr instanceof Expr.Year y && y.date() instanceof Expr.Col) {
             Column d = t.column(s);
             if (d.type().kind() != SqlType.Kind.DATE) {
@@ -43,8 +46,12 @@ final class Derived {
             long hi = LocalDate.ofEpochDay(d.hi()).getYear();
             return t.derive(name, new ParquetTable.Derivation(s, null, x -> LocalDate.ofEpochDay(x).getYear(), expr), lo, hi);
         }
+        if (expr instanceof Expr.Digits g && g.value() instanceof Expr.Col && t.def().column(s).type().kind() == SqlType.Kind.STRING) {
+            long hi = (long) Math.pow(10, g.length()) - 1;
+            return t.derive(name, new ParquetTable.Derivation(s, v -> digits(v, g), null, expr), 0, hi);
+        }
         if (t.def().column(s).type().kind() == SqlType.Kind.STRING) {
-            return t.derive(name, new ParquetTable.Derivation(s, v -> test(expr, v), null, expr), 0, 1);
+            return t.derive(name, new ParquetTable.Derivation(s, v -> test(expr, v) ? 1 : 0, null, expr), 0, 1);
         }
         throw new UnsupportedOperationException("derived column " + name + ": " + expr);
     }
@@ -74,6 +81,22 @@ final class Derived {
             case Expr.Or o -> stringTest(o.left()) && stringTest(o.right());
             default -> false;
         };
+    }
+
+    static long digits(String v, Expr.Digits g) {
+        int end = g.from() - 1 + g.length();
+        if (v.length() < end) {
+            throw new IllegalStateException("'" + v + "' has no " + g.length() + " characters from " + g.from());
+        }
+        long x = 0;
+        for (int i = g.from() - 1; i < end; i++) {
+            char c = v.charAt(i);
+            if (c < '0' || c > '9') {
+                throw new IllegalStateException("'" + v + "' has no digits from " + g.from() + " for " + g.length());
+            }
+            x = x * 10 + (c - '0');
+        }
+        return x;
     }
 
     /** Evaluates a string test (see {@link #stringTest}) on value {@code v}. */

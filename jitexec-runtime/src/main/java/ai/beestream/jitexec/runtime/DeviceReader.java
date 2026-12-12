@@ -145,12 +145,11 @@ final class DeviceReader {
         for (int i = 0; i < columns.size(); i++) {
             Column c = columns.get(i);
             ParquetTable.Derivation d = table.derivation(c.name());
-            String source = d != null ? d.source() : c.name();
+            String source = d != null ? d.source() : table.sourceOf(c.name());
             PrimitiveTypeName p = table.physical(source);
             if (d != null && d.strings() != null) {
                 maxChars = Math.max(maxChars, charsPerRow(table, c));
-                slot[i] = strCols.size();
-                strCols.add(table.fieldIndex(source));
+                slot[i] = stringSlot(strCols, table.fieldIndex(source));
                 continue;
             }
             if (d == null && c.type().kind() == SqlType.Kind.STRING) {
@@ -161,11 +160,25 @@ final class DeviceReader {
                 for (int k = 0; k < c.dictionary().size(); k++) {
                     maxChars = Math.max(maxChars, c.dictionary().value(k).getBytes(StandardCharsets.UTF_8).length);
                 }
-                slot[i] = strCols.size();
-                strCols.add(table.fieldIndex(c.name()));
+                slot[i] = stringSlot(strCols, table.fieldIndex(c.name()));
                 continue;
             }
-            numCols.add(table.fieldIndex(source));
+            // A column of the files read twice (under two names) is staged once.
+            int field = table.fieldIndex(source);
+            int seen = numCols.indexOf(field);
+            if (seen >= 0) {
+                for (int j = 0; j < i; j++) {
+                    Column cj = columns.get(j);
+                    ParquetTable.Derivation dj = table.derivation(cj.name());
+                    boolean numeric = dj != null ? dj.strings() == null : cj.type().kind() != SqlType.Kind.STRING;
+                    if (numeric && table.fieldIndex(dj != null ? dj.source() : cj.name()) == field) {
+                        slot[i] = slot[j];
+                        break;
+                    }
+                }
+                continue;
+            }
+            numCols.add(field);
             switch (p) {
                 case INT32 -> {
                     slot[i] = nInt++;
@@ -313,8 +326,23 @@ final class DeviceReader {
         body.append("                int st = offsets.get(").append(ob).append(" + row);\n")
                 .append("                int len = offsets.get(").append(ob).append(" + row + 1) - st;\n")
                 .append("                int p = ").append(cb).append(" + st;\n");
-        String ok = new StringTest(body).gen(test);
-        body.append("                dst.set(off + row, ").append(cast(c)).append("(").append(ok).append(" ? 1 : 0));\n");
+        if (test instanceof Expr.Digits g) {
+            // The digits' number; too short a value, or a non-digit, flags the column.
+            int end = g.from() - 1 + g.length();
+            StringBuilder v = new StringBuilder("0L");
+            body.append("                boolean dig = len >= ").append(end).append(";\n")
+                    .append("                long x = 0L;\n")
+                    .append("                for (int i = ").append(g.from() - 1).append("; i < ").append(end).append(" && dig; i++) {\n")
+                    .append("                    int ch = chars.get(p + i) - 48;\n")
+                    .append("                    dig = ch >= 0 && ch <= 9;\n")
+                    .append("                    x = x * 10L + ch;\n")
+                    .append("                }\n")
+                    .append("                if (!dig) {\n                    bad.set(0, 1);\n                    x = 0L;\n                }\n")
+                    .append("                dst.set(off + row, ").append(cast(c)).append("x);\n");
+        } else {
+            String ok = new StringTest(body).gen(test);
+            body.append("                dst.set(off + row, ").append(cast(c)).append("(").append(ok).append(" ? 1 : 0));\n");
+        }
         return new Generated("Test", "test", List.of("IntArray", "ByteArray", c.wire().arrayClass, "IntArray", "IntArray"),
                 List.of("offsets", "chars", "dst", "rp", "bad"), head() + body + TAIL);
     }
@@ -417,6 +445,15 @@ final class DeviceReader {
             }
             return ok;
         }
+    }
+
+    private static int stringSlot(List<Integer> strCols, int field) {
+        int at = strCols.indexOf(field);
+        if (at >= 0) {
+            return at;
+        }
+        strCols.add(field);
+        return strCols.size() - 1;
     }
 
     /** Points the next execution at {@code files}, written from target row {@code offset}. */

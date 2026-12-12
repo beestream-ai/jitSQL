@@ -13,6 +13,18 @@ import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 record Launch(int rows, int threads, int perChunk, int chunks) {
     static final int MAX_CHUNK_THREADS = 1 << 16;
 
+    /** Most per-thread partial sums one pass keeps: 64M longs, 512 MB. */
+    static final long MAX_PARTIALS = 1L << 26;
+
+    /**
+     * Rows per thread for {@code rows} rows: {@code preferred}, or more where that many threads' partial sums
+     * would pass {@link #MAX_PARTIALS} (plans with many groups).
+     */
+    static int rowsPerThread(long rows, int preferred, AggregateKernel k) {
+        long need = (rows * k.slots + MAX_PARTIALS - 1) / MAX_PARTIALS;
+        return (int) Math.max(preferred, Math.min(need, Math.max(1, k.safeRows)));
+    }
+
     static Launch of(int rows, int rowsPerThread, AggregateKernel k) {
         if (rowsPerThread > k.safeRows) {
             throw new IllegalArgumentException(rowsPerThread + " rows per thread may overflow a 64-bit sum; at most " + k.safeRows);

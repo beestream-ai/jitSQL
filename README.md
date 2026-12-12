@@ -40,7 +40,7 @@ try (Engine engine = new Engine(Tpch.catalog(), Path.of("/data/tpch-sf100"), Opt
 }
 ```
 
-Supported so far (TPC-H Q1, Q3, Q4, Q5, Q6, Q9, Q10, Q12, Q14, Q19 and Q20):
+All 22 TPC-H queries run as plans, each checked against DuckDB at SF10 and SF100. Supported:
 
 - scans with filters, and inner equi-joins on one integer key whose build side is unique (a primary key).
   A build stores its rows in an array indexed by the key, the array-mode hash table of Velox; builds may
@@ -50,7 +50,16 @@ Supported so far (TPC-H Q1, Q3, Q4, Q5, Q6, Q9, Q10, Q12, Q14, Q19 and Q20):
 - inner joins on several integer keys (`join(build, probeKeys, buildKeys)`), such as lineitem with
   partsupp on part and supplier (Q9, Q20). The build side, a scan with filters, becomes a hash table of its
   row ids; probes compare the keys and read the payload from the build table's rows.
-- derived columns: `derive(name, year(date))` adds a column computed while decoding. A test of a wide
+- a table may join itself (Q21 probes lineitem against aggregates of lineitem), and the same table may be
+  joined twice under different column names: `derive("supp_nation", col("n_name"))` aliases a column
+  (Q7, Q8).
+- an aggregate as a build: `join(scan.aggregate(List.of(key), ...), probeKey, key)` joins per-key `SUM`
+  and `COUNT` (Q17: a part's average quantity), `MIN` of a 32-bit column (Q2: a part's lowest supply cost)
+  or `MIXED`, 1 where a key's values of a column differ (Q21: an order with more than one supplier).
+  `crossJoin` joins an aggregate without groups to every row (Q22: the average balance), and `leftJoin`
+  keeps the probe rows without a match, reading 0 for the build's columns (Q13: customers without orders).
+- derived columns: `derive(name, year(date))` or `derive(name, digits(col, from, length))` (Q22's country
+  code from a phone number) adds a column computed while decoding. A test of a wide
   string column (one stored without a dictionary, in a table of more than 65,536 rows, such as part names)
   is computed the same way, as a 0/1 column, so `p_name LIKE '%green%'` filters part without a dictionary.
 - comparisons, `AND`, `OR`, `NOT`, `IN`, `LIKE` on string columns, `CASE`, and exact `+ - *` on
@@ -60,8 +69,13 @@ Supported so far (TPC-H Q1, Q3, Q4, Q5, Q6, Q9, Q10, Q12, Q14, Q19 and Q20):
   `ORDER BY ... LIMIT` on the device), or by a multi-key join's keys and other columns of its build rows
   (summed per build row). A filter right after the aggregate is its `HAVING` condition, applied on the
   device; without `ORDER BY ... LIMIT` every group that passes is returned.
+- `COUNT(DISTINCT column)` (`Agg.countDistinct`) grouped by up to 16M combinations of small columns, through
+  a device hash set of (group, value) pairs (Q16), and `Agg.single`, a column's value that every row of a
+  group shares, checked on the host (Q2: the supplier at a part's lowest cost).
 - `ORDER BY`, `LIMIT`, and `select` to order the output columns.
-- on the result, on the host: `project` (expressions over the output columns, division included), a
+- on the result, on the host: `project` (expressions over the output columns, division included),
+  filters over sums or maxima of all result rows (`sumOver`, `maxOver`: Q11's share of the total, Q15's top
+  supplier), a
   join after the aggregate, which looks up only the result's keys, and filters, aggregates (such as a
   distinct list of keys), sorts and limits of the result rows. Wide columns such as names, addresses
   and comments join a top-N this way (Q10) without ever reaching the GPU.

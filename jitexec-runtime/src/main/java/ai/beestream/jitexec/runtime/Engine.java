@@ -80,6 +80,21 @@ public final class Engine implements AutoCloseable {
 
     /** Generates the plan's device code and, in resident mode, decodes its tables. */
     public Query prepare(PlanNode plan, Mode mode) {
+        PlanNode.Aggregate single = ResultOps.isResultOp(plan) ? null : Singles.find(plan);
+        if (single != null) {
+            Query q = prepare(Singles.rewrite(plan), mode);
+            return new Query() {
+                @Override
+                public Result execute() {
+                    return Singles.finish(single, q.execute());
+                }
+
+                @Override
+                public Timings timings() {
+                    return q.timings();
+                }
+            };
+        }
         if (ResultOps.isResultOp(plan)) {
             Query q = prepare(ResultOps.input(plan), mode);
             return new Query() {
@@ -94,7 +109,7 @@ public final class Engine implements AutoCloseable {
                 }
             };
         }
-        if (mode == Mode.DEVICE || JoinPlan.hasJoin(plan)) {
+        if (mode == Mode.DEVICE || JoinPlan.hasJoin(plan) || wideGroups(plan)) {
             JoinPlan j = JoinPlan.of(plan, this);
             Query q = switch (mode) {
                 case RESIDENT -> new ResidentJoin(j, this);
@@ -123,6 +138,34 @@ public final class Engine implements AutoCloseable {
             case STREAMED -> new StreamedAggregate(p, this);
             case DEVICE -> throw new IllegalStateException();
         };
+    }
+
+    /** True if {@code plan} groups a scan by a column with too many values for per-thread sums. */
+    private boolean wideGroups(PlanNode plan) {
+        PlanNode n = plan;
+        while (!(n instanceof PlanNode.Aggregate) && !(n instanceof PlanNode.Scan)) {
+            n = switch (n) {
+                case PlanNode.Sort s -> s.input();
+                case PlanNode.Limit l -> l.input();
+                case PlanNode.Filter f -> f.input();
+                default -> plan;
+            };
+            if (n == plan) {
+                return false;
+            }
+        }
+        if (!(n instanceof PlanNode.Aggregate a)) {
+            return false;
+        }
+        PlanNode in = a.input();
+        while (in instanceof PlanNode.Filter f) {
+            in = f.input();
+        }
+        if (!(in instanceof PlanNode.Scan s)) {
+            return false;
+        }
+        ParquetTable t = table(s.table());
+        return a.groupBy().stream().anyMatch(c -> !ai.beestream.jitexec.expr.Codegen.groupable(t.column(c)));
     }
 
     /** A process-unique task-graph name. */

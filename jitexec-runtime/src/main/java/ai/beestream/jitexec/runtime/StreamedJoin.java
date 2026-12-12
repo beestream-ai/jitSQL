@@ -18,6 +18,7 @@ import java.util.concurrent.Future;
 import ai.beestream.jitexec.columnar.Batch;
 import ai.beestream.jitexec.columnar.Column;
 import ai.beestream.jitexec.columnar.WireType;
+import ai.beestream.jitexec.expr.DistinctKernel;
 import ai.beestream.jitexec.kernels.Params;
 import ai.beestream.jitexec.kernels.Reduce;
 import ai.beestream.jitexec.parquet.ParquetTable;
@@ -60,6 +61,7 @@ final class StreamedJoin implements Query {
     private LongArray vals;
 
     private final Object sums = new Object();
+    private LongArray dcnt;
     private BigInteger[] totals;
     private long h2d, kernel, d2h;
     private Timings last;
@@ -68,7 +70,8 @@ final class StreamedJoin implements Query {
         this.p = p;
         this.engine = engine;
         this.o = engine.options();
-        this.rowsPerThread = o.rowsPerThread() > 0 ? o.rowsPerThread() : 32;
+        int rpt = o.rowsPerThread() > 0 ? o.rowsPerThread() : 32;
+        this.rowsPerThread = p.sink == JoinPlan.Sink.DENSE && o.rowsPerThread() <= 0 ? Launch.rowsPerThread(o.batchRows(), rpt, p.denseKernel) : rpt;
         for (ParquetTable.RowGroup rg : p.probe.table.rowGroups()) {
             if (rg.rows() > o.batchRows()) {
                 throw new IllegalArgumentException("a row group of " + rg.rows() + " rows exceeds the batch of " + o.batchRows() + " rows");
@@ -76,9 +79,7 @@ final class StreamedJoin implements Query {
         }
         Map<ParquetTable, Set<Column>> need = new LinkedHashMap<>();
         for (JoinPlan.Stage s : p.stages) {
-            if (s.pipe.table == p.probe.table) {
-                throw new UnsupportedOperationException("a streamed join of " + p.probe.table.def().name() + " with itself");
-            }
+            // A build may read the probe table too (an aggregate of it): it reads the whole table on its own.
             need.computeIfAbsent(s.pipe.table, t -> new LinkedHashSet<>()).addAll(s.pipe.rowColumns);
         }
         need.forEach((t, cols) -> buildTables.put(t, new Batch(new ArrayList<>(cols), Math.toIntExact(t.rows()))));
@@ -114,6 +115,14 @@ final class StreamedJoin implements Query {
         // Hash stages' probes read the build tables' rows in place: they stay on the device too.
         shared.addAll(borrowed);
         LongArray[] slots = null;
+        if (p.sink == JoinPlan.Sink.DISTINCT) {
+            // The set and the counts: slots[0] and slots[1], reset by every build.
+            slots = new LongArray[] {new LongArray(1 << p.distinct.bits), new LongArray(p.distinct.groupCount)};
+            shared.addAll(Arrays.asList(slots));
+            g.transferToDevice(DataTransferMode.FIRST_EXECUTION, (Object[]) slots);
+            ResidentJoin.addFill(g, "dset", ctx, slots[0], WireType.I64, 1 << p.distinct.bits, DistinctKernel.EMPTY, gs, name);
+            ResidentJoin.addFill(g, "dzero", ctx, slots[1], WireType.I64, p.distinct.groupCount, 0, gs, name);
+        }
         if (p.sink == JoinPlan.Sink.KEYED) {
             slots = new LongArray[p.keyed.slots];
             for (int s = 0; s < slots.length; s++) {
@@ -134,6 +143,15 @@ final class StreamedJoin implements Query {
             pipes[i] = new Pipe(build, stageArrays, slots);
         }
 
+        if (p.sink == JoinPlan.Sink.DISTINCT) {
+            String fname = Engine.graphName("jdcount");
+            TaskGraph f = new TaskGraph(fname);
+            GridScheduler fg = new GridScheduler();
+            p.addDistinctCount(f, fname, new KernelContext(), fg, slots[0], slots[1]);
+            f.consumeFromDevice(build, slots[0], slots[1]);
+            dcnt = slots[1];
+            topPlan = profiled(new TornadoExecutionPlan(f.snapshot()).withGridScheduler(fg).withDevice(TornadoExecutionPlan.getDevice(o.backend(), o.device())));
+        }
         if (p.sink == JoinPlan.Sink.KEYED) {
             int cands = ResidentJoin.TOP_THREADS * p.top.limit;
             cand = new IntArray(cands + (p.top.collect ? ResidentJoin.TOP_THREADS : 0));
@@ -171,6 +189,7 @@ final class StreamedJoin implements Query {
     private final class Pipe {
         final Batch batch;
         final IntArray params = new IntArray(Params.SIZE);
+        IntArray dflags;
         final TornadoExecutionPlan plan;
         // DENSE
         LongArray out;
@@ -208,6 +227,10 @@ final class StreamedJoin implements Query {
                 max.grids(pg, rg, p.denseKernel);
                 gs.addWorkerGrid(name + ".partial", pg);
                 gs.addWorkerGrid(name + ".reduce", rg);
+            } else if (p.sink == JoinPlan.Sink.DISTINCT) {
+                params.set(Params.GRID, ResidentJoin.GRID);
+                dflags = p.addDistinctProbe(g, name, ctx, gs, in, slots[0], cap, params);
+                consumed.add(slots[0]);
             } else {
                 List<Object> args = new ArrayList<>(Arrays.asList(in));
                 args.addAll(Arrays.asList(slots));
@@ -233,6 +256,9 @@ final class StreamedJoin implements Query {
                 params.set(Params.ROWS, batch.rows());
             }
             TornadoExecutionResult r = plan.execute();
+            if (dflags != null) {
+                p.checkDistinct(dflags);
+            }
             synchronized (sums) {
                 if (l != null) {
                     AggregatePlan.addChunks(totals, out, l.chunks());
@@ -304,7 +330,15 @@ final class StreamedJoin implements Query {
             }
             gpuNs += built.get();
             Result res;
-            if (p.sink == JoinPlan.Sink.KEYED) {
+            if (p.sink == JoinPlan.Sink.DISTINCT) {
+                long g0 = System.nanoTime();
+                TornadoExecutionResult r = topPlan.execute();
+                gpuNs += System.nanoTime() - g0;
+                synchronized (sums) {
+                    account(r);
+                }
+                res = p.finishDistinct(dcnt.getSegment().toArray(ValueLayout.JAVA_LONG));
+            } else if (p.sink == JoinPlan.Sink.KEYED) {
                 long g0 = System.nanoTime();
                 TornadoExecutionResult r = topPlan.execute();
                 gpuNs += System.nanoTime() - g0;

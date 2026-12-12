@@ -51,7 +51,7 @@ public sealed interface PlanNode {
         public Join {
             probeKeys = List.copyOf(probeKeys);
             buildKeys = List.copyOf(buildKeys);
-            if (probeKeys.isEmpty() || probeKeys.size() != buildKeys.size()) {
+            if (probeKeys.size() != buildKeys.size() || probeKeys.isEmpty() && !(build instanceof Aggregate a && a.groupBy().isEmpty())) {
                 throw new IllegalArgumentException("join on " + probeKeys + " = " + buildKeys);
             }
         }
@@ -87,7 +87,7 @@ public sealed interface PlanNode {
      * ({@code NOT EXISTS}). Semi and anti joins bring in no columns, and their build keys may repeat.
      */
     enum JoinType {
-        INNER, SEMI, ANTI
+        INNER, SEMI, ANTI, LEFT
     }
 
     /**
@@ -144,9 +144,25 @@ public sealed interface PlanNode {
         return new Join(this, build, probeKey, buildKey);
     }
 
+    /**
+     * Joins every row with the one row of {@code scalar}, an aggregate without groups: a scalar subquery, such as
+     * an average its sum and count bring in. It is computed on the device before the rows that use it.
+     */
+    default PlanNode crossJoin(PlanNode scalar) {
+        return new Join(this, scalar, List.of(), List.of(), JoinType.INNER);
+    }
+
     /** Joins on several keys: {@code probeKeys} equal {@code buildKeys}, pairwise; the build rows' key tuples must be unique. */
     default PlanNode join(PlanNode build, List<String> probeKeys, List<String> buildKeys) {
         return new Join(this, build, probeKeys, buildKeys, JoinType.INNER);
+    }
+
+    /**
+     * Keeps every row of this side, with {@code build}'s columns where it has a row with the key and 0 where it
+     * has none: a left join with an aggregate grouped by its key (a count is 0 where there are no rows).
+     */
+    default PlanNode leftJoin(PlanNode build, String probeKey, String buildKey) {
+        return new Join(this, build, probeKey, buildKey, JoinType.LEFT);
     }
 
     /** Keeps this side's rows that have a row in {@code build} with {@code buildKey = probeKey} ({@code EXISTS}); {@code buildKey} may repeat. */

@@ -21,11 +21,13 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
     /**
      * A join probe: {@code key} names the probe-side key column (an input), {@code [lo, hi]} is the build key's
      * range, and {@code presence} names the input whose value at the join index is {@code absent} where no build
-     * row has that key.
+     * row has that key. An {@code outer} probe (a left join) keeps every row, and reads 0 for the build's
+     * columns where it has no row: the count and sums of an aggregate's build.
      */
-    public record Probe(String key, long lo, long hi, String presence, long absent, boolean anti, List<String> keys, List<String> buildKeys, int bits) {
+    public record Probe(String key, long lo, long hi, String presence, long absent, boolean anti, List<String> keys, List<String> buildKeys, int bits,
+            boolean outer) {
         public Probe(String key, long lo, long hi, String presence, long absent, boolean anti) {
-            this(key, lo, hi, presence, absent, anti, List.of(key), List.of(), 0);
+            this(key, lo, hi, presence, absent, anti, key == null ? List.of() : List.of(key), List.of(), 0, false);
         }
 
         /** True for a probe of a {@link HashBuildKernel} table: {@code presence} names the table of row ids. */
@@ -93,6 +95,9 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
 
     /** The join index of probe {@code p}: its key's position in the build arrays. */
     String joinIndex(Probe p) {
+        if (p.key() == null) {
+            return "0";
+        }
         String k = read(p.key());
         String off = p.lo() == 0 ? k : "(" + k + " - " + p.lo() + (column(p.key()).wire() == WireType.I64 ? "L" : "") + ")";
         return column(p.key()).wire() == WireType.I64 ? "((int) " + off + ")" : off;
@@ -100,6 +105,9 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
 
     /** The test that probe {@code p}'s key falls in the build range, or null when its statistics say it always does. */
     private String rangeGuard(Probe p) {
+        if (p.key() == null) {
+            return null;
+        }
         Column k = column(p.key());
         List<String> terms = new ArrayList<>();
         String key = read(p.key());
@@ -203,6 +211,22 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
                 continue;
             }
             String range = rangeGuard(p);
+            if (p.outer()) {
+                // Every row passes; outside the build's range, or where it has no row, its columns read 0.
+                open.append("int j").append(n).append(" = ").append(range == null ? joinIndex(p) : "(" + range + ") ? " + joinIndex(p) + " : -1").append(";\n");
+                for (int i = 0; i < columns.size(); i++) {
+                    if (index.get(i).equals("j" + n)) {
+                        String t = columns.get(i).wire() == WireType.I64 ? "long" : "int";
+                        open.append(t).append(" v").append(i).append(" = j").append(n).append(" >= 0 ? c").append(i).append(".get(j").append(n)
+                                .append(") : ").append(columns.get(i).wire() == WireType.I64 ? "0L" : "0").append(";\n");
+                    }
+                }
+                if (n == probes.size() - 1 && !later.isEmpty()) {
+                    open.append("if (").append(String.join(" && ", later)).append(") {\n");
+                    depth++;
+                }
+                continue;
+            }
             if (range != null) {
                 open.append("if (").append(range).append(") {\n");
                 depth++;
@@ -265,8 +289,19 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
         }
 
         /** As {@link #probe(String, long, long, Column, long, List)}; an {@code anti} probe passes rows with no match and has no payload. */
+        /** A left join's probe: as {@link #probe}, keeping every row, with 0 for the payload where there is no match. */
+        public Builder outerProbe(String key, long lo, long hi, Column presence, List<Column> payload) {
+            probe(key, lo, hi, presence, 0, payload, false);
+            Probe p = probes.remove(probes.size() - 1);
+            probes.add(new Probe(p.key(), p.lo(), p.hi(), p.presence(), p.absent(), false, p.keys(), p.buildKeys(), 0, true));
+            return this;
+        }
+
         public Builder probe(String key, long lo, long hi, Column presence, long absent, List<Column> payload, boolean anti) {
-            new Inputs(columns, index, probes).column(key);
+            // A null key reads index 0 of the build: a build with one row, such as an aggregate without groups.
+            if (key != null) {
+                new Inputs(columns, index, probes).column(key);
+            }
             if (anti && !payload.isEmpty()) {
                 throw new IllegalArgumentException("an anti join brings in no columns");
             }
@@ -307,7 +342,7 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
                     index.add(idx);
                 }
             }
-            probes.add(new Probe(keys.get(0), 0, 0, table.name(), -1, anti, List.copyOf(keys), bk, bits));
+            probes.add(new Probe(keys.get(0), 0, 0, table.name(), -1, anti, List.copyOf(keys), bk, bits, false));
             return this;
         }
 

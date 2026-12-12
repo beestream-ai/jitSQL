@@ -31,11 +31,12 @@ public final class KeyedAggregateKernel {
     public final BigInteger[] sumLo;
     public final Generated kernel;
 
+    /** As below; a null {@code key} sums every row into index 0 (an aggregate without groups). */
     public KeyedAggregateKernel(Inputs inputs, Expr predicate, String key, List<Expr> sums, boolean counted) {
         this.inputs = inputs;
-        this.key = inputs.column(key);
-        this.lo = this.key.lo();
-        long n = this.key.hi() - lo + 1;
+        this.key = key == null ? null : inputs.column(key);
+        this.lo = key == null ? 0 : this.key.lo();
+        long n = key == null ? 1 : this.key.hi() - lo + 1;
         if (n > Integer.MAX_VALUE - 16) {
             throw new UnsupportedOperationException("group key " + key + " spans " + n + " values");
         }
@@ -55,8 +56,8 @@ public final class KeyedAggregateKernel {
             m = m.max(c.maxAbs());
         }
         maxAbs = m;
-        String idx = "(" + inputs.read(key) + " - " + lo + (this.key.wire() == WireType.I64 ? "L" : "") + ")";
-        if (this.key.wire() == WireType.I64) {
+        String idx = key == null ? "0" : "(" + inputs.read(key) + " - " + lo + (this.key.wire() == WireType.I64 ? "L" : "") + ")";
+        if (key != null && this.key.wire() == WireType.I64) {
             idx = "((int) " + idx + ")";
         }
         List<String> types = new ArrayList<>();

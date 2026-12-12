@@ -54,8 +54,23 @@ public sealed interface Expr {
     record Like(Expr value, String pattern) implements Expr {
     }
 
+    /**
+     * An aggregate of {@code value} over every row of a query's result ({@code "sum"} or {@code "max"}), such as a
+     * scalar subquery over the same rows: {@code total_revenue = (SELECT max(total_revenue) ...)}. Only filters
+     * and projections of a result, on the host, evaluate it.
+     */
+    record Over(String func, Expr value) implements Expr {
+    }
+
     /** The calendar year of a date. */
     record Year(Expr date) implements Expr {
+    }
+
+    /**
+     * The number spelled by {@code length} digits of a string from character {@code from} (counted from 1), as
+     * {@code CAST(substring(s FROM from FOR length) AS INTEGER)}; a value without those digits is an error.
+     */
+    record Digits(Expr value, int from, int length) implements Expr {
     }
 
     /** {@code CASE WHEN cond THEN then ELSE otherwise END}. */
@@ -97,6 +112,37 @@ public sealed interface Expr {
 
     static Expr div(Expr a, Expr b) {
         return new Arith('/', a, b);
+    }
+
+    /** {@code value}'s largest value over the result's rows. */
+    static Expr maxOver(Expr value) {
+        return new Over("max", value);
+    }
+
+    /** {@code value}'s sum over the result's rows. */
+    static Expr sumOver(Expr value) {
+        return new Over("sum", value);
+    }
+
+    /** True if {@code e} reads an aggregate over the result's rows ({@link Over}). */
+    static boolean overResult(Expr e) {
+        return switch (e) {
+            case Over o -> true;
+            case And a -> overResult(a.left()) || overResult(a.right());
+            case Or o -> overResult(o.left()) || overResult(o.right());
+            case Not n -> overResult(n.child());
+            case Cmp c -> overResult(c.left()) || overResult(c.right());
+            case Arith a -> overResult(a.left()) || overResult(a.right());
+            case Neg n -> overResult(n.child());
+            default -> false;
+        };
+    }
+
+    static Expr digits(Expr value, int from, int length) {
+        if (from < 1 || length < 1 || length > 9) {
+            throw new IllegalArgumentException("digits " + from + " for " + length);
+        }
+        return new Digits(value, from, length);
     }
 
     static Expr year(Expr date) {
@@ -229,6 +275,8 @@ public sealed interface Expr {
             case Not n -> collect(n.child(), out);
             case Like l -> collect(l.value(), out);
             case Year y -> collect(y.date(), out);
+            case Digits d -> collect(d.value(), out);
+            case Over o -> collect(o.value(), out);
             case In i -> {
                 collect(i.value(), out);
                 i.list().forEach(x -> collect(x, out));

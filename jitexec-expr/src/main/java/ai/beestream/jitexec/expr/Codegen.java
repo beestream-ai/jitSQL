@@ -142,6 +142,8 @@ public final class Codegen {
             case Expr.Not n -> bool("(!" + cond(n.child()) + ")");
             case Expr.In i -> in(gen(i.value()), i.list());
             case Expr.Like l -> like(gen(l.value()), l.pattern());
+            case Expr.Digits d -> throw new UnsupportedOperationException("digits of a string in a kernel; derive them as a column: " + d);
+            case Expr.Over o -> throw new UnsupportedOperationException("an aggregate over the result on the device: " + o);
             case Expr.Year y -> {
                 Code d = gen(y.date());
                 if (d.kind() != Kind.DATE) {

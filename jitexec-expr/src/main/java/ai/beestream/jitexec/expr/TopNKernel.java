@@ -58,7 +58,7 @@ public final class TopNKernel {
             throw new IllegalArgumentException("collect mode has no sort order");
         }
         this.collect = collect;
-        if (limit < 1 || limit > 1024) {
+        if (limit < 1 || limit > (collect ? 4096 : 1024)) {
             throw new UnsupportedOperationException("top-N on the device needs a limit from 1 to 1024, not " + limit);
         }
         this.limit = limit;
