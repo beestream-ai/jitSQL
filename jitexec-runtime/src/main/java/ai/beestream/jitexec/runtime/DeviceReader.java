@@ -10,6 +10,8 @@ import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import ai.beestream.jitexec.columnar.Column;
 import ai.beestream.jitexec.columnar.SqlType;
 import ai.beestream.jitexec.expr.Generated;
+import ai.beestream.jitexec.expr.Codegen;
+import ai.beestream.jitexec.expr.Expr;
 import ai.beestream.jitexec.parquet.ParquetTable;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.KernelContext;
@@ -74,11 +76,10 @@ final class DeviceReader {
         long strings = 0;
         int longest = 1;
         for (Column c : columns) {
-            if (c.type().kind() == SqlType.Kind.STRING) {
+            int w = charsPerRow(table, c);
+            if (w > 0) {
                 strings++;
-                for (int k = 0; k < c.dictionary().size(); k++) {
-                    longest = Math.max(longest, c.dictionary().value(k).getBytes(StandardCharsets.UTF_8).length);
-                }
+                longest = Math.max(longest, w);
             }
         }
         long bytesPerRow = strings * longest;
@@ -91,6 +92,33 @@ final class DeviceReader {
             out.add(files.subList(i, Math.min(files.size(), i + batchFiles)));
         }
         return out;
+    }
+
+    /**
+     * Bytes per row that staging must hold for column {@code c}: the longest dictionary value of a string
+     * column; for a test of a wide string column (stored plain), the most uncompressed bytes per row of any row
+     * group, which bounds a batch's characters; 0 for a column staged as a number.
+     */
+    static int charsPerRow(ParquetTable table, Column c) {
+        ParquetTable.Derivation d = table.derivation(c.name());
+        if (d != null && d.strings() != null) {
+            long w = 1;
+            for (ParquetTable.RowGroup rg : table.rowGroups()) {
+                if (rg.chunks().get(d.source()).dictionary()) {
+                    throw new UnsupportedOperationException(d.source() + ": device mode tests strings stored plain in every row group, not mixed with a dictionary");
+                }
+                w = Math.max(w, (table.rawBytes(rg, d.source()) + rg.rows() - 1) / rg.rows());
+            }
+            return Math.toIntExact(w);
+        }
+        if (d == null && c.type().kind() == SqlType.Kind.STRING) {
+            int longest = 1;
+            for (int k = 0; k < c.dictionary().size(); k++) {
+                longest = Math.max(longest, c.dictionary().value(k).getBytes(StandardCharsets.UTF_8).length);
+            }
+            return longest;
+        }
+        return 0;
     }
 
     static int maxRows(List<List<ParquetTable.FileRows>> batches) {
@@ -116,8 +144,16 @@ final class DeviceReader {
         int maxChars = 1;
         for (int i = 0; i < columns.size(); i++) {
             Column c = columns.get(i);
-            PrimitiveTypeName p = table.physical(c.name());
-            if (c.type().kind() == SqlType.Kind.STRING) {
+            ParquetTable.Derivation d = table.derivation(c.name());
+            String source = d != null ? d.source() : c.name();
+            PrimitiveTypeName p = table.physical(source);
+            if (d != null && d.strings() != null) {
+                maxChars = Math.max(maxChars, charsPerRow(table, c));
+                slot[i] = strCols.size();
+                strCols.add(table.fieldIndex(source));
+                continue;
+            }
+            if (d == null && c.type().kind() == SqlType.Kind.STRING) {
                 if (c.dictionary().size() > MAX_DICTIONARY) {
                     throw new UnsupportedOperationException(c.name() + " has " + c.dictionary().size() + " distinct values; device mode matches at most "
                             + MAX_DICTIONARY);
@@ -129,7 +165,7 @@ final class DeviceReader {
                 strCols.add(table.fieldIndex(c.name()));
                 continue;
             }
-            numCols.add(table.fieldIndex(c.name()));
+            numCols.add(table.fieldIndex(source));
             switch (p) {
                 case INT32 -> {
                     slot[i] = nInt++;
@@ -175,12 +211,20 @@ final class DeviceReader {
                 throw new IllegalArgumentException("no target array for " + c.name());
             }
             String task = prefix + "n" + i;
-            if (c.type().kind() == SqlType.Kind.STRING) {
+            ParquetTable.Derivation d = table.derivation(c.name());
+            if (d != null && d.strings() != null) {
+                testString(c, (Expr) d.spec(), slot[i], charsStride).addTo(g, task, ctx, offsets, chars, dst, rp, bad);
+            } else if (c.type().kind() == SqlType.Kind.STRING) {
                 narrowString(c, slot[i], charsStride, i + 1).addTo(g, task, ctx, offsets, chars, dst, rp, bad);
             } else {
-                PrimitiveTypeName p = table.physical(c.name());
+                PrimitiveTypeName p = table.physical(d != null ? d.source() : c.name());
                 Object src = p == PrimitiveTypeName.INT32 ? ints : p == PrimitiveTypeName.INT64 ? longs : doubles;
-                narrowNumber(c, p, (long) slot[i] * stride, i + 1).addTo(g, task, ctx, src, dst, rp, bad);
+                String derive = null;
+                if (d != null) {
+                    Column s = table.column(d.source());
+                    derive = Codegen.yearOf("x", s.lo(), s.hi());
+                }
+                narrowNumber(c, p, (long) slot[i] * stride, i + 1, derive).addTo(g, task, ctx, src, dst, rp, bad);
             }
             ResidentJoin.grid(gs, graph + "." + task, GRID, LOCAL);
         }
@@ -208,7 +252,7 @@ final class DeviceReader {
     }
 
     /** Column {@code c} from staging at {@code base}: range-checked integers, or doubles made exact at the column's scale. */
-    private static Generated narrowNumber(Column c, PrimitiveTypeName p, long base, int code) {
+    private static Generated narrowNumber(Column c, PrimitiveTypeName p, long base, int code, String derive) {
         String src = switch (p) {
             case INT32 -> "IntArray";
             case INT64 -> "LongArray";
@@ -226,6 +270,7 @@ final class DeviceReader {
                     + "                dst.set(off + row, " + cast(c) + "x);\n";
         } else {
             body = "                long x = src.get(" + base + " + row);\n"
+                    + (derive != null ? "                x = " + derive + ";\n" : "")
                     + "                " + check
                     + "                dst.set(off + row, " + cast(c) + "x);\n";
         }
@@ -255,6 +300,123 @@ final class DeviceReader {
                 + "                dst.set(off + row, " + cast(c) + "c);\n";
         return new Generated("Narrow", "narrow", List.of("IntArray", "ByteArray", c.wire().arrayClass, "IntArray", "IntArray"),
                 List.of("offsets", "chars", "dst", "rp", "bad"), head() + body + TAIL);
+    }
+
+    /**
+     * Derived column {@code c}: 1 where the string in staging slot {@code s} passes {@code test} (see
+     * {@link Derived}), else 0. Bytes are compared, so {@code _} in a pattern matches one byte.
+     */
+    private Generated testString(Column c, Expr test, int s, long charsStride) {
+        long ob = (long) s * (stride + 1);
+        long cb = s * charsStride;
+        StringBuilder body = new StringBuilder();
+        body.append("                int st = offsets.get(").append(ob).append(" + row);\n")
+                .append("                int len = offsets.get(").append(ob).append(" + row + 1) - st;\n")
+                .append("                int p = ").append(cb).append(" + st;\n");
+        String ok = new StringTest(body).gen(test);
+        body.append("                dst.set(off + row, ").append(cast(c)).append("(").append(ok).append(" ? 1 : 0));\n");
+        return new Generated("Test", "test", List.of("IntArray", "ByteArray", c.wire().arrayClass, "IntArray", "IntArray"),
+                List.of("offsets", "chars", "dst", "rp", "bad"), head() + body + TAIL);
+    }
+
+    /** Generates statements that test the string at {@code chars[p, p + len)}, each result in a boolean local. */
+    private static final class StringTest {
+        private final StringBuilder out;
+        private int n;
+
+        StringTest(StringBuilder out) {
+            this.out = out;
+        }
+
+        private String local(String init) {
+            String v = "t" + n++;
+            out.append("                boolean ").append(v).append(" = ").append(init).append(";\n");
+            return v;
+        }
+
+        /** The bytes of {@code seg} (with {@code _} matching any byte) at offset {@code at}. */
+        private static String at(byte[] seg, String at) {
+            StringBuilder t = new StringBuilder("true");
+            for (int j = 0; j < seg.length; j++) {
+                if (seg[j] != '_') {
+                    t.append(" && chars.get(p + ").append(at).append(" + ").append(j).append(") == ").append(seg[j]);
+                }
+            }
+            return t.toString();
+        }
+
+        String gen(Expr e) {
+            return switch (e) {
+                case Expr.Like l -> like(l.pattern());
+                case Expr.Cmp c -> {
+                    byte[] v = ((Expr.Str) c.right()).value().getBytes(StandardCharsets.UTF_8);
+                    String eq = local("len == " + v.length + " && " + at(v, "0").replace("chars.get(p + 0 + ", "chars.get(p + "));
+                    yield c.op().equals("==") ? eq : local("!" + eq);
+                }
+                case Expr.In i -> {
+                    String any = local("false");
+                    for (Expr x : i.list()) {
+                        byte[] v = ((Expr.Str) x).value().getBytes(StandardCharsets.UTF_8);
+                        out.append("                ").append(any).append(" = ").append(any).append(" || (len == ").append(v.length).append(" && ")
+                                .append(at(v, "0")).append(");\n");
+                    }
+                    yield any;
+                }
+                case Expr.Not x -> local("!" + gen(x.child()));
+                case Expr.And a -> {
+                    String l = gen(a.left());
+                    String r = gen(a.right());
+                    yield local(l + " && " + r);
+                }
+                case Expr.Or o -> {
+                    String l = gen(o.left());
+                    String r = gen(o.right());
+                    yield local(l + " || " + r);
+                }
+                default -> throw new IllegalArgumentException(e.toString());
+            };
+        }
+
+        /**
+         * LIKE: the pattern's pieces between {@code %} matched left to right, each at the leftmost place it fits
+         * (which finds a match whenever one exists); the first piece anchored at the start and the last at the end
+         * unless the pattern begins or ends with {@code %}.
+         */
+        private String like(String pattern) {
+            String[] parts = pattern.split("%", -1);
+            if (parts.length == 1) {
+                byte[] v = pattern.getBytes(StandardCharsets.UTF_8);
+                return local("len == " + v.length + " && " + at(v, "0"));
+            }
+            String ok = local("true");
+            String q = "q" + n++;
+            out.append("                int ").append(q).append(" = 0;\n");
+            for (int k = 0; k < parts.length; k++) {
+                byte[] v = parts[k].getBytes(StandardCharsets.UTF_8);
+                if (v.length == 0) {
+                    continue;
+                }
+                if (k == 0) {
+                    out.append("                ").append(ok).append(" = len >= ").append(v.length).append(" && ").append(at(v, "0")).append(";\n")
+                            .append("                ").append(q).append(" = ").append(v.length).append(";\n");
+                } else if (k == parts.length - 1) {
+                    out.append("                ").append(ok).append(" = ").append(ok).append(" && len - ").append(q).append(" >= ").append(v.length)
+                            .append(" && ").append(at(v, "(len - " + v.length + ")")).append(";\n");
+                } else {
+                    String f = "f" + n++;
+                    out.append("                int ").append(f).append(" = -1;\n")
+                            .append("                for (int i = ").append(q).append("; i <= len - ").append(v.length).append(" && ").append(f)
+                            .append(" < 0; i++) {\n")
+                            .append("                    if (").append(at(v, "i")).append(") {\n")
+                            .append("                        ").append(f).append(" = i;\n")
+                            .append("                    }\n")
+                            .append("                }\n")
+                            .append("                ").append(ok).append(" = ").append(ok).append(" && ").append(f).append(" >= 0;\n")
+                            .append("                ").append(q).append(" = ").append(f).append(" + ").append(v.length).append(";\n");
+                }
+            }
+            return ok;
+        }
     }
 
     /** Points the next execution at {@code files}, written from target row {@code offset}. */

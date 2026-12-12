@@ -54,6 +54,10 @@ public sealed interface Expr {
     record Like(Expr value, String pattern) implements Expr {
     }
 
+    /** The calendar year of a date. */
+    record Year(Expr date) implements Expr {
+    }
+
     /** {@code CASE WHEN cond THEN then ELSE otherwise END}. */
     record Case(Expr cond, Expr then, Expr otherwise) implements Expr {
     }
@@ -93,6 +97,10 @@ public sealed interface Expr {
 
     static Expr div(Expr a, Expr b) {
         return new Arith('/', a, b);
+    }
+
+    static Expr year(Expr date) {
+        return new Year(date);
     }
 
     static Expr like(Expr a, String pattern) {
@@ -220,6 +228,7 @@ public sealed interface Expr {
             }
             case Not n -> collect(n.child(), out);
             case Like l -> collect(l.value(), out);
+            case Year y -> collect(y.date(), out);
             case In i -> {
                 collect(i.value(), out);
                 i.list().forEach(x -> collect(x, out));

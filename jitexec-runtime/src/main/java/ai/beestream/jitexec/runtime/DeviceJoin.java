@@ -56,6 +56,9 @@ final class DeviceJoin implements Query {
     private IntArray cand;
     private LongArray vals;
 
+    /** Build-table rows that hash stages' probes read in place, and the load plan that holds each. */
+    private final Map<Object, ImmutableTaskGraph> borrowedFrom = new java.util.IdentityHashMap<>();
+
     private final Object sums = new Object();
     private BigInteger[] totals;
     private Timings last;
@@ -149,10 +152,17 @@ final class DeviceJoin implements Query {
                 ResidentJoin.grid(gs, name + ".aggregate", ResidentJoin.GRID, ResidentJoin.LOCAL);
                 consumed.addAll(Arrays.asList(slots));
             }
-            if (build != null && !consumed.isEmpty()) {
-                // Declared after the tasks: these arrays live in the build plan's device buffers.
-                g.consumeFromDevice(build, consumed.toArray());
+            // Declared after the tasks: these arrays live in the build plan's device buffers, or (rows a hash
+            // stage's probe reads) in a load plan's.
+            Map<ImmutableTaskGraph, List<Object>> by = new java.util.IdentityHashMap<>();
+            for (Object a : consumed) {
+                ImmutableTaskGraph from = borrowedFrom.getOrDefault(a, build);
+                List<Object> list = by.computeIfAbsent(from, k -> new ArrayList<>());
+                if (!list.contains(a)) {
+                    list.add(a);
+                }
             }
+            by.forEach((from, list) -> g.consumeFromDevice(from, list.toArray()));
             plan = new TornadoExecutionPlan(g.snapshot()).withGridScheduler(gs).withDevice(TornadoExecutionPlan.getDevice(o.backend(), o.device()))
                     .withoutIntraPlanConcurrency();
         }
@@ -207,12 +217,13 @@ final class DeviceJoin implements Query {
         Map<JoinPlan.Stage, Map<String, TornadoNativeArray>> stageArrays = new HashMap<>();
         List<Object> shared = new ArrayList<>();
         for (JoinPlan.Stage s : p.stages) {
-            Map<String, TornadoNativeArray> m = new LinkedHashMap<>();
-            for (Column c : s.outputs()) {
-                m.put(c.name(), c.wire().allocate(s.keys()));
-            }
-            stageArrays.put(s, m);
+            Map<String, TornadoNativeArray> m = s.allocate();
             shared.addAll(m.values());
+            Load l = byTable.get(s.pipe.table);
+            Map<String, TornadoNativeArray> b = s.borrowed(l.table);
+            b.values().forEach(a -> borrowedFrom.put(a, l.graph));
+            m.putAll(b);
+            stageArrays.put(s, m);
         }
         LongArray[] slots = null;
         ImmutableTaskGraph build = null;
@@ -221,17 +232,13 @@ final class DeviceJoin implements Query {
             TaskGraph g = new TaskGraph(name);
             KernelContext ctx = new KernelContext();
             GridScheduler gs = new GridScheduler();
-            g.transferToDevice(DataTransferMode.FIRST_EXECUTION, shared.toArray());
+            if (!shared.isEmpty()) {
+                g.transferToDevice(DataTransferMode.FIRST_EXECUTION, shared.toArray());
+            }
             int task = 0;
             for (JoinPlan.Stage s : p.stages) {
-                ResidentJoin.addFill(g, "fill" + task, ctx, stageArrays.get(s).get(s.presence.name()), s.presence.wire(), s.keys(), s.kernel.absent(), gs,
-                        name);
-                List<Object> args = new ArrayList<>(Arrays.asList(ResidentJoin.inputArrays(s.pipe, byTable.get(s.pipe.table).table, stageArrays)));
-                stageArrays.get(s).values().forEach(args::add);
-                args.add(ResidentJoin.params(g, (int) s.pipe.table.rows(), ResidentJoin.GRID, 0, 0));
-                s.kernel.kernel.addTo(g, "build" + task, ctx, args.toArray());
-                ResidentJoin.grid(gs, name + ".build" + task, ResidentJoin.GRID, ResidentJoin.LOCAL);
-                task++;
+                s.addBuild(g, "build" + task++, ctx, gs, name, ResidentJoin.inputArrays(s.pipe, byTable.get(s.pipe.table).table, stageArrays),
+                        stageArrays.get(s));
             }
             if (p.sink == JoinPlan.Sink.KEYED) {
                 slots = new LongArray[p.keyed.slots];
@@ -262,7 +269,7 @@ final class DeviceJoin implements Query {
 
         if (p.sink == JoinPlan.Sink.KEYED) {
             int cands = ResidentJoin.TOP_THREADS * p.top.limit;
-            cand = new IntArray(cands);
+            cand = new IntArray(cands + (p.top.collect ? ResidentJoin.TOP_THREADS : 0));
             vals = new LongArray(cands * p.top.values);
             String fname = Engine.graphName("jdtop");
             TaskGraph f = new TaskGraph(fname);
@@ -282,7 +289,14 @@ final class DeviceJoin implements Query {
             f.transferToDevice(DataTransferMode.FIRST_EXECUTION, tp, cand, vals);
             p.top.kernel.addTo(f, "top", new KernelContext(), targs.toArray());
             f.transferToHost(DataTransferMode.EVERY_EXECUTION, cand, vals);
-            f.consumeFromDevice(build, consumed.toArray());
+            Map<ImmutableTaskGraph, List<Object>> from = new java.util.IdentityHashMap<>();
+            for (Object a : consumed) {
+                List<Object> l = from.computeIfAbsent(borrowedFrom.getOrDefault(a, build), k -> new ArrayList<>());
+                if (!l.contains(a)) {
+                    l.add(a);
+                }
+            }
+            from.forEach((g, l) -> f.consumeFromDevice(g, l.toArray()));
             GridScheduler fg = new GridScheduler();
             ResidentJoin.grid(fg, fname + ".top", ResidentJoin.TOP_THREADS, ResidentJoin.TOP_LOCAL);
             topPlan = new TornadoExecutionPlan(f.snapshot()).withGridScheduler(fg).withDevice(TornadoExecutionPlan.getDevice(o.backend(), o.device()));
@@ -306,6 +320,7 @@ final class DeviceJoin implements Query {
             }).toList());
             if (buildPlan != null) {
                 buildPlan.execute();
+                p.stages.forEach(JoinPlan.Stage::check);
             }
             List<Callable<Void>> work = new ArrayList<>();
             for (int i = 0; i < probes.length; i++) {

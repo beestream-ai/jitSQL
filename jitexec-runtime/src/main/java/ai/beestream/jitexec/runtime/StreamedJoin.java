@@ -86,35 +86,33 @@ final class StreamedJoin implements Query {
         // The build plan: resets and fills every key-indexed array, and (keyed) zeroes the per-key sums.
         Map<JoinPlan.Stage, Map<String, TornadoNativeArray>> stageArrays = new HashMap<>();
         List<Object> shared = new ArrayList<>();
+        List<Object> borrowed = new ArrayList<>();
         for (JoinPlan.Stage s : p.stages) {
-            Map<String, TornadoNativeArray> m = new LinkedHashMap<>();
-            for (Column c : s.outputs()) {
-                m.put(c.name(), c.wire().allocate(s.keys()));
-            }
-            stageArrays.put(s, m);
+            Map<String, TornadoNativeArray> m = s.allocate();
             shared.addAll(m.values());
+            Map<String, TornadoNativeArray> b = s.borrowed(buildTables.get(s.pipe.table));
+            b.values().forEach(x -> {
+                if (!borrowed.contains(x)) {
+                    borrowed.add(x);
+                }
+            });
+            m.putAll(b);
+            stageArrays.put(s, m);
         }
         String name = Engine.graphName("jbuild");
         TaskGraph g = new TaskGraph(name);
         KernelContext ctx = new KernelContext();
         GridScheduler gs = new GridScheduler();
         buildTables.values().forEach(b -> g.transferToDevice(DataTransferMode.EVERY_EXECUTION, b.arrays()));
-        g.transferToDevice(DataTransferMode.FIRST_EXECUTION, shared.toArray());
+        if (!shared.isEmpty()) {
+            g.transferToDevice(DataTransferMode.FIRST_EXECUTION, shared.toArray());
+        }
         int task = 0;
         for (JoinPlan.Stage s : p.stages) {
-            String fill = "fill" + task;
-            ResidentJoin.addFill(g, fill, ctx, stageArrays.get(s).get(s.presence.name()), s.presence.wire(), s.keys(), s.kernel.absent(), gs, name);
-            String build = "build" + task++;
-            List<Object> args = new ArrayList<>(Arrays.asList(ResidentJoin.inputArrays(s.pipe, buildTables.get(s.pipe.table), stageArrays)));
-            stageArrays.get(s).values().forEach(args::add);
-            IntArray bp = new IntArray(Params.SIZE);
-            bp.set(Params.ROWS, (int) s.pipe.table.rows());
-            bp.set(Params.GRID, ResidentJoin.GRID);
-            g.transferToDevice(DataTransferMode.FIRST_EXECUTION, bp);
-            args.add(bp);
-            s.kernel.kernel.addTo(g, build, ctx, args.toArray());
-            ResidentJoin.grid(gs, name + "." + build, ResidentJoin.GRID, ResidentJoin.LOCAL);
+            s.addBuild(g, "build" + task++, ctx, gs, name, ResidentJoin.inputArrays(s.pipe, buildTables.get(s.pipe.table), stageArrays), stageArrays.get(s));
         }
+        // Hash stages' probes read the build tables' rows in place: they stay on the device too.
+        shared.addAll(borrowed);
         LongArray[] slots = null;
         if (p.sink == JoinPlan.Sink.KEYED) {
             slots = new LongArray[p.keyed.slots];
@@ -138,7 +136,7 @@ final class StreamedJoin implements Query {
 
         if (p.sink == JoinPlan.Sink.KEYED) {
             int cands = ResidentJoin.TOP_THREADS * p.top.limit;
-            cand = new IntArray(cands);
+            cand = new IntArray(cands + (p.top.collect ? ResidentJoin.TOP_THREADS : 0));
             vals = new LongArray(cands * p.top.values);
             String fname = Engine.graphName("jtop");
             TaskGraph f = new TaskGraph(fname);
@@ -275,6 +273,7 @@ final class StreamedJoin implements Query {
             Future<Long> built = gpu.submit(() -> {
                 long g0 = System.nanoTime();
                 TornadoExecutionResult r = buildPlan.execute();
+                p.stages.forEach(JoinPlan.Stage::check);
                 synchronized (sums) {
                     account(r);
                 }

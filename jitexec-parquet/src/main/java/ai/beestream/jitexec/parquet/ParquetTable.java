@@ -45,7 +45,7 @@ public final class ParquetTable {
      * Where one column chunk lives: its first byte, its size, and whether it starts with a dictionary page; for
      * integer columns with statistics, its smallest and largest value (else {@code min > max}).
      */
-    public record Chunk(long start, long size, long firstDataPage, boolean dictionary, long min, long max) {
+    public record Chunk(long start, long size, long firstDataPage, boolean dictionary, long min, long max, long rawSize) {
     }
 
     /** One row group of one file. */
@@ -117,7 +117,8 @@ public final class ParquetTable {
                             min = lo.longValue();
                             max = hi.longValue();
                         }
-                        chunks.put(name, new Chunk(cc.getStartingPos(), cc.getTotalSize(), cc.getFirstDataPageOffset(), cc.hasDictionaryPage(), min, max));
+                        chunks.put(name, new Chunk(cc.getStartingPos(), cc.getTotalSize(), cc.getFirstDataPageOffset(), cc.hasDictionaryPage(), min, max,
+                                cc.getTotalUncompressedSize()));
                         if (cc.getCodec() == CompressionCodecName.SNAPPY) {
                             snappy = true;
                         } else if (cc.getCodec() != CompressionCodecName.UNCOMPRESSED) {
@@ -162,6 +163,64 @@ public final class ParquetTable {
 
     public List<RowGroup> rowGroups() {
         return rowGroups;
+    }
+
+    /**
+     * How a derived column is computed from one source column, row by row: a test of a string (a predicate on
+     * a column too wide for a dictionary, giving 1 or 0), or a function of an integer or date (the year of a
+     * date). {@code spec} describes it for generators that compute it elsewhere, such as on the device.
+     */
+    public record Derivation(String source, java.util.function.Predicate<String> strings, java.util.function.LongUnaryOperator numbers, Object spec) {
+    }
+
+    private final Map<String, Derivation> derivations = new ConcurrentHashMap<>();
+
+    /**
+     * Declares the derived integer column {@code name}, with values in {@code [lo, hi]}: decoding it reads
+     * {@code d.source()} and applies {@code d}. Declaring the same name again returns the first column.
+     */
+    public Column derive(String name, Derivation d, long lo, long hi) {
+        if (def.has(name)) {
+            throw new IllegalArgumentException(name + " is a column of " + def.name());
+        }
+        physical(d.source());
+        Column c = new Column(def.name(), name, SqlType.INTEGER, WireType.narrowest(lo, hi), lo, hi, null);
+        Derivation prev = derivations.putIfAbsent(name, d);
+        Column had = columns.putIfAbsent(name, c);
+        if (prev != null && !prev.spec().equals(d.spec())) {
+            throw new IllegalArgumentException("derived column " + name + " is declared twice, differently");
+        }
+        return had != null ? had : c;
+    }
+
+    /** How {@code name} is derived, or null for a column of the files. */
+    public Derivation derivation(String name) {
+        return derivations.get(name);
+    }
+
+    /** Tables with at most this many rows keep every string column as dictionary codes. */
+    public static final long WIDE_ROWS = 1 << 16;
+
+    /**
+     * True if string column {@code name} of a table of more than {@link #WIDE_ROWS} rows is stored without a
+     * dictionary in some row group: its values are mostly distinct (names, comments), so it is read through
+     * predicates on it, not as dictionary codes.
+     */
+    public boolean wideString(String name) {
+        if (!def.has(name) || def.column(name).type().kind() != SqlType.Kind.STRING || rows() <= WIDE_ROWS) {
+            return false;
+        }
+        for (RowGroup rg : rowGroups) {
+            if (!rg.chunks().get(name).dictionary()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Uncompressed bytes of column {@code name} in row group {@code rg}. */
+    public long rawBytes(RowGroup rg, String name) {
+        return rg.chunks().get(name).rawSize();
     }
 
     /** A file of the table and its rows. */
@@ -337,6 +396,11 @@ public final class ParquetTable {
      * column's scale. A value that fails is an error, never a silent rounding.
      */
     public void decode(RowGroup rg, Column c, TornadoNativeArray dst, int off) {
+        Derivation d = derivations.get(c.name());
+        if (d != null) {
+            decodeDerived(rg, c, d, dst, off);
+            return;
+        }
         Chunk ch = rg.chunks().get(c.name());
         PageDecoder dec = DECODER.get();
         int n = rg.rows();
@@ -438,6 +502,34 @@ public final class ParquetTable {
             throw new UncheckedIOException(e);
         }
         return out;
+    }
+
+    private void decodeDerived(RowGroup rg, Column c, Derivation d, TornadoNativeArray dst, int off) {
+        Chunk ch = rg.chunks().get(d.source());
+        PageDecoder dec = DECODER.get();
+        int n = rg.rows();
+        MemorySegment seg = dst.getSegment();
+        WireType w = c.wire();
+        int[] v = ints(n);
+        try {
+            if (d.strings() != null) {
+                // Each distinct string (a dictionary entry, or each value of a plain chunk) is tested once.
+                dec.code = s -> d.strings().test(s) ? 1 : 0;
+                dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
+            } else {
+                PageDecoder.Type t = physical(d.source()) == PrimitiveTypeName.INT64 ? PageDecoder.Type.INT64 : PageDecoder.Type.INT32;
+                dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
+            }
+            for (int i = 0; i < n; i++) {
+                long x = d.strings() != null ? v[i] : d.numbers().applyAsLong(v[i]);
+                if (x < c.lo() || x > c.hi()) {
+                    throw outOfRange(c, x);
+                }
+                w.set(seg, (long) off + i, x);
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private static IllegalStateException outOfRange(Column c, long x) {

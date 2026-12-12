@@ -23,7 +23,15 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
      * range, and {@code presence} names the input whose value at the join index is {@code absent} where no build
      * row has that key.
      */
-    public record Probe(String key, long lo, long hi, String presence, long absent, boolean anti) {
+    public record Probe(String key, long lo, long hi, String presence, long absent, boolean anti, List<String> keys, List<String> buildKeys, int bits) {
+        public Probe(String key, long lo, long hi, String presence, long absent, boolean anti) {
+            this(key, lo, hi, presence, absent, anti, List.of(key), List.of(), 0);
+        }
+
+        /** True for a probe of a {@link HashBuildKernel} table: {@code presence} names the table of row ids. */
+        public boolean hashed() {
+            return bits > 0;
+        }
     }
 
     public Inputs {
@@ -145,6 +153,41 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
         depth++;
         for (int n = 0; n < probes.size(); n++) {
             Probe p = probes.get(n);
+            if (p.hashed()) {
+                // Linear probing from the keys' slot to their row id, or to an empty slot (no match).
+                List<String> own = p.keys().stream().map(this::read).toList();
+                StringBuilder same = new StringBuilder();
+                for (int k = 0; k < own.size(); k++) {
+                    same.append(k == 0 ? "" : " && ").append("(c").append(indexOf(p.buildKeys().get(k))).append(".get(id) == ").append(own.get(k)).append(")");
+                }
+                int mask = (1 << p.bits()) - 1;
+                String t = "c" + indexOf(p.presence());
+                open.append("int j").append(n).append(" = -1;\n")
+                        .append("int s").append(n).append(" = ").append(HashBuildKernel.hash(own, p.bits())).append(";\n")
+                        .append("boolean w").append(n).append(" = true;\n")
+                        .append("for (int q = 0; q <= ").append(mask).append(" && w").append(n).append("; q++) {\n")
+                        .append("int id = ").append(t).append(".get(s").append(n).append(");\n")
+                        .append("if (id < 0) {\nw").append(n).append(" = false;\n")
+                        .append("} else if (").append(same).append(") {\nj").append(n).append(" = id;\nw").append(n).append(" = false;\n")
+                        .append("} else {\ns").append(n).append(" = (s").append(n).append(" + 1) & ").append(mask).append(";\n}\n}\n");
+                List<String> terms = new ArrayList<>();
+                terms.add("(j" + n + (p.anti() ? " < 0)" : " >= 0)"));
+                if (n == probes.size() - 1) {
+                    terms.addAll(later);
+                }
+                open.append("if (").append(String.join(" && ", terms)).append(") {\n");
+                depth++;
+                if (!p.anti()) {
+                    // The table column's value is the build row id itself, a key to group by.
+                    for (int i = 0; i < columns.size(); i++) {
+                        if (index.get(i).equals("j" + n)) {
+                            String v = columns.get(i).name().equals(p.presence()) ? "j" + n : "c" + i + ".get(j" + n + ")";
+                            open.append(columns.get(i).wire() == WireType.I64 ? "long" : "int").append(" v").append(i).append(" = ").append(v).append(";\n");
+                        }
+                    }
+                }
+                continue;
+            }
             if (p.anti()) {
                 // No match: the key is out of the build's range, or nothing is stored at its index.
                 String range = rangeGuard(p);
@@ -238,6 +281,33 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
                 index.add(idx);
             }
             probes.add(p);
+            return this;
+        }
+
+        /**
+         * A probe of a hash table ({@link HashBuildKernel}) on several keys: {@code keys} (inputs already) are
+         * looked up in {@code table}, a column of row ids; {@code buildKeys} and {@code payload} are the build
+         * table's columns, read at the row id found. An {@code anti} probe passes rows with no match.
+         */
+        public Builder hashProbe(List<String> keys, Column table, int bits, List<Column> buildKeys, List<Column> payload, boolean anti) {
+            Inputs cur = new Inputs(columns, index, probes);
+            keys.forEach(cur::column);
+            String idx = "j" + probes.size();
+            columns.add(table);
+            index.add(idx);
+            List<String> bk = new ArrayList<>();
+            for (Column c : buildKeys) {
+                columns.add(c);
+                index.add(idx);
+                bk.add(c.name());
+            }
+            for (Column c : payload) {
+                if (!buildKeys.contains(c)) {
+                    columns.add(c);
+                    index.add(idx);
+                }
+            }
+            probes.add(new Probe(keys.get(0), 0, 0, table.name(), -1, anti, List.copyOf(keys), bk, bits));
             return this;
         }
 

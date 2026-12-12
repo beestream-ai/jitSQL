@@ -39,14 +39,45 @@ public sealed interface PlanNode {
      * An inner equi-join on one integer key. The build side's key must be unique (a primary key): the build
      * stores its rows in an array indexed by the key.
      *
+     * <p>A join on several keys (a composite key, such as {@code (l_partkey, l_suppkey) = (ps_partkey, ps_suppkey)})
+     * builds a hash table of the build table's row ids instead; its build side is a scan with filters.
+     *
      * <p>A join whose probe side is an aggregate (usually after {@code ORDER BY ... LIMIT}) runs on the host
      * over the result's rows: it looks up only the keys the result has, which is how wide columns such as
      * names and comments join a top-N without travelling through the GPU. Its build side is scans and joins,
      * without filters, and result rows keep their order.
      */
-    record Join(PlanNode probe, PlanNode build, String probeKey, String buildKey, JoinType type) implements PlanNode {
+    record Join(PlanNode probe, PlanNode build, List<String> probeKeys, List<String> buildKeys, JoinType type) implements PlanNode {
+        public Join {
+            probeKeys = List.copyOf(probeKeys);
+            buildKeys = List.copyOf(buildKeys);
+            if (probeKeys.isEmpty() || probeKeys.size() != buildKeys.size()) {
+                throw new IllegalArgumentException("join on " + probeKeys + " = " + buildKeys);
+            }
+        }
+
+        public Join(PlanNode probe, PlanNode build, String probeKey, String buildKey, JoinType type) {
+            this(probe, build, List.of(probeKey), List.of(buildKey), type);
+        }
+
         public Join(PlanNode probe, PlanNode build, String probeKey, String buildKey) {
             this(probe, build, probeKey, buildKey, JoinType.INNER);
+        }
+
+        /** The probe key of a join on one key. */
+        public String probeKey() {
+            if (probeKeys.size() != 1) {
+                throw new UnsupportedOperationException("a join on " + probeKeys.size() + " keys here");
+            }
+            return probeKeys.get(0);
+        }
+
+        /** The build key of a join on one key. */
+        public String buildKey() {
+            if (buildKeys.size() != 1) {
+                throw new UnsupportedOperationException("a join on " + buildKeys.size() + " keys here");
+            }
+            return buildKeys.get(0);
         }
     }
 
@@ -57,6 +88,13 @@ public sealed interface PlanNode {
      */
     enum JoinType {
         INNER, SEMI, ANTI
+    }
+
+    /**
+     * A column computed from one column of the scanned table, row by row, such as {@code year(o_orderdate)}: it
+     * can be grouped by, filtered on and joined in like a column of the table.
+     */
+    record Derive(PlanNode input, String name, Expr expr) implements PlanNode {
     }
 
     /** The first {@code n} rows of the input. */
@@ -106,6 +144,11 @@ public sealed interface PlanNode {
         return new Join(this, build, probeKey, buildKey);
     }
 
+    /** Joins on several keys: {@code probeKeys} equal {@code buildKeys}, pairwise; the build rows' key tuples must be unique. */
+    default PlanNode join(PlanNode build, List<String> probeKeys, List<String> buildKeys) {
+        return new Join(this, build, probeKeys, buildKeys, JoinType.INNER);
+    }
+
     /** Keeps this side's rows that have a row in {@code build} with {@code buildKey = probeKey} ({@code EXISTS}); {@code buildKey} may repeat. */
     default PlanNode semiJoin(PlanNode build, String probeKey, String buildKey) {
         return new Join(this, build, probeKey, buildKey, JoinType.SEMI);
@@ -114,6 +157,11 @@ public sealed interface PlanNode {
     /** Keeps this side's rows that have no row in {@code build} with {@code buildKey = probeKey} ({@code NOT EXISTS}). */
     default PlanNode antiJoin(PlanNode build, String probeKey, String buildKey) {
         return new Join(this, build, probeKey, buildKey, JoinType.ANTI);
+    }
+
+    /** Adds column {@code name}, computed from one column of this scan by {@code expr} (such as {@code year(...)}). */
+    default PlanNode derive(String name, Expr expr) {
+        return new Derive(this, name, expr);
     }
 
     default PlanNode limit(int n) {

@@ -142,6 +142,16 @@ public final class Codegen {
             case Expr.Not n -> bool("(!" + cond(n.child()) + ")");
             case Expr.In i -> in(gen(i.value()), i.list());
             case Expr.Like l -> like(gen(l.value()), l.pattern());
+            case Expr.Year y -> {
+                Code d = gen(y.date());
+                if (d.kind() != Kind.DATE) {
+                    throw new IllegalArgumentException("year of a non-date: " + y.date());
+                }
+                long lo = java.time.LocalDate.ofEpochDay(d.lo().longValueExact()).getYear();
+                long hi = java.time.LocalDate.ofEpochDay(d.hi().longValueExact()).getYear();
+                yield new Code(yearOf(d.src(), d.lo().longValueExact(), d.hi().longValueExact()), Kind.NUM, 0, BigInteger.valueOf(lo),
+                        BigInteger.valueOf(hi), null, null, false);
+            }
             case Expr.Case k -> {
                 String cond = cond(k.cond());
                 Code a = num(k.then());
@@ -276,6 +286,24 @@ public final class Codegen {
             case ">=" -> "<=";
             default -> op;
         };
+    }
+
+    /**
+     * The year of the day number {@code days} (days since 1970-01-01), for days in {@code [lo, hi]}: a chain of
+     * comparisons with the first day of each year in the range.
+     */
+    public static String yearOf(String days, long lo, long hi) {
+        int first = java.time.LocalDate.ofEpochDay(lo).getYear();
+        int last = java.time.LocalDate.ofEpochDay(hi).getYear();
+        if (last - first > 400) {
+            throw new UnsupportedOperationException("year() over " + (last - first) + " years");
+        }
+        String e = String.valueOf(first);
+        for (int y = first + 1; y <= last; y++) {
+            long start = java.time.LocalDate.of(y, 1, 1).toEpochDay();
+            e = "(" + days + " >= " + start + " ? " + y + " : " + e + ")";
+        }
+        return e;
     }
 
     /** LIKE on a string column: the codes of the dictionary's matching values. */

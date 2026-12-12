@@ -79,11 +79,11 @@ final class ResidentJoin implements Query {
 
         // Key-indexed arrays of every build.
         Map<JoinPlan.Stage, Map<String, TornadoNativeArray>> stageArrays = new HashMap<>();
+        List<Object> owned = new ArrayList<>();
         for (JoinPlan.Stage s : p.stages) {
-            Map<String, TornadoNativeArray> m = new LinkedHashMap<>();
-            for (Column c : s.outputs()) {
-                m.put(c.name(), c.wire().allocate(s.keys()));
-            }
+            Map<String, TornadoNativeArray> m = s.allocate();
+            owned.addAll(m.values());
+            m.putAll(s.borrowed(batches.get(s.pipe.table)));
             stageArrays.put(s, m);
         }
 
@@ -91,19 +91,13 @@ final class ResidentJoin implements Query {
         TaskGraph g = new TaskGraph(name);
         KernelContext ctx = new KernelContext();
         GridScheduler gs = new GridScheduler();
-        stageArrays.values().forEach(m -> g.transferToDevice(DataTransferMode.FIRST_EXECUTION, m.values().toArray()));
+        if (!owned.isEmpty()) {
+            g.transferToDevice(DataTransferMode.FIRST_EXECUTION, owned.toArray());
+        }
 
         int task = 0;
         for (JoinPlan.Stage s : p.stages) {
-            TornadoNativeArray pres = stageArrays.get(s).get(s.presence.name());
-            String fill = "fill" + task;
-            addFill(g, fill, ctx, pres, s.presence.wire(), s.keys(), s.kernel.absent(), gs, name);
-            String build = "build" + task++;
-            List<Object> args = new ArrayList<>(Arrays.asList(inputArrays(s.pipe, batches.get(s.pipe.table), stageArrays)));
-            stageArrays.get(s).values().forEach(args::add);
-            args.add(params(g, (int) s.pipe.table.rows(), GRID, 0, 0));
-            s.kernel.kernel.addTo(g, build, ctx, args.toArray());
-            grid(gs, name + "." + build, GRID, LOCAL);
+            s.addBuild(g, "build" + task++, ctx, gs, name, inputArrays(s.pipe, batches.get(s.pipe.table), stageArrays), stageArrays.get(s));
         }
         Object[] probeIn = inputArrays(p.probe, batches.get(p.probe.table), stageArrays);
         int rows = Math.toIntExact(p.probe.table.rows());
@@ -140,7 +134,7 @@ final class ResidentJoin implements Query {
             grid(gs, name + ".aggregate", GRID, LOCAL);
 
             int cands = TOP_THREADS * p.top.limit;
-            cand = new IntArray(cands);
+            cand = new IntArray(cands + (p.top.collect ? ResidentJoin.TOP_THREADS : 0));
             vals = new LongArray((long) cands * p.top.values > Integer.MAX_VALUE ? 1 : cands * p.top.values);
             List<Object> targs = new ArrayList<>(Arrays.asList(slots));
             for (int d = 0; d < p.deps.size(); d++) {
@@ -222,6 +216,7 @@ final class ResidentJoin implements Query {
         long t0 = System.nanoTime();
         TornadoExecutionResult r = plan.execute();
         long gpu = System.nanoTime() - t0;
+        p.stages.forEach(JoinPlan.Stage::check);
         Result res;
         if (p.sink == JoinPlan.Sink.DENSE) {
             BigInteger[] totals = new BigInteger[p.denseKernel.slots];

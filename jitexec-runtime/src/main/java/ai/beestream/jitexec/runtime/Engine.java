@@ -12,6 +12,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import ai.beestream.jitexec.expr.Expr;
 import ai.beestream.jitexec.columnar.Batch;
 import ai.beestream.jitexec.columnar.Catalog;
 import ai.beestream.jitexec.columnar.Column;
@@ -93,15 +94,27 @@ public final class Engine implements AutoCloseable {
                 }
             };
         }
-        if (mode == Mode.DEVICE) {
-            return new DeviceJoin(JoinPlan.of(plan, this), this);
-        }
-        if (JoinPlan.hasJoin(plan)) {
+        if (mode == Mode.DEVICE || JoinPlan.hasJoin(plan)) {
             JoinPlan j = JoinPlan.of(plan, this);
-            return switch (mode) {
+            Query q = switch (mode) {
                 case RESIDENT -> new ResidentJoin(j, this);
                 case STREAMED -> new StreamedJoin(j, this);
-                case DEVICE -> throw new IllegalStateException();
+                case DEVICE -> new DeviceJoin(j, this);
+            };
+            Expr having = j.hostHaving();
+            if (having == null) {
+                return q;
+            }
+            return new Query() {
+                @Override
+                public Result execute() {
+                    return ResultOps.filter(q.execute(), having);
+                }
+
+                @Override
+                public Timings timings() {
+                    return q.timings();
+                }
             };
         }
         AggregatePlan p = AggregatePlan.of(plan, this);

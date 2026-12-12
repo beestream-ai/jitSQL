@@ -16,6 +16,11 @@ import ai.beestream.jitexec.kernels.Params;
  * longs, value {@code v} of candidate {@code i} at {@code v * threads * limit + i}; a candidate with no key
  * has key index -1.
  *
+ * <p>A condition on the values ({@code HAVING}) limits the candidates to keys that pass it. In collect mode
+ * (no sort order) every thread keeps its first {@code limit} candidates, and writes at
+ * {@code cand[threads * limit + t]} a 1 if it had more: the host then has every key that passes, unless a
+ * thread overflowed.
+ *
  * <p>Kernel parameters: the slot arrays, the dependent arrays, the candidate key indexes ({@code IntArray}),
  * the candidate values ({@code LongArray}), then the {@code IntArray} parameters ({@code ROWS}: the keys,
  * {@code GRID}: threads).
@@ -27,7 +32,13 @@ public final class TopNKernel {
 
     public final int limit;
     public final int values;
+    /** True if every passing key is kept (no sort order), with per-thread overflow flags after the candidates. */
+    public final boolean collect;
     public final Generated kernel;
+
+    public TopNKernel(long keyLo, int slots, int present, List<Column> deps, List<Long> offsets, List<Order> order, int limit) {
+        this(keyLo, slots, present, deps, offsets, order, limit, null, null, false);
+    }
 
     /**
      * @param keyLo   the key's lowest value (value 0 is {@code index + keyLo})
@@ -36,7 +47,17 @@ public final class TopNKernel {
      * @param deps    dependent columns
      * @param offsets per dependent column, what to add to a key index to index its array
      */
-    public TopNKernel(long keyLo, int slots, int present, List<Column> deps, List<Long> offsets, List<Order> order, int limit) {
+    /**
+     * @param having       condition on the values, or null
+     * @param valueColumns per value number, a column describing it (name, type, range), for {@code having}
+     * @param collect      keep every passing key rather than the best {@code limit}; {@code order} must be empty
+     */
+    public TopNKernel(long keyLo, int slots, int present, List<Column> deps, List<Long> offsets, List<Order> order, int limit, Expr having,
+            List<Column> valueColumns, boolean collect) {
+        if (collect && !order.isEmpty()) {
+            throw new IllegalArgumentException("collect mode has no sort order");
+        }
+        this.collect = collect;
         if (limit < 1 || limit > 1024) {
             throw new UnsupportedOperationException("top-N on the device needs a limit from 1 to 1024, not " + limit);
         }
@@ -104,6 +125,13 @@ public final class TopNKernel {
             out.append("                    vals.set(").append(v == 0 ? "" : v + " * total + ").append("base + j, ").append(value.get(v).apply("c")).append(");\n");
         }
         String exists = "s" + present + ".get(k) != 0L";
+        if (having != null) {
+            List<String> reads = new ArrayList<>();
+            for (int v = 0; v < values; v++) {
+                reads.add(value.get(v).apply("k"));
+            }
+            exists = exists + " && (" + Codegen.withReads(valueColumns, reads).condition(having).src() + ")";
+        }
         String body = "        int t = ctx.globalIdx;\n"
                 + "        int threads = p.get(" + Params.GRID + ");\n"
                 + "        if (t < threads) {\n"
@@ -114,10 +142,12 @@ public final class TopNKernel {
                 + "                cand.set(base + j, -1);\n"
                 + "            }\n"
                 + "            int filled = 0;\n"
+                + "            int seen = 0;\n"
                 + "            int worst = 0;\n"
                 + declW
                 + "            for (int k = t; k < n; k += threads) {\n"
                 + "                if (" + exists + ") {\n"
+                + "                    seen++;\n"
                 + "                    if (filled < " + K + ") {\n"
                 + "                        cand.set(base + filled, k);\n"
                 + "                        filled++;\n"
@@ -136,6 +166,7 @@ public final class TopNKernel {
                 + out
                 + "                }\n"
                 + "            }\n"
+                + (collect ? "            cand.set(total + t, seen > " + K + " ? 1 : 0);\n" : "")
                 + "        }\n";
         this.kernel = new Generated("TopN", "top", types, names, body);
     }

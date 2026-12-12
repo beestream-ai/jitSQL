@@ -14,8 +14,10 @@ import ai.beestream.jitexec.expr.Expr;
 import ai.beestream.jitexec.parquet.ParquetTable;
 
 /**
- * Operators that run on the host over a query's result rows: {@link PlanNode.Select}, {@link PlanNode.Project}
- * and a {@link PlanNode.Join} whose probe side is an aggregate. They are few rows, so plain Java serves.
+ * Operators that run on the host over a query's result rows: {@link PlanNode.Select}, {@link PlanNode.Project},
+ * a {@link PlanNode.Join} whose probe side is an aggregate, and filters, aggregates, sorts and limits of such
+ * rows. They are few rows, so plain Java serves. A filter right above an aggregate of a plan with joins is its
+ * {@code HAVING} condition, which the device plan applies.
  */
 final class ResultOps {
     private ResultOps() {
@@ -23,7 +25,17 @@ final class ResultOps {
 
     /** True if {@code n} is an operator over a result rather than over table rows. */
     static boolean isResultOp(PlanNode n) {
-        return n instanceof PlanNode.Select || n instanceof PlanNode.Project || (n instanceof PlanNode.Join j && producesResult(j.probe()));
+        return switch (n) {
+            case PlanNode.Select s -> true;
+            case PlanNode.Project p -> true;
+            case PlanNode.Join j -> producesResult(j.probe());
+            case PlanNode.Aggregate a -> producesResult(a.input());
+            case PlanNode.Filter f -> producesResult(f.input()) && !(f.input() instanceof PlanNode.Aggregate a && !producesResult(a.input())
+                    && JoinPlan.hasJoin(a.input()));
+            case PlanNode.Sort s -> isResultOp(s.input());
+            case PlanNode.Limit l -> isResultOp(l.input());
+            default -> false;
+        };
     }
 
     /** True if {@code n}'s rows come out of an aggregate. */
@@ -36,6 +48,7 @@ final class ResultOps {
             case PlanNode.Project p -> producesResult(p.input());
             case PlanNode.Join j -> producesResult(j.probe());
             case PlanNode.Filter f -> producesResult(f.input());
+            case PlanNode.Derive d -> producesResult(d.input());
             case PlanNode.Scan s -> false;
         };
     }
@@ -46,6 +59,10 @@ final class ResultOps {
             case PlanNode.Select s -> s.input();
             case PlanNode.Project p -> p.input();
             case PlanNode.Join j -> j.probe();
+            case PlanNode.Aggregate a -> a.input();
+            case PlanNode.Filter f -> f.input();
+            case PlanNode.Sort s -> s.input();
+            case PlanNode.Limit l -> l.input();
             default -> throw new IllegalArgumentException();
         };
     }
@@ -55,8 +72,100 @@ final class ResultOps {
             case PlanNode.Select s -> select(r, s.columns());
             case PlanNode.Project p -> project(r, p.outputs());
             case PlanNode.Join j -> join(r, j, engine);
+            case PlanNode.Aggregate a -> aggregate(r, a.groupBy(), a.aggs());
+            case PlanNode.Filter f -> filter(r, f.predicate());
+            case PlanNode.Sort s -> new Result(r.columns(), AggregatePlan.sortAndLimit(new ArrayList<>(r.rows()), r.columns(), s.by(), -1));
+            case PlanNode.Limit l -> new Result(r.columns(), AggregatePlan.sortAndLimit(new ArrayList<>(r.rows()), r.columns(), List.of(), l.n()));
             default -> throw new IllegalArgumentException();
         };
+    }
+
+    /** The rows for which {@code p} holds. */
+    static Result filter(Result r, Expr p) {
+        List<Object[]> rows = new ArrayList<>();
+        for (Object[] row : r.rows()) {
+            if (test(p, r, row)) {
+                rows.add(row);
+            }
+        }
+        return new Result(r.columns(), rows);
+    }
+
+    private static boolean test(Expr e, Result r, Object[] row) {
+        return switch (e) {
+            case Expr.And a -> test(a.left(), r, row) && test(a.right(), r, row);
+            case Expr.Or o -> test(o.left(), r, row) || test(o.right(), r, row);
+            case Expr.Not n -> !test(n.child(), r, row);
+            case Expr.Like l -> Expr.matches(String.valueOf(eval(l.value(), r, row)), l.pattern());
+            case Expr.Cmp c -> {
+                Object x = eval(c.left(), r, row);
+                Object y = eval(c.right(), r, row);
+                int k = x instanceof String || y instanceof String || x instanceof java.time.LocalDate ? asComparable(x).compareTo(y) : num(x).compareTo(num(y));
+                yield switch (c.op()) {
+                    case "==" -> k == 0;
+                    case "!=" -> k != 0;
+                    case "<" -> k < 0;
+                    case "<=" -> k <= 0;
+                    case ">" -> k > 0;
+                    case ">=" -> k >= 0;
+                    default -> throw new IllegalArgumentException("comparison " + c.op());
+                };
+            }
+            default -> throw new UnsupportedOperationException("in a filter of the result: " + e);
+        };
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Comparable<Object> asComparable(Object o) {
+        return (Comparable<Object>) o;
+    }
+
+    /** Groups the rows by {@code groupBy} (in order of first appearance), with sums, counts and averages. */
+    static Result aggregate(Result r, List<String> groupBy, List<Agg> aggs) {
+        int[] g = groupBy.stream().mapToInt(c -> index(r, c)).toArray();
+        Map<List<Object>, Object[]> groups = new java.util.LinkedHashMap<>();
+        for (Object[] row : r.rows()) {
+            List<Object> key = new ArrayList<>();
+            for (int i : g) {
+                key.add(row[i]);
+            }
+            Object[] acc = groups.computeIfAbsent(key, k -> {
+                Object[] a = new Object[2 * aggs.size()];
+                for (int i = 0; i < aggs.size(); i++) {
+                    a[2 * i] = BigDecimal.ZERO;
+                    a[2 * i + 1] = 0L;
+                }
+                return a;
+            });
+            for (int i = 0; i < aggs.size(); i++) {
+                Agg a = aggs.get(i);
+                if (a.func() != Agg.Func.COUNT) {
+                    acc[2 * i] = ((BigDecimal) acc[2 * i]).add(num(eval(a.arg(), r, row)));
+                }
+                acc[2 * i + 1] = (Long) acc[2 * i + 1] + 1;
+            }
+        }
+        List<Object[]> rows = new ArrayList<>();
+        groups.forEach((key, acc) -> {
+            Object[] o = new Object[groupBy.size() + aggs.size()];
+            for (int i = 0; i < key.size(); i++) {
+                o[i] = key.get(i);
+            }
+            for (int i = 0; i < aggs.size(); i++) {
+                Agg a = aggs.get(i);
+                BigDecimal sum = (BigDecimal) acc[2 * i];
+                long n = (Long) acc[2 * i + 1];
+                o[groupBy.size() + i] = switch (a.func()) {
+                    case COUNT -> n;
+                    case SUM -> sum;
+                    case AVG -> sum.divide(BigDecimal.valueOf(n), MathContext.DECIMAL64).doubleValue();
+                };
+            }
+            rows.add(o);
+        });
+        List<String> cols = new ArrayList<>(groupBy);
+        aggs.forEach(a -> cols.add(a.name()));
+        return new Result(cols, rows);
     }
 
     private static int index(Result r, String c) {

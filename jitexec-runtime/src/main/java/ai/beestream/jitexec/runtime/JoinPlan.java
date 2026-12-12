@@ -4,10 +4,14 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.List;
 import java.util.Set;
 
+import ai.beestream.jitexec.columnar.Batch;
 import ai.beestream.jitexec.columnar.Column;
 import ai.beestream.jitexec.columnar.SqlType;
 import ai.beestream.jitexec.columnar.WireType;
@@ -15,10 +19,17 @@ import ai.beestream.jitexec.expr.AggregateKernel;
 import ai.beestream.jitexec.expr.BuildKernel;
 import ai.beestream.jitexec.expr.Codegen;
 import ai.beestream.jitexec.expr.Expr;
+import ai.beestream.jitexec.expr.HashBuildKernel;
 import ai.beestream.jitexec.expr.Inputs;
 import ai.beestream.jitexec.expr.KeyedAggregateKernel;
 import ai.beestream.jitexec.expr.TopNKernel;
 import ai.beestream.jitexec.parquet.ParquetTable;
+import uk.ac.manchester.tornado.api.GridScheduler;
+import uk.ac.manchester.tornado.api.KernelContext;
+import uk.ac.manchester.tornado.api.TaskGraph;
+import uk.ac.manchester.tornado.api.enums.DataTransferMode;
+import uk.ac.manchester.tornado.api.types.arrays.IntArray;
+import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 
 /**
  * A plan with joins, lowered to pipelines: each join's build side becomes a pipeline that stores its rows in
@@ -45,10 +56,20 @@ final class JoinPlan {
         Expr predicate;
     }
 
-    /** A join's build side. */
+    /**
+     * A join's build side: a key-indexed array build ({@link #kernel}), or for a join on several keys a hash
+     * table of row ids ({@link #hash}), whose payload the probe reads from the build table's own row arrays.
+     */
     static final class Stage {
+        /** Claim and verify rounds of a hash build; a table at most half full needs far fewer. */
+        static final int HASH_ROUNDS = 24;
+
         Pipeline pipe;
         BuildKernel kernel;
+        HashBuildKernel hash;
+        /** Hash stage: the build table's key columns and the payload, read at the row id. */
+        List<Column> hashColumns;
+        private IntArray hashFlags;
         /** The probe side's key column name. */
         String probeKey;
         /** Marks missing keys: a payload column, or a byte column of its own. */
@@ -61,11 +82,88 @@ final class JoinPlan {
 
         /** The arrays this build writes (payload, then its own presence array), by column name. */
         List<Column> outputs() {
+            if (hash != null) {
+                return List.of(presence);
+            }
             List<Column> out = new ArrayList<>(kernel.payload);
             if (ownPresence) {
                 out.add(presence);
             }
             return out;
+        }
+
+        /** Allocates the arrays this build owns, by name: the key-indexed arrays, or the hash table. */
+        Map<String, TornadoNativeArray> allocate() {
+            Map<String, TornadoNativeArray> m = new LinkedHashMap<>();
+            if (hash != null) {
+                m.put(presence.name(), new IntArray(1 << hash.bits));
+            } else {
+                for (Column c : outputs()) {
+                    m.put(c.name(), c.wire().allocate(keys()));
+                }
+            }
+            return m;
+        }
+
+        /** The build table's row arrays a probe of this stage reads in place (a hash stage's keys and payload). */
+        Map<String, TornadoNativeArray> borrowed(Batch buildTable) {
+            Map<String, TornadoNativeArray> m = new LinkedHashMap<>();
+            if (hash != null) {
+                hashColumns.forEach(c -> m.put(c.name(), buildTable.array(c.name())));
+            }
+            return m;
+        }
+
+        /**
+         * Adds this build's tasks to {@code g}: reset and build, or for a hash table reset, claim and verify
+         * rounds, and a count of unplaced rows. {@code inputs} are the build pipeline's arrays and {@code arrays}
+         * this stage's own.
+         */
+        void addBuild(TaskGraph g, String task, KernelContext ctx, GridScheduler gs, String graph, Object[] inputs,
+                Map<String, TornadoNativeArray> arrays) {
+            int rows = (int) pipe.table.rows();
+            if (hash == null) {
+                ResidentJoin.addFill(g, task + "fill", ctx, arrays.get(presence.name()), presence.wire(), keys(), kernel.absent(), gs, graph);
+                List<Object> args = new ArrayList<>(Arrays.asList(inputs));
+                outputs().forEach(c -> args.add(arrays.get(c.name())));
+                args.add(ResidentJoin.params(g, rows, ResidentJoin.GRID, 0, 0));
+                kernel.kernel.addTo(g, task, ctx, args.toArray());
+                ResidentJoin.grid(gs, graph + "." + task, ResidentJoin.GRID, ResidentJoin.LOCAL);
+                return;
+            }
+            IntArray table = (IntArray) arrays.get(presence.name());
+            IntArray pos = new IntArray(rows);
+            hashFlags = new IntArray(2);
+            g.transferToDevice(DataTransferMode.FIRST_EXECUTION, pos, hashFlags);
+            ResidentJoin.addFill(g, task + "t", ctx, table, WireType.I32, 1 << hash.bits, -1, gs, graph);
+            ResidentJoin.addFill(g, task + "p", ctx, pos, WireType.I32, rows, -1, gs, graph);
+            ResidentJoin.addFill(g, task + "f", ctx, hashFlags, WireType.I32, 2, 0, gs, graph);
+            IntArray p = ResidentJoin.params(g, rows, ResidentJoin.GRID, 0, 0);
+            List<Object> args = new ArrayList<>(Arrays.asList(inputs));
+            args.addAll(List.of(table, pos, hashFlags, p));
+            Object[] a = args.toArray();
+            for (int r = 0; r < HASH_ROUNDS; r++) {
+                hash.claim.addTo(g, task + "c" + r, ctx, a);
+                ResidentJoin.grid(gs, graph + "." + task + "c" + r, ResidentJoin.GRID, ResidentJoin.LOCAL);
+                hash.verify.addTo(g, task + "v" + r, ctx, a);
+                ResidentJoin.grid(gs, graph + "." + task + "v" + r, ResidentJoin.GRID, ResidentJoin.LOCAL);
+            }
+            hash.count.addTo(g, task + "n", ctx, a);
+            ResidentJoin.grid(gs, graph + "." + task + "n", ResidentJoin.GRID, ResidentJoin.LOCAL);
+            g.transferToHost(DataTransferMode.EVERY_EXECUTION, hashFlags);
+        }
+
+        /** Throws if the last build found repeated keys for an inner join, or left rows unplaced. */
+        void check() {
+            if (hash == null) {
+                return;
+            }
+            if (hashFlags.get(0) != 0) {
+                throw new IllegalStateException(pipe.table.def().name() + ": the join keys " + hash.keys + " repeat; an inner join needs them unique");
+            }
+            if (hashFlags.get(1) != 0) {
+                throw new IllegalStateException(pipe.table.def().name() + ": " + hashFlags.get(1) + " rows found no hash slot in " + HASH_ROUNDS + " rounds");
+            }
         }
     }
 
@@ -86,6 +184,11 @@ final class JoinPlan {
     // DENSE
     AggregatePlan dense;
     AggregateKernel denseKernel;
+
+    /** Candidates each top-N thread keeps when collecting every group. */
+    static final int COLLECT = 128;
+    /** A condition on the groups ({@code HAVING}): pushed to the top-N pass, or applied on the host for few groups. */
+    final Expr having;
 
     // KEYED
     KeyedAggregateKernel keyed;
@@ -115,9 +218,15 @@ final class JoinPlan {
             lim = l.n();
             n = l.input();
         }
+        Expr hav = null;
+        if (n instanceof PlanNode.Filter f && f.input() instanceof PlanNode.Aggregate) {
+            hav = f.predicate();
+            n = f.input();
+        }
         if (!(n instanceof PlanNode.Aggregate a)) {
             throw new UnsupportedOperationException("a plan with joins must end in an aggregate, not " + n.getClass().getSimpleName());
         }
+        this.having = hav;
         this.limit = lim;
         this.sortBy = sort;
         this.groupBy = a.groupBy();
@@ -138,6 +247,9 @@ final class JoinPlan {
             groups *= c.hi() - c.lo() + 1;
         }
         if (small && groups <= (1 << 20)) {
+            if (having != null && limit >= 0) {
+                throw new UnsupportedOperationException("HAVING with LIMIT over few groups");
+            }
             sink = Sink.DENSE;
             denseKernel = AggregateKernel.generate(new AggregateKernel.Spec(probe.inputs, probe.predicate, keys, sums.sums()));
             dense = new AggregatePlan(probe.table, probe.inputs.columns(), denseKernel, aggs, groupBy, sortBy, sums.slotOf());
@@ -146,6 +258,11 @@ final class JoinPlan {
         }
         sink = Sink.KEYED;
         lowerKeyed(keys);
+    }
+
+    /** The {@code HAVING} condition the host applies to the result (few groups), or null. */
+    Expr hostHaving() {
+        return sink == Sink.DENSE ? having : null;
     }
 
     static JoinPlan of(PlanNode plan, Engine engine) {
@@ -162,6 +279,8 @@ final class JoinPlan {
             case PlanNode.Limit l -> hasJoin(l.input());
             case PlanNode.Select s -> hasJoin(s.input());
             case PlanNode.Project p -> hasJoin(p.input());
+            // Derived columns are computed by the decoders the join executors drive.
+            case PlanNode.Derive d -> true;
         };
     }
 
@@ -177,12 +296,17 @@ final class JoinPlan {
     private Pipeline pipeline(PlanNode node, Set<String> needed) {
         List<Expr> filters = new ArrayList<>();
         List<PlanNode.Join> joins = new ArrayList<>();
+        List<PlanNode.Derive> derives = new ArrayList<>();
         PlanNode n = node;
         while (!(n instanceof PlanNode.Scan)) {
             switch (n) {
                 case PlanNode.Filter f -> {
                     filters.add(f.predicate());
                     n = f.input();
+                }
+                case PlanNode.Derive d -> {
+                    derives.add(d);
+                    n = d.input();
                 }
                 case PlanNode.Join j -> {
                     joins.add(0, j);
@@ -193,6 +317,21 @@ final class JoinPlan {
         }
         Pipeline p = new Pipeline();
         p.table = engine.table(((PlanNode.Scan) n).table());
+        Set<String> derived = new LinkedHashSet<>();
+        for (PlanNode.Derive d : derives) {
+            derived.add(Derived.column(p.table, d.name(), d.expr()).name());
+        }
+        // Tests of wide strings (names, comments) become 0/1 columns computed while decoding.
+        List<Expr> conj = new ArrayList<>();
+        filters.forEach(f -> Derived.flatten(f, conj));
+        filters = new ArrayList<>();
+        for (Expr e : conj) {
+            Expr r = Derived.rewrite(p.table, e);
+            if (r != e) {
+                derived.addAll(Expr.columns(r));
+            }
+            filters.add(r);
+        }
         Expr pred = null;
         for (Expr f : filters) {
             pred = pred == null ? f : Expr.and(pred, f);
@@ -200,11 +339,14 @@ final class JoinPlan {
         p.predicate = pred;
         Set<String> all = new LinkedHashSet<>(needed);
         filters.forEach(f -> all.addAll(Expr.columns(f)));
-        joins.forEach(j -> all.add(j.probeKey()));
+        joins.forEach(j -> all.addAll(j.probeKeys()));
 
         List<Column> rows = new ArrayList<>();
         for (String c : all) {
-            if (p.table.def().has(c)) {
+            if (p.table.def().has(c) || derived.contains(c)) {
+                if (p.table.wideString(c)) {
+                    throw new UnsupportedOperationException(c + " is a wide string column: filter on it, or join it after the aggregate");
+                }
                 rows.add(p.table.column(c));
             }
         }
@@ -222,6 +364,16 @@ final class JoinPlan {
                         payload.add(c);
                     }
                 }
+            }
+            if (j.probeKeys().size() > 1) {
+                Stage s = hashBuild(j.build(), j.buildKeys(), payload, j.type());
+                s.probeKey = String.join(",", j.probeKeys());
+                p.joins.add(s);
+                List<Column> pay = s.hashColumns.stream().filter(c -> payload.contains(c.name())).toList();
+                List<Column> bk = s.hashColumns.stream().filter(c -> j.buildKeys().contains(c.name())).toList();
+                in.hashProbe(j.probeKeys(), s.presence, s.hash.bits, bk, pay, j.type() == PlanNode.JoinType.ANTI);
+                provided.addAll(payload);
+                continue;
             }
             Stage s = build(j.build(), j.buildKey(), payload);
             s.probeKey = j.probeKey();
@@ -260,6 +412,35 @@ final class JoinPlan {
         return s;
     }
 
+    /** A join on several keys: a hash table of the rows of a scan with filters. */
+    private Stage hashBuild(PlanNode node, List<String> keys, Set<String> payload, PlanNode.JoinType type) {
+        Set<String> needed = new LinkedHashSet<>(keys);
+        needed.addAll(payload);
+        Pipeline inner = pipeline(node, needed);
+        if (!inner.joins.isEmpty()) {
+            throw new UnsupportedOperationException("the build side of a join on several keys must be a scan with filters");
+        }
+        for (String k : keys) {
+            Column c = inner.inputs.columns().get(inner.inputs.indexOf(k));
+            if (c.type().kind() != SqlType.Kind.INTEGER) {
+                throw new UnsupportedOperationException("join key " + k + " is not an integer");
+            }
+        }
+        long rows = Math.max(1, inner.table.rows());
+        int bits = Math.max(4, 64 - Long.numberOfLeadingZeros(2 * rows - 1));
+        Stage s = new Stage();
+        s.pipe = inner;
+        s.hash = new HashBuildKernel(inner.inputs, inner.predicate, keys, bits, type == PlanNode.JoinType.INNER);
+        s.presence = new Column(inner.table.def().name(), "$hash_" + String.join("_", keys), SqlType.INTEGER, WireType.I32, 0, rows - 1, null);
+        List<Column> cols = new ArrayList<>();
+        for (String c : needed) {
+            cols.add(inner.inputs.columns().get(inner.inputs.indexOf(c)));
+        }
+        s.hashColumns = cols;
+        stages.add(s);
+        return s;
+    }
+
     /** Column names a subtree can provide. */
     private Set<String> available(PlanNode n) {
         return switch (n) {
@@ -269,6 +450,11 @@ final class JoinPlan {
                 yield out;
             }
             case PlanNode.Filter f -> available(f.input());
+            case PlanNode.Derive d -> {
+                Set<String> out = available(d.input());
+                out.add(d.name());
+                yield out;
+            }
             case PlanNode.Join j -> {
                 Set<String> out = available(j.probe());
                 if (j.type() == PlanNode.JoinType.INNER) {
@@ -281,7 +467,25 @@ final class JoinPlan {
     }
 
     private void lowerKeyed(List<Column> keys) {
-        // One wide integer key; every other group column comes from a join on that key.
+        // Grouping by a join's composite key (and columns of the same build rows): the key is the build row.
+        Column key = null;
+        for (Stage s : probe.joins) {
+            if (s.hash != null && keys.stream().allMatch(c -> s.hashColumns.contains(c)) && keys.stream().map(Column::name).toList().containsAll(s.hash.keys)) {
+                key = inputColumn(s.presence.name());
+                for (Column c : keys) {
+                    deps.add(c);
+                    depStages.add(s);
+                }
+            }
+        }
+        if (key == null) {
+            key = wideKey(keys);
+        }
+        lowerKeyedOn(key);
+    }
+
+    /** One wide integer key; every other group column comes from a join on that key. */
+    private Column wideKey(List<Column> keys) {
         Column key = null;
         for (Column c : keys) {
             if (stageProviding(c.name()) == null) {
@@ -311,9 +515,10 @@ final class JoinPlan {
             deps.add(c);
             depStages.add(s);
         }
-        if (limit < 0 || sortBy.isEmpty()) {
-            throw new UnsupportedOperationException("grouping by the wide key " + key.name() + " needs ORDER BY ... LIMIT");
-        }
+        return key;
+    }
+
+    private void lowerKeyedOn(Column key) {
         AggregatePlan.Sums sums = AggregatePlan.sums(aggs);
         boolean count = aggs.stream().anyMatch(g -> g.func() != Agg.Func.SUM);
         KeyedAggregateKernel k = new KeyedAggregateKernel(probe.inputs, probe.predicate, key.name(), sums.sums(), count);
@@ -335,7 +540,7 @@ final class JoinPlan {
         }
         // Values of the top-N kernel: 0 the key, then the dependent columns, then the slots.
         List<TopNKernel.Order> order = new ArrayList<>();
-        for (String s : sortBy) {
+        for (String s : limit < 0 ? List.<String>of() : sortBy) {
             boolean desc = s.startsWith("-");
             String name = desc ? s.substring(1) : s;
             int v;
@@ -361,9 +566,35 @@ final class JoinPlan {
         }
         List<Long> offsets = new ArrayList<>();
         for (Stage s : depStages) {
-            offsets.add(key.lo() - s.kernel.lo);
+            // A hash stage's columns are the build table's rows, indexed by the row id, the key.
+            offsets.add(s.hash != null ? 0L : key.lo() - s.kernel.lo);
         }
-        top = new TopNKernel(key.lo(), k.slots, k.presenceSlot(), deps, offsets, order, limit);
+        // Without ORDER BY ... LIMIT every key is collected, and the host sorts and limits them.
+        boolean collect = limit < 0 || sortBy.isEmpty();
+        if (collect) {
+            order.clear();
+        }
+        List<Column> valueColumns = new ArrayList<>();
+        valueColumns.add(new Column(key.table(), "$key", SqlType.INTEGER, key.wire(), key.lo(), key.hi(), null));
+        for (Column d : deps) {
+            valueColumns.add(d);
+        }
+        BigInteger bound = k.maxAbs.multiply(BigInteger.valueOf(Math.max(1, probe.table.rows())));
+        long b = bound.min(BigInteger.valueOf(Long.MAX_VALUE / 4)).longValueExact();
+        for (int s = 0; s < k.slots; s++) {
+            String name = "$slot" + s;
+            SqlType t = SqlType.INTEGER;
+            if (!(k.counted && s == 0)) {
+                t = k.sumScales[s - (k.counted ? 1 : 0)] == 0 ? SqlType.INTEGER : SqlType.decimal(k.sumScales[s - (k.counted ? 1 : 0)]);
+            }
+            for (int a = 0; a < aggs.size(); a++) {
+                if (aggSlot[a] == s) {
+                    name = aggs.get(a).name();
+                }
+            }
+            valueColumns.add(new Column(key.table(), name, t, WireType.I64, k.counted && s == 0 ? 0 : -b, b, null));
+        }
+        top = new TopNKernel(key.lo(), k.slots, k.presenceSlot(), deps, offsets, order, collect ? COLLECT : limit, having, valueColumns, collect);
         topOrder = order;
     }
 
@@ -373,7 +604,8 @@ final class JoinPlan {
 
     private Stage stageProviding(String name) {
         for (Stage s : probe.joins) {
-            if (s.kernel.payload.stream().anyMatch(c -> c.name().equals(name))) {
+            List<Column> pay = s.hash != null ? s.hashColumns : s.kernel.payload;
+            if (pay.stream().anyMatch(c -> c.name().equals(name))) {
                 return s;
             }
         }
@@ -390,8 +622,16 @@ final class JoinPlan {
      * The first {@code limit} candidates in sort order, compared on their raw device values (the same order
      * the top-N kernel used), so that only they become result rows.
      */
-    private int[] bestCandidates(int[] cand, long[] vals) {
-        int total = cand.length;
+    private int[] bestCandidates(int[] cand, long[] vals, int total) {
+        if (top.collect) {
+            for (int t = total; t < cand.length; t++) {
+                if (cand[t] != 0) {
+                    throw new IllegalStateException("more than " + COLLECT + " result groups for one of " + (cand.length - total)
+                            + " threads; add ORDER BY ... LIMIT or a HAVING condition");
+                }
+            }
+            return java.util.stream.IntStream.range(0, total).filter(i -> cand[i] >= 0).toArray();
+        }
         int[] best = new int[limit];
         int have = 0;
         for (int i = 0; i < total; i++) {
@@ -421,11 +661,11 @@ final class JoinPlan {
 
     /** The result from the top-N candidates: {@code cand[i]} key indexes, {@code vals} their values. */
     Result finishKeyed(int[] cand, long[] vals) {
-        int total = cand.length;
+        int total = vals.length / top.values;
         List<Object[]> rows = new ArrayList<>();
         Column key = keyed.key;
         int slot0 = 1 + deps.size();
-        for (int i : bestCandidates(cand, vals)) {
+        for (int i : bestCandidates(cand, vals, total)) {
             Object[] row = new Object[groupBy.size() + aggs.size()];
             for (int g = 0; g < groupBy.size(); g++) {
                 String name = groupBy.get(g);

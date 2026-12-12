@@ -20,6 +20,7 @@ import static ai.beestream.jitexec.expr.Expr.str;
 import static ai.beestream.jitexec.expr.Expr.div;
 import static ai.beestream.jitexec.expr.Expr.like;
 import static ai.beestream.jitexec.expr.Expr.when;
+import static ai.beestream.jitexec.expr.Expr.year;
 import static ai.beestream.jitexec.expr.Expr.le;
 import static ai.beestream.jitexec.expr.Expr.lit;
 import static ai.beestream.jitexec.expr.Expr.lt;
@@ -165,6 +166,44 @@ public final class Tpch {
                 .select("c_custkey", "c_name", "revenue", "c_acctbal", "n_name", "c_address", "c_phone", "c_comment");
     }
 
+    /**
+     * Product type profit: profit on parts whose name contains "green", by supplier nation and year. Lines join
+     * their part supply (part and supplier: a join on two keys) for its cost.
+     */
+    public static PlanNode q9() {
+        PlanNode green = PlanNode.scan("part").filter(like(col("p_name"), "%green%"));
+        PlanNode suppliers = PlanNode.scan("supplier").join(PlanNode.scan("nation"), "s_nationkey", "n_nationkey");
+        PlanNode orders = PlanNode.scan("orders").derive("o_year", year(col("o_orderdate")));
+        return PlanNode.scan("lineitem")
+                .semiJoin(green, "l_partkey", "p_partkey")
+                .join(PlanNode.scan("partsupp"), List.of("l_partkey", "l_suppkey"), List.of("ps_partkey", "ps_suppkey"))
+                .join(suppliers, "l_suppkey", "s_suppkey")
+                .join(orders, "l_orderkey", "o_orderkey")
+                .aggregate(List.of("n_name", "o_year"), Agg.sum("sum_profit", sub(revenue(), mul(col("ps_supplycost"), col("l_quantity")))))
+                .orderBy("n_name", "-o_year");
+    }
+
+    /**
+     * Potential part promotion: suppliers in Canada with a part named "forest..." of which they hold more than
+     * half the quantity they shipped in 1994. The lines of those parts sum into their part supply rows (grouped by
+     * its two keys), the condition keeps the rows that qualify, and their suppliers join on the host.
+     */
+    public static PlanNode q20() {
+        PlanNode forest = PlanNode.scan("part").filter(like(col("p_name"), "forest%"));
+        PlanNode suppliers = PlanNode.scan("supplier").join(PlanNode.scan("nation"), "s_nationkey", "n_nationkey");
+        return PlanNode.scan("lineitem")
+                .filter(and(ge(col("l_shipdate"), date("1994-01-01")), lt(col("l_shipdate"), date("1995-01-01"))))
+                .semiJoin(forest, "l_partkey", "p_partkey")
+                .join(PlanNode.scan("partsupp"), List.of("l_partkey", "l_suppkey"), List.of("ps_partkey", "ps_suppkey"))
+                .aggregate(List.of("ps_partkey", "ps_suppkey", "ps_availqty"), Agg.sum("qty", col("l_quantity")))
+                .filter(gt(col("ps_availqty"), mul(dec("0.5"), col("qty"))))
+                .aggregate(List.of("ps_suppkey"))
+                .join(suppliers, "ps_suppkey", "s_suppkey")
+                .filter(eq(col("n_name"), str("CANADA")))
+                .select("s_name", "s_address")
+                .orderBy("s_name");
+    }
+
     /** Promotion effect: the share of a month's revenue from promoted parts, in percent. */
     public static PlanNode q14() {
         return PlanNode.scan("lineitem")
@@ -206,11 +245,13 @@ public final class Tpch {
             case 4 -> q4();
             case 5 -> q5();
             case 6 -> q6();
+            case 9 -> q9();
             case 10 -> q10();
             case 12 -> q12();
             case 14 -> q14();
             case 19 -> q19();
-            default -> throw new IllegalArgumentException("query " + q + " is not a plan yet (1, 3, 4, 5, 6, 10, 12, 14 and 19 are)");
+            case 20 -> q20();
+            default -> throw new IllegalArgumentException("query " + q + " is not a plan yet (1, 3, 4, 5, 6, 9, 10, 12, 14, 19 and 20 are)");
         };
     }
 }

@@ -40,21 +40,30 @@ try (Engine engine = new Engine(Tpch.catalog(), Path.of("/data/tpch-sf100"), Opt
 }
 ```
 
-Supported so far (TPC-H Q1, Q3, Q4, Q5, Q6, Q10, Q12, Q14 and Q19):
+Supported so far (TPC-H Q1, Q3, Q4, Q5, Q6, Q9, Q10, Q12, Q14, Q19 and Q20):
 
 - scans with filters, and inner equi-joins on one integer key whose build side is unique (a primary key).
   A build stores its rows in an array indexed by the key, the array-mode hash table of Velox; builds may
   themselves probe other builds. Filters may compare columns of different joined tables.
 - semi and anti joins (`semiJoin`, `antiJoin`: `EXISTS` and `NOT EXISTS`) on one integer key. Their build
   stores only which keys exist, so its keys may repeat (Q4 keeps the orders that have a late line).
+- inner joins on several integer keys (`join(build, probeKeys, buildKeys)`), such as lineitem with
+  partsupp on part and supplier (Q9, Q20). The build side, a scan with filters, becomes a hash table of its
+  row ids; probes compare the keys and read the payload from the build table's rows.
+- derived columns: `derive(name, year(date))` adds a column computed while decoding. A test of a wide
+  string column (one stored without a dictionary, in a table of more than 65,536 rows, such as part names)
+  is computed the same way, as a 0/1 column, so `p_name LIKE '%green%'` filters part without a dictionary.
 - comparisons, `AND`, `OR`, `NOT`, `IN`, `LIKE` on string columns, `CASE`, and exact `+ - *` on
   integers, dates and decimals.
 - `SUM`, `COUNT`, `AVG`, grouped by string columns or small integer ranges (summed per thread), or by one
   wide integer key plus columns a join on that key brings in (summed atomically per key, then
-  `ORDER BY ... LIMIT` on the device).
+  `ORDER BY ... LIMIT` on the device), or by a multi-key join's keys and other columns of its build rows
+  (summed per build row). A filter right after the aggregate is its `HAVING` condition, applied on the
+  device; without `ORDER BY ... LIMIT` every group that passes is returned.
 - `ORDER BY`, `LIMIT`, and `select` to order the output columns.
-- on the result, on the host: `project` (expressions over the output columns, division included), and a
-  join after the aggregate, which looks up only the result's keys. Wide columns such as names, addresses
+- on the result, on the host: `project` (expressions over the output columns, division included), a
+  join after the aggregate, which looks up only the result's keys, and filters, aggregates (such as a
+  distinct list of keys), sorts and limits of the result rows. Wide columns such as names, addresses
   and comments join a top-N this way (Q10) without ever reaching the GPU.
 
 Each mode runs every plan:
