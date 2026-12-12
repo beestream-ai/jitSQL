@@ -1,6 +1,6 @@
 #!/bin/bash
 # Velox TPC-H baseline, run inside the image it was built in.
-#   run_velox.sh <sf> [build-dir]   env: VX_QUERIES, DRIVERS_LIST (default "64 128"), MIN_ITERS (default 10),
+#   run_velox.sh <sf> [build-dir]   env: VX_QUERIES, DRIVERS_LIST (default "64 128"), MIN_ITERS (default 10), LOGTAG,
 #                                        ENGINE (velox-cpu | velox-cudf), EXTRA_FLAGS, IMAGE, SKIP_RESULTS (skip the answer runs)
 # Timing: Velox's benchmark mode, at least MIN_ITERS iterations per query inside one process (folly time/iter).
 # Results: one --run_query_verbose --include_results run per query, kept for the answer check.
@@ -16,7 +16,7 @@ RX="^q($(echo $VX_QUERIES | tr ' ' '|'))\$"
 run() { docker run --rm "${GPU[@]}" --network none --user "$(id -u):$(id -g)" \
           -v "$VELOX_SRC:/velox:ro" -v "$VX_DATA:/data:ro" "$IMAGE" "/velox/$BIN" --data_path=/data/sf$SF "$@"; }
 for d in ${DRIVERS_LIST:-64 128}; do
-  LOG="$VX_LOG/$ENGINE-sf$SF-d$d-bench.log"
+  LOG="$VX_LOG/$ENGINE-sf$SF-d$d${LOGTAG:-}-bench.log"
   run --num_drivers=$d --bm_regex="$RX" --bm_min_iters=$MIN_ITERS ${EXTRA_FLAGS:-} > "$LOG" 2>&1 || echo "$ENGINE d$d bench FAILED: $LOG"
   grep -E '^q[0-9]+ ' "$LOG" | while read -r q t _; do
     printf '{"engine":"%s","commit":"%s","host":"%s","sf":%s,"query":%s,"drivers":%s,"time_per_iter":"%s","min_iters":%s,"log":"%s","ts":"%s"}\n' \
