@@ -291,7 +291,8 @@ no second code generator. `CpuKernel` rewrites each kernel's source before compi
   selective kernels: Q17's per-part build adds for only 1% of the parts, and merging copies of every part
   would cost more than the atomics it saves. Otherwise each worker sums consecutive adds to the same index
   and makes one atomic add per run, which removes most atomics where keys are clustered, such as
-  `l_orderkey` in `lineitem`; a kernel whose adds seldom repeated an index in its previous run uses plain atomic adds.
+  `l_orderkey` in `lineitem`; a kernel whose adds seldom repeat an index uses plain atomic adds. Until a run has shown which, one worker
+  combines runs to count repeats and the others add atomically.
   `-Djitsql.cpuSums=copies|runs|atomic` forces one way, for comparison.
 
 On a 12-core Apple Silicon laptop at SF1, the row tests cut the kernel time of the 22 TPC-H queries from
