@@ -89,7 +89,7 @@ public final class KeyedAggregateKernel {
                 + gate.close()
                 + "            }\n"
                 + "        }\n";
-        this.kernel = new Generated("Keyed", "aggregate", types, names, body);
+        this.kernel = new Generated("Keyed", "aggregate", types, names, body).withPrefilter(inputs, predicate);
     }
 
     /** The slot whose non-zero value marks a key with rows: the count, or a sum whose every row adds a positive value; -1 if none. */

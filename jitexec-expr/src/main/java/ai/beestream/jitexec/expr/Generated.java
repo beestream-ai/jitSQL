@@ -24,6 +24,7 @@ public final class Generated {
     private final String method;
     private Method add;
     private CpuKernel cpu;
+    private VectorCodegen.Prefilter prefilter;
 
     /** {@code body} is the kernel method's body; its parameters are {@code ctx} then {@code names} of {@code types}. */
     public Generated(String prefix, String method, List<String> types, List<String> names, String body) {
@@ -55,9 +56,18 @@ public final class Generated {
     /** The kernel compiled for the host, on first use. */
     public synchronized CpuKernel cpu() {
         if (cpu == null) {
-            cpu = new CpuKernel(className, source, method);
+            cpu = new CpuKernel(className, source, method, prefilter);
         }
         return cpu;
+    }
+
+    /**
+     * Lets the host kernel test {@code predicate}'s row-local conjuncts over {@code inputs} with vector
+     * instructions before its body. Only for a kernel whose loop over rows does nothing for a row that fails them.
+     */
+    public Generated withPrefilter(Inputs inputs, Expr predicate) {
+        this.prefilter = VectorCodegen.prefilter(inputs, predicate);
+        return this;
     }
 
     static String hash(String s) {

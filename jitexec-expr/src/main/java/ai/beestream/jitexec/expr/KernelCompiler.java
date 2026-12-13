@@ -226,7 +226,9 @@ public final class KernelCompiler {
 
     private static Map<String, byte[]> javac(String className, String source, String classPath, DiagnosticCollector<JavaFileObject> diagnostics) {
         MemoryFileManager files = new MemoryFileManager(standard);
-        List<String> options = List.of("-classpath", classPath, "-proc:none", "-g:none");
+        List<String> options = source.contains("import jdk.incubator.vector")
+                ? List.of("-classpath", classPath, "-proc:none", "-g:none", "--add-modules", "jdk.incubator.vector")
+                : List.of("-classpath", classPath, "-proc:none", "-g:none");
         JavaFileObject unit = new SourceFile(className, source);
         if (!javac.getTask(null, files, diagnostics, options, null, List.of(unit)).call()) {
             return null;

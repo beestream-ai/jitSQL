@@ -59,8 +59,8 @@ public final class MixedKernel {
                 + "                    int k = " + idx + ";\n"
                 + "                    int x = (int) " + inputs.read(value) + ";\n";
         String tail = gate.close() + "            }\n        }\n";
-        this.claim = new Generated("MixedClaim", "claim", types, names, head + "                    rep.set(k, x);\n" + tail);
+        this.claim = new Generated("MixedClaim", "claim", types, names, head + "                    rep.set(k, x);\n" + tail).withPrefilter(inputs, predicate);
         this.mark = new Generated("MixedMark", "mark", types, names, head
-                + "                    if (rep.get(k) != x) {\n                        flag.set(k, (byte) 1);\n                    }\n" + tail);
+                + "                    if (rep.get(k) != x) {\n                        flag.set(k, (byte) 1);\n                    }\n" + tail).withPrefilter(inputs, predicate);
     }
 }

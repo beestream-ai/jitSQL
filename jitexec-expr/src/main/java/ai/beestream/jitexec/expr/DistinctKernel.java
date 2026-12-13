@@ -159,7 +159,7 @@ public final class DistinctKernel {
                 + "                    }\n"
                 + "                    pos.set(row, s);\n"
                 + "                }\n"
-                + gate.close() + tail);
+                + gate.close() + tail).withPrefilter(inputs, predicate);
         this.verify = new Generated("DistinctVerify", "verify", types, names, head + gate.open()
                 + "                int s = pos.get(row);\n"
                 + "                if (s >= 0) {\n"
@@ -168,7 +168,7 @@ public final class DistinctKernel {
                 + "                        pos.set(row, -2);\n"
                 + "                    }\n"
                 + "                }\n"
-                + gate.close() + tail);
+                + gate.close() + tail).withPrefilter(inputs, predicate);
         this.unplaced = new Generated("DistinctLeft", "left", types, names, head
                 + "                if (pos.get(row) >= 0) {\n"
                 + "                    ctx.atomicAdd(flags, 1, 1);\n"
@@ -195,7 +195,7 @@ public final class DistinctKernel {
                     + "                        s = (s + 1) & " + mask + ";\n"
                     + "                    }\n"
                     + "                }\n"
-                    + gate.close() + tail);
+                    + gate.close() + tail).withPrefilter(inputs, predicate);
         } else {
             this.accumulate = null;
         }

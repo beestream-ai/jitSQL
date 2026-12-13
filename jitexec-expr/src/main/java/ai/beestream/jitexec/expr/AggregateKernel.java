@@ -191,7 +191,7 @@ public final class AggregateKernel {
     /** The kernel compiled for the host, on first use; its parameters are the columns, the partials, the parameters. */
     public synchronized CpuKernel cpu() {
         if (cpu == null) {
-            cpu = new CpuKernel(className, source, "partial");
+            cpu = new CpuKernel(className, source, "partial", VectorCodegen.prefilter(spec.inputs(), spec.predicate()));
         }
         return cpu;
     }

@@ -63,8 +63,8 @@ public final class MinKernel {
                 + "                    int x = (int) " + inputs.read(value) + ";\n";
         String tail = gate.close() + "            }\n        }\n";
         this.round = new Generated("MinRound", "round", types, names, head
-                + "                    if (x < rep.get(k)) {\n                        rep.set(k, x);\n                    }\n" + tail);
+                + "                    if (x < rep.get(k)) {\n                        rep.set(k, x);\n                    }\n" + tail).withPrefilter(inputs, predicate);
         this.check = new Generated("MinCheck", "check", types, names, head
-                + "                    if (x < rep.get(k)) {\n                        ctx.atomicAdd(flags, 0, 1);\n                    }\n" + tail);
+                + "                    if (x < rep.get(k)) {\n                        ctx.atomicAdd(flags, 0, 1);\n                    }\n" + tail).withPrefilter(inputs, predicate);
     }
 }

@@ -100,6 +100,6 @@ public final class BuildKernel {
                 + gate.close()
                 + "            }\n"
                 + "        }\n";
-        this.kernel = new Generated("Build", "build", types, names, body);
+        this.kernel = new Generated("Build", "build", types, names, body).withPrefilter(inputs, predicate);
     }
 }

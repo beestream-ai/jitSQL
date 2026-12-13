@@ -258,6 +258,12 @@ each grid-stride loop becomes one contiguous range of rows per thread. Array acc
 memory, and the atomics are real. So every operator the GPU supports also runs on the CPU, with no second
 code generator.
 
+On the CPU, a kernel's row tests also run as vector instructions (the incubating Vector API, so run with
+`--add-modules jdk.incubator.vector`). Each block of rows (16 with 128-bit vectors) is tested at once, and
+the kernel's body then runs only for the rows that pass. This applies where the column statistics estimate
+that at most half the rows pass; `-Djitexec.cpuVector=false` turns it off. Vector code needs more warm-up runs
+than scalar code before it reaches full speed.
+
 ## Embedding jitexec in another engine
 
 jitexec has no SQL parser and no engine adapters yet. It is meant to sit under an engine that already

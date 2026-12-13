@@ -16,6 +16,9 @@ import java.util.regex.Pattern;
  * {@link CpuContext}, and each grid-stride loop ({@code for (i = t; i < n; i += threads)}) a loop over the
  * thread's contiguous range, so a thread streams through its own rows instead of interleaving with the others.
  * {@link #run} calls the kernel once per virtual thread, spreading the virtual threads over a pool's workers.
+ *
+ * <p>With a {@link VectorCodegen.Prefilter}, the loop over a thread's rows goes by blocks: the prefilter tests
+ * the block's rows with vector instructions, and the loop body runs only for the rows that pass.
  */
 public final class CpuKernel {
     private static final Pattern GRID_LOOP = Pattern.compile("for \\(int (\\w+) = \\w+; \\1 < (\\w+); \\1 \\+= threads\\)");
@@ -26,12 +29,19 @@ public final class CpuKernel {
     public final String source;
 
     CpuKernel(String gpuClass, String gpuSource, String method) {
+        this(gpuClass, gpuSource, method, null);
+    }
+
+    CpuKernel(String gpuClass, String gpuSource, String method, VectorCodegen.Prefilter prefilter) {
         String cls = gpuClass + "Cpu";
         String src = ADD.matcher(gpuSource.replace(gpuClass, cls)).replaceAll("\n")
                 .replace("import uk.ac.manchester.tornado.api.KernelContext;\n", "")
                 .replace("import uk.ac.manchester.tornado.api.TaskGraph;\n", "")
                 .replace("KernelContext ctx", "ai.beestream.jitexec.expr.CpuContext ctx");
         src = segments(src, method);
+        if (prefilter != null) {
+            src = prefiltered(src, prefilter);
+        }
         Matcher m = GRID_LOOP.matcher(src);
         src = m.replaceAll(r -> "for (int " + r.group(1) + " = ctx.lo(" + r.group(2) + "), " + r.group(1) + "End = ctx.hi(" + r.group(2) + "); "
                 + r.group(1) + " < " + r.group(1) + "End; " + r.group(1) + "++)");
@@ -52,6 +62,53 @@ public final class CpuKernel {
         } catch (IllegalAccessException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    private static final Pattern ROW_LOOP = Pattern.compile("for \\(int row = \\w+; row < rows; row \\+= threads\\) \\{\n");
+
+    /**
+     * The kernel with its loop over rows split into blocks tested by {@code pre}: the body runs for each row
+     * whose bit is set, and for every row of a last, partial block (it tests them itself). Unchanged when the kernel has no such loop,
+     * or its body could leave the loop early.
+     */
+    static String prefiltered(String src, VectorCodegen.Prefilter pre) {
+        Matcher m = ROW_LOOP.matcher(src);
+        if (!m.find()) {
+            return src;
+        }
+        int start = m.start();
+        int open = m.end() - 2;
+        int depth = 0;
+        int close = -1;
+        for (int i = open; i < src.length(); i++) {
+            char c = src.charAt(i);
+            if (c == '{') {
+                depth++;
+            } else if (c == '}' && --depth == 0) {
+                close = i;
+                break;
+            }
+        }
+        if (close < 0) {
+            return src;
+        }
+        String body = src.substring(open + 1, close);
+        if (body.contains("continue") || body.contains("break") || body.contains("return") || m.find()) {
+            return src;
+        }
+        // One copy of the body: the last, partial block passes all its rows to it.
+        String loop = "for (int row$ = ctx.lo(rows), rowEnd$ = ctx.hi(rows); row$ < rowEnd$; row$ += R$) {\n"
+                + "long bits$ = row$ + R$ <= rowEnd$ ? " + pre.call("row$") + " : -1L >>> (64 - (rowEnd$ - row$));\n"
+                + "while (bits$ != 0L) {\n"
+                + "int row = row$ + Long.numberOfTrailingZeros(bits$);\n"
+                + "bits$ &= bits$ - 1;\n"
+                + body
+                + "}\n}";
+        String out = src.substring(0, start) + loop + src.substring(close + 1);
+        int pkg = out.indexOf(";\n") + 2;
+        out = out.substring(0, pkg) + "\n" + VectorCodegen.IMPORTS + out.substring(pkg);
+        int end = out.lastIndexOf('}');
+        return out.substring(0, end) + VectorCodegen.FIELDS + "\n" + pre.method() + out.substring(end);
     }
 
     private static final Pattern ARRAY_PARAM = Pattern.compile("\\b(ByteArray|ShortArray|IntArray|LongArray) (\\w+)");

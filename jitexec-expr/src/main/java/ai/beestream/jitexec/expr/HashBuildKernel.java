@@ -108,7 +108,7 @@ public final class HashBuildKernel {
                 + "                    pos.set(row, s);\n"
                 + "                }\n"
                 + gate.close() + tail;
-        this.claim = new Generated("HashClaim", "claim", types, names, claimBody);
+        this.claim = new Generated("HashClaim", "claim", types, names, claimBody).withPrefilter(inputs, predicate);
 
         // A row whose id is still in its slot owns it; the others try again from there.
         String verifyBody = head
