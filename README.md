@@ -301,41 +301,40 @@ JIT compiler has compiled it.
 
 TPC-H at SF100, all times in milliseconds, medians of warm runs, each answer checked against DuckDB's. The
 machine has an NVIDIA A100 (80 GB) and a 128-core Arm (Neoverse-N1) host. DuckDB 2.0.1 runs with 128
-threads over the same Parquet files. Velox is commit 0f6ca15e with its own TPC-H benchmark (CPU, and cuDF
-on the A100), and Spark runs on the CPU.
+threads over the same Parquet files. Spark is Apache Spark 4.2.1 on the CPU, in local mode over the same
+files.
 
-| Query | jitexec GPU resident | jitexec GPU from files | jitexec CPU resident | jitexec CPU from files | DuckDB | Velox CPU | Velox cuDF | Spark |
-|---|---|---|---|---|---|---|---|---|
-| Q1 | 15.3 | 593 | 59.5 | 1311 | 454 | 912 | 1530 | 2697 |
-| Q2 | – | – | 294 | 420 | 269 | 2930 | 777 | 4930 |
-| Q3 | 36.0 | 717 | 180 | 1277 | 844 | 1730 | 1570 | 9188 |
-| Q4 | 8.4 | 675 | 62.2 | 650 | 470 | 35370 | 1300 | 4848 |
-| Q5 | 11.7 | 740 | 89.2 | 1279 | 1010 | 1530 | 1840 | 18293 |
-| Q6 | 4.5 | 447 | 45.8 | 965 | 431 | 380 | 1120 | 992 |
-| Q7 | 150 | 830 | 121 | 1546 | 1036 | 1240 | 1930 | 9343 |
-| Q8 | 22.8 | 953 | 212 | 1705 | 1274 | 1490 | 2480 | 15243 |
-| Q9 | 85.7 | 1310 | 679 | 2374 | 2302 | 3000 | 2520 | 27804 |
-| Q10 | 16.8 | 756 | 102 | 1105 | 1074 | 6490 | 2560 | 8464 |
-| Q11 | 296 | 391 | 254 | 423 | 206 | – | – | 5106 |
-| Q12 | 8.7 | 705 | 66.0 | 849 | 538 | 666 | 1580 | 3368 |
-| Q13 | 45.7 | 860 | 384 | 1038 | 1600 | 15750 | 2090 | 6351 |
-| Q14 | 4.4 | 594 | 41.9 | 1053 | 785 | 773 | 1500 | 2122 |
-| Q15 | 62.6 | 565 | 146 | 1119 | 801 | 5220 | 2990 | 3473 |
-| Q16 | 67.0 | 278 | 168 | 308 | 342 | 794 | 769 | 3295 |
-| Q17 | 38.6 | 1154 | 356 | 1144 | 966 | 5670 | 4300 | – |
-| Q18 | 53.4 | 527 | 551 | 1184 | 1557 | 2580 | 3230 | 17245 |
-| Q19 | 6.8 | 1140 | 47.0 | 1295 | 764 | 885 | 2160 | 1873 |
-| Q20 | 171 | 1134 | 457 | 1470 | 895 | – | – | 5210 |
-| Q21 | 57.6 | 1353 | 433 | 1190 | 3191 | 5960 | 4560 | 26456 |
-| Q22 | 8.6 | 179 | 172 | 305 | 368 | 1190 | 900 | 2715 |
+| Query | jitexec GPU resident | jitexec GPU from files | jitexec CPU resident | jitexec CPU from files | DuckDB | Spark |
+|---|---|---|---|---|---|---|
+| Q1 | 15.3 | 593 | 59.5 | 1311 | 454 | 2697 |
+| Q2 | – | – | 294 | 420 | 269 | 4930 |
+| Q3 | 36.0 | 717 | 180 | 1277 | 844 | 9188 |
+| Q4 | 8.4 | 675 | 62.2 | 650 | 470 | 4848 |
+| Q5 | 11.7 | 740 | 89.2 | 1279 | 1010 | 18293 |
+| Q6 | 4.5 | 447 | 45.8 | 965 | 431 | 992 |
+| Q7 | 150 | 830 | 121 | 1546 | 1036 | 9343 |
+| Q8 | 22.8 | 953 | 212 | 1705 | 1274 | 15243 |
+| Q9 | 85.7 | 1310 | 679 | 2374 | 2302 | 27804 |
+| Q10 | 16.8 | 756 | 102 | 1105 | 1074 | 8464 |
+| Q11 | 296 | 391 | 254 | 423 | 206 | 5106 |
+| Q12 | 8.7 | 705 | 66.0 | 849 | 538 | 3368 |
+| Q13 | 45.7 | 860 | 384 | 1038 | 1600 | 6351 |
+| Q14 | 4.4 | 594 | 41.9 | 1053 | 785 | 2122 |
+| Q15 | 62.6 | 565 | 146 | 1119 | 801 | 3473 |
+| Q16 | 67.0 | 278 | 168 | 308 | 342 | 3295 |
+| Q17 | 38.6 | 1154 | 356 | 1144 | 966 | – |
+| Q18 | 53.4 | 527 | 551 | 1184 | 1557 | 17245 |
+| Q19 | 6.8 | 1140 | 47.0 | 1295 | 764 | 1873 |
+| Q20 | 171 | 1134 | 457 | 1470 | 895 | 5210 |
+| Q21 | 57.6 | 1353 | 433 | 1190 | 3191 | 26456 |
+| Q22 | 8.6 | 179 | 172 | 305 | 368 | 2715 |
 
 - **jitexec GPU from files** is the better of `STREAMED` (host decode, overlapped copies) and `DEVICE`
   (libcudf decode on the GPU).
 - **jitexec CPU** columns were measured before the Vector API row tests and the per-worker sums; they
   are the scalar kernels, at 128 threads.
 - Q2 on the GPU at SF100 was refused by an overflow guard at the time of measurement; see the note at the
-  top. Velox's TPC-H benchmark has no Q11 or Q20. Spark's Q17 failed with an executor timeout. Velox cuDF's
-  Q15 printed no matching row at SF100.
+  top. Spark's Q17 failed with an executor timeout.
 
 What the numbers say:
 
@@ -347,8 +346,7 @@ What the numbers say:
 - **On the CPU** with data in memory, the same kernels are 2 to 19 times faster than DuckDB on 20 of the
   22 queries. From files they are as fast as DuckDB at SF10 (3.0 s against 3.1 s for all 22) and 13% slower
   at SF100; the Parquet decoder is the bottleneck there, not the kernels.
-- The other engines are slower than DuckDB here: Velox on the CPU ranges from slightly faster (Q6, Q14) to
-  75 times slower (Q4), Velox on cuDF takes at least 0.8 s per query, and Spark is 2 to 25 times slower.
+- Spark on the CPU is 2 to 25 times slower than DuckDB on the same files.
 
 The raw tables for both scale factors are in `spike/results/all22-summary.md` (baselines) and come from the
 runners in `scripts/` and `spike/scripts/`.
@@ -505,7 +503,7 @@ variables at the top. `--mode` takes `resident`, `streamed`, `device`, `cpu` or 
 - `index.html`, `velox-on-tornadovm.pdf`: the original architecture write-up.
 - `plan/`, `velox-on-tornadovm-plan.pdf`: the implementation plan.
 - `spike/`: the measurement harness that preceded the library.
-  - `results/all22-summary.md`: DuckDB, Velox CPU, Velox cuDF and Spark on all 22 TPC-H queries at SF10 and
+  - `results/all22-summary.md`: DuckDB, Spark and earlier baselines on all 22 TPC-H queries at SF10 and
     SF100.
   - `harness/src/vxspike/`: hand-written TPC-H Q1, Q3, Q6 and Q12 on TornadoVM 8.2.0.
   - `scripts/`: build, run and campaign scripts, including the DuckDB, Velox, Velox cuDF and Spark
