@@ -87,12 +87,15 @@ public final class CpuContext {
 
     /** Adds to {@code a} go to {@code part}, this worker's copy of it, without atomics. */
     public void partial(LongArray a, long[] part) {
-        longParts[register(a, PARTIAL)] = part;
+        // register first: it may grow longParts, which an assignment would read before the call.
+        int s = register(a, PARTIAL);
+        longParts[s] = part;
     }
 
     /** As {@link #partial(LongArray, long[])}, for an int array. */
     public void partial(IntArray a, int[] part) {
-        intParts[register(a, PARTIAL)] = part;
+        int s = register(a, PARTIAL);
+        intParts[s] = part;
     }
 
     /** Adds to {@code a} are summed while they go to one index, and added atomically when it changes. */

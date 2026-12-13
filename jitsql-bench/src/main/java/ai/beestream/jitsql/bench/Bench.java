@@ -13,6 +13,7 @@ import java.util.Map;
 
 import ai.beestream.jitsql.runtime.Engine;
 import ai.beestream.jitsql.runtime.Options;
+import ai.beestream.jitsql.runtime.PlanNode;
 import ai.beestream.jitsql.runtime.Query;
 import ai.beestream.jitsql.runtime.Result;
 
@@ -61,10 +62,12 @@ public final class Bench {
         try (Engine engine = new Engine(tpcds ? Tpcds.catalog() : Tpch.catalog(), Path.of(a.get("data")), o)) {
             // Every query is prepared first, so resident ones share the engine's device columns.
             Query[] qs = new Query[queries.length];
+            PlanNode[] plans = new PlanNode[queries.length];
             double[] prepareMs = new double[queries.length];
             for (int i = 0; i < queries.length; i++) {
                 long p0 = System.nanoTime();
-                qs[i] = engine.prepare(tpcds ? Tpcds.query(queries[i]) : Tpch.query(queries[i]), mode);
+                plans[i] = tpcds ? Tpcds.query(queries[i]) : Tpch.query(queries[i]);
+                qs[i] = engine.prepare(plans[i], mode);
                 prepareMs[i] = (System.nanoTime() - p0) / 1e6;
             }
             var ks = ai.beestream.jitsql.expr.KernelCompiler.stats();
@@ -77,7 +80,7 @@ public final class Bench {
                 for (int run = 0; run < warmup + runs; run++) {
                     Result r = q.execute();
                     Query.Timings t = q.timings();
-                    String ok = check(r, answer);
+                    String ok = check(r, answer, plans[i]);
                     String line = String.format(Locale.ROOT,
                             "{\"engine\":\"jitsql\",\"sf\":%s,\"query\":%d,\"mode\":\"%s\",\"cuda_graph\":%b,\"run\":%d,\"warmup\":%b,\"ms\":%.1f,"
                                     + "\"decode_ms\":%.1f,\"gpu_ms\":%.1f,\"h2d_ms\":%.1f,\"kernel_ms\":%.1f,\"d2h_ms\":%.1f,\"profiled\":%b,"
@@ -99,8 +102,12 @@ public final class Bench {
         System.exit(0);
     }
 
-    /** Compares a result with a CSV answer: same rows in order; numbers within 1e-9 relative, strings exactly. */
-    static String check(Result r, Path csv) throws IOException {
+    /**
+     * Compares a result with a CSV answer: same rows in order; numbers within 1e-9 relative, strings exactly.
+     * Rows that tie on the plan's final sort keys may come in any order, as SQL leaves it open; where a limit
+     * cuts through such a tie, the rows kept from it may differ too, as long as they tie.
+     */
+    static String check(Result r, Path csv, PlanNode plan) throws IOException {
         if (csv == null || !Files.exists(csv)) {
             return "no answer";
         }
@@ -108,38 +115,171 @@ public final class Bench {
         if (lines.size() - 1 != r.rows().size()) {
             return "rows " + r.rows().size() + " vs " + (lines.size() - 1);
         }
+        List<String[]> want = lines.subList(1, lines.size());
+        double[] worst = {0};
         int bad = 0;
-        double worst = 0;
-        for (int i = 0; i < r.rows().size(); i++) {
-            String[] want = lines.get(i + 1);
-            Object[] got = r.rows().get(i);
-            if (want.length != got.length) {
-                return "columns " + got.length + " vs " + want.length;
+        for (int i = 0; i < want.size(); i++) {
+            if (want.get(i).length != r.rows().get(i).length) {
+                return "columns " + r.rows().get(i).length + " vs " + want.get(i).length;
             }
-            for (int k = 0; k < got.length; k++) {
-                // A CSV answer writes NULL as an empty field, the empty string as "".
-                if (got[k] == null || want[k] == null) {
-                    if (got[k] != null || want[k] != null) {
-                        bad++;
-                    }
-                    continue;
-                }
-                if (!(got[k] instanceof Number)) {
-                    if (!String.valueOf(got[k]).equals(want[k])) {
-                        bad++;
-                    }
-                    continue;
-                }
-                double g = got[k] instanceof BigDecimal d ? d.doubleValue() : ((Number) got[k]).doubleValue();
-                double w = Double.parseDouble(want[k]);
-                double rel = Math.abs(g - w) / Math.max(1.0, Math.abs(w));
-                worst = Math.max(worst, rel);
-                if (rel > 1e-9) {
+            bad += differences(r.rows().get(i), want.get(i), worst);
+        }
+        if (bad == 0) {
+            return String.format(Locale.ROOT, "match (max rel %.1e)", worst[0]);
+        }
+        int[] keys = sortKeys(plan, r.columns());
+        if (keys.length > 0 && tiesOnly(r.rows(), want, keys, limited(plan))) {
+            return "match, ties reordered";
+        }
+        return bad + " fields differ" + String.format(Locale.ROOT, " (max rel %.1e)", worst[0]);
+    }
+
+    /** Fields of {@code got} that differ from {@code want}; the largest relative difference of numbers goes to {@code worst[0]}. */
+    private static int differences(Object[] got, String[] want, double[] worst) {
+        int bad = 0;
+        for (int k = 0; k < got.length; k++) {
+            // A CSV answer writes NULL as an empty field, the empty string as "".
+            if (got[k] == null || want[k] == null) {
+                if (got[k] != null || want[k] != null) {
                     bad++;
                 }
+                continue;
+            }
+            if (!(got[k] instanceof Number)) {
+                if (!String.valueOf(got[k]).equals(want[k])) {
+                    bad++;
+                }
+                continue;
+            }
+            double g = got[k] instanceof BigDecimal d ? d.doubleValue() : ((Number) got[k]).doubleValue();
+            double w = Double.parseDouble(want[k]);
+            double rel = Math.abs(g - w) / Math.max(1.0, Math.abs(w));
+            worst[0] = Math.max(worst[0], rel);
+            if (rel > 1e-9) {
+                bad++;
             }
         }
-        return (bad == 0 ? "match" : bad + " fields differ") + String.format(Locale.ROOT, " (max rel %.1e)", worst);
+        return bad;
+    }
+
+    /**
+     * True if {@code got} differs from {@code want} only in the order of rows that tie on {@code keys}: each
+     * run of answer rows with equal keys holds the same rows in {@code got}, in any order. The last run, if a
+     * limit may have cut it, needs only the same keys.
+     */
+    static boolean tiesOnly(List<Object[]> got, List<String[]> want, int[] keys, boolean limited) {
+        double[] ignore = {0};
+        for (int i = 0; i < want.size(); ) {
+            int j = i + 1;
+            while (j < want.size() && sameKeys(want.get(i), want.get(j), keys)) {
+                j++;
+            }
+            boolean cut = limited && j == want.size();
+            boolean[] used = new boolean[j - i];
+            for (int g = i; g < j; g++) {
+                if (differences(keyFields(got.get(g), keys), keyFields(want.get(i), keys), ignore) > 0) {
+                    return false;
+                }
+                if (cut) {
+                    continue;
+                }
+                boolean found = false;
+                for (int w = i; w < j && !found; w++) {
+                    if (!used[w - i] && differences(got.get(g), want.get(w), ignore) == 0) {
+                        used[w - i] = true;
+                        found = true;
+                    }
+                }
+                if (!found) {
+                    return false;
+                }
+            }
+            i = j;
+        }
+        return true;
+    }
+
+    /** Equal keys: strings exactly, numbers within 1e-9 relative (the answer's doubles round differently). */
+    private static boolean sameKeys(String[] a, String[] b, int[] keys) {
+        for (int k : keys) {
+            if (java.util.Objects.equals(a[k], b[k])) {
+                continue;
+            }
+            if (a[k] == null || b[k] == null) {
+                return false;
+            }
+            try {
+                double x = Double.parseDouble(a[k]);
+                double y = Double.parseDouble(b[k]);
+                if (Math.abs(x - y) > 1e-9 * Math.max(1.0, Math.abs(y))) {
+                    return false;
+                }
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Object[] keyFields(Object[] row, int[] keys) {
+        Object[] out = new Object[keys.length];
+        for (int i = 0; i < keys.length; i++) {
+            out[i] = row[keys[i]];
+        }
+        return out;
+    }
+
+    private static String[] keyFields(String[] row, int[] keys) {
+        String[] out = new String[keys.length];
+        for (int i = 0; i < keys.length; i++) {
+            out[i] = row[keys[i]];
+        }
+        return out;
+    }
+
+    /**
+     * The result columns of the plan's final sort keys, as far as they are result columns: ties are judged on
+     * that prefix of the keys, which can only make the tie runs longer.
+     */
+    static int[] sortKeys(PlanNode plan, List<String> columns) {
+        PlanNode n = plan;
+        while (!(n instanceof PlanNode.Sort)) {
+            n = switch (n) {
+                case PlanNode.Limit l -> l.input();
+                case PlanNode.Select s -> s.input();
+                case PlanNode.Project p -> p.input();
+                default -> null;
+            };
+            if (n == null) {
+                return new int[0];
+            }
+        }
+        List<Integer> out = new java.util.ArrayList<>();
+        for (String k : ((PlanNode.Sort) n).by()) {
+            String name = k.startsWith("-") ? k.substring(1) : k;
+            int sp = name.indexOf(' ');
+            int at = columns.indexOf(sp < 0 ? name : name.substring(0, sp));
+            if (at < 0) {
+                break;
+            }
+            out.add(at);
+        }
+        return out.stream().mapToInt(Integer::intValue).toArray();
+    }
+
+    /** True if a limit applies after the plan's final sort. */
+    static boolean limited(PlanNode plan) {
+        for (PlanNode n = plan; n != null; ) {
+            if (n instanceof PlanNode.Limit) {
+                return true;
+            }
+            n = switch (n) {
+                case PlanNode.Select s -> s.input();
+                case PlanNode.Project p -> p.input();
+                default -> null;
+            };
+        }
+        return false;
     }
 
     /** The records of a CSV text: fields split at commas, a quoted field may hold commas, newlines and doubled quotes. */
