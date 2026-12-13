@@ -1,6 +1,6 @@
 ### SF10
 
-| Query | DuckDB | Velox CPU | Velox cuDF | Spark CPU | jitsql | Velox CPU answer | Velox cuDF answer | jitsql vs Spark |
+| Query | DuckDB | Velox CPU | Velox cuDF | Spark CPU | jitSparkSql | Velox CPU answer | Velox cuDF answer | jitSparkSql vs Spark |
 |---|---|---|---|---|---|---|---|---|
 | Q1 | 61 | 134 | 486 | 490 | 913 | ok | ok | DIFFER |
 | Q3 | 117 | 542 | 249 | 1337 | 1263 | ok | ok | match |
@@ -9,7 +9,7 @@
 
 ### SF100
 
-| Query | DuckDB | Velox CPU | Velox cuDF | Spark CPU | jitsql | Velox CPU answer | Velox cuDF answer | jitsql vs Spark |
+| Query | DuckDB | Velox CPU | Velox cuDF | Spark CPU | jitSparkSql | Velox CPU answer | Velox cuDF answer | jitSparkSql vs Spark |
 |---|---|---|---|---|---|---|---|---|
 | Q1 | 456 | 935 | 1590 | 2695 | 3937 | ok | ok | DIFFER |
 | Q3 | 866 | 1760 | 1310 | 9368 | 7838 | ok | ok | match |

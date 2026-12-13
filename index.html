@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Velox-class engine on TornadoVM</title>
-<meta name="claude:search" content="Architecture proposal for a Velox-style columnar query execution engine built on TornadoVM GPU JIT compilation. A layered diagram shows front ends, planner, kernel compiler, runtime, operators, kernel library and hardware, marking which parts exist in jitsql, jitNN, jitllm, jitcast, jitlucene, tornado-gds and tornado-blas. Includes a query pipeline walk-through, a Velox component mapping table, TornadoVM gaps and a phased roadmap.">
+<meta name="claude:search" content="Architecture proposal for a Velox-style columnar query execution engine built on TornadoVM GPU JIT compilation. A layered diagram shows front ends, planner, kernel compiler, runtime, operators, kernel library and hardware, marking which parts exist in jitSparkSql, jitNN, jitllm, jitcast, jitlucene, tornado-gds and tornado-blas. Includes a query pipeline walk-through, a Velox component mapping table, TornadoVM gaps and a phased roadmap.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
@@ -64,7 +64,7 @@ pre,.scroll{overflow-x:auto}
 
 <section class="band"><div class="wrap">
 <h1>A Velox-class execution engine, built on TornadoVM</h1>
-<p class="lede">Velox interprets columnar vectors in C++. The TornadoVM version compiles each pipeline into one fused GPU kernel graph, written in Java, and replays it. About half the floors of this building already exist in jitsql, jitNN, jitllm, jitcast, jitlucene, tornado-gds and tornado-blas. The new floor is the compiler that turns plans into kernels.</p>
+<p class="lede">Velox interprets columnar vectors in C++. The TornadoVM version compiles each pipeline into one fused GPU kernel graph, written in Java, and replays it. About half the floors of this building already exist in jitSparkSql, jitNN, jitllm, jitcast, jitlucene, tornado-gds and tornado-blas. The new floor is the compiler that turns plans into kernels.</p>
 <div class="legend">
 <span><i class="sw have"></i>Exists in a repo today (repo named in italics)</span>
 <span><i class="sw new"></i>To build</span>
@@ -86,8 +86,8 @@ pre,.scroll{overflow-x:auto}
 </div></section>
 
 <section class="band plane"><div class="wrap">
-<h2>What jitsql has already measured</h2>
-<p>jitsql is the Spark plugin that seeds this engine. Its TPC-H SF10 numbers on an A100 (Spark 4.2.1, 128 cores, medians of 3) show where the engine must go.</p>
+<h2>What jitSparkSql has already measured</h2>
+<p>jitSparkSql is the Spark plugin that seeds this engine. Its TPC-H SF10 numbers on an A100 (Spark 4.2.1, 128 cores, medians of 3) show where the engine must go.</p>
 <div class="stats">
 <div><div class="num">4.76×</div><p>Q1 vs Spark CPU: aggregation-heavy, one scan. GPU wins when the work is compute-dense.</p></div>
 <div><div class="num">0.48×</div><p>Q6 vs Spark CPU (426 ms vs 204 ms): a short query. Transfers and launches dominate; device-resident batches and graph replay fix this.</p></div>
@@ -132,13 +132,13 @@ pre,.scroll{overflow-x:auto}
 <section class="band"><div class="wrap">
 <h2>Roadmap</h2>
 <ol>
-<li><b>Extract the core.</b> Split jitsql's columnar, expression, runtime and kernel modules into an engine library with no Spark dependency. jitsql becomes its first front end.</li>
+<li><b>Extract the core.</b> Split jitSparkSql's columnar, expression, runtime and kernel modules into an engine library with no Spark dependency. jitSparkSql becomes its first front end.</li>
 <li><b>Standalone engine.</b> Substrait importer and Java PlanNode API. Device-resident filter and project, pipeline capture and replay, plan cache. Exit: TPC-H through Substrait, correct at SF100.</li>
 <li><b>Operator breadth.</b> Sort, top-N, window, decimal128, timestamps, strings. Spill to host and disk. Exit: Spark's <code>SQLQueryTestSuite</code> pass rate tracked per commit.</li>
 <li><b>Scale out.</b> Columnar exchange over NCCL inside a node and Arrow Flight across nodes. A second front end (Trino worker or Spark Connect server).</li>
 <li><b>AI operators.</b> Register jitllm, jitcast, jitNN, jitlucene and tornado-gds as table functions sharing device memory with the query.</li>
 </ol>
-<p class="note" style="margin-top:20px">Working name for the engine library: jitexec. Measurements quoted are from jitsql's phase 1 results; everything else is proposed design.</p>
+<p class="note" style="margin-top:20px">Working name for the engine library: jitexec. Measurements quoted are from jitSparkSql's phase 1 results; everything else is proposed design.</p>
 </div></section>
 
 <script>
@@ -146,13 +146,13 @@ pre,.scroll{overflow-x:auto}
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const H=(k,t,s,r,u)=>({k,t,s,r,u:u||1});
 const bands=[
- {l:'Front ends: user code unchanged',a:'SQL, DataFrames, procedures',i:[H('have','Spark SQL','plugin, 2 settings','jitsql'),H('new','Trino / Presto','native worker'),H('new','Flink','table runtime'),H('have','Lucene','vector index codec','jitlucene'),H('have','Neo4j GDS','procedures','tornado-gds'),H('have','Java apps','Spring, LangChain4j','jitllm')]},
- {l:'Plan intake',a:'PlanNode tree',i:[H('new','Substrait','plan importer'),H('new','PlanNode API','Java builder'),H('new','Spark Connect','standalone server'),H('have','Catalyst bridge','ColumnarRule','jitsql-plugin')]},
- {l:'Planner',a:'fused pipelines + placement',i:[H('new','Device placement','GPU, CPU or split'),H('have','Pipeline fusion','filter, project, agg','jitsql'),H('new','Cost model','transfer + launch aware'),H('have','Proof or fallback','bounds, nulls, ANSI','jitsql-expr')]},
- {l:'Compilers',a:'kernel source per pipeline',i:[H('core','Plan-to-kernel compiler','typed IR to one fused KernelContext kernel','grows from jitsql-expr',2),H('new','Function registry','Spark + Presto rules'),H('have','AI operators','llm, forecast, knn','jitllm, jitcast, jitNN'),H('have','CPU twin','Vector API kernels','jitNN CPU backend')]},
- {l:'Runtime: task, driver, pipeline',a:'device-resident batches',i:[H('have','Pipeline capture','one TaskGraph each','jitNN engine'),H('have','Plan cache','keyed by shape','jitcast PlanCache'),H('have','Graph replay','CUDA graphs, async','jitllm'),H('have','Batch coalescing','small to device batch','jitsql runtime'),H('have','Admission','GPU semaphore','jitsql runtime')]},
- {l:'Operators',a:'kernel calls',i:[H('new','Scan + decode','Parquet on device'),H('have','Filter / project','compaction','jitsql (partial)'),H('have','Hash aggregate','partials + atomics','jitsql'),H('have','Hash join','columnar build/probe','jitsql'),H('new','Sort / top-N','radix sort'),H('new','Window','segmented scans')]},
- {l:'Kernel library: KernelContext and Tile API only',a:'tasks in a TaskGraph',i:[H('have','Primitives','scan, compact, sort','jitsql-kernels'),H('have','Hashing','build, probe, partition','jitsql-kernels'),H('have','GEMM','FP16, TF32, FP32','tornado-blas'),H('have','Matrix fragments','tensor cores, WMMA','TornadoVM-amd'),H('have','Vendor tasks','cuVS, cuBLAS, cuDNN','jitlucene, jitNN')]},
+ {l:'Front ends: user code unchanged',a:'SQL, DataFrames, procedures',i:[H('have','Spark SQL','plugin, 2 settings','jitSparkSql'),H('new','Trino / Presto','native worker'),H('new','Flink','table runtime'),H('have','Lucene','vector index codec','jitlucene'),H('have','Neo4j GDS','procedures','tornado-gds'),H('have','Java apps','Spring, LangChain4j','jitllm')]},
+ {l:'Plan intake',a:'PlanNode tree',i:[H('new','Substrait','plan importer'),H('new','PlanNode API','Java builder'),H('new','Spark Connect','standalone server'),H('have','Catalyst bridge','ColumnarRule','jitSparkSql-plugin')]},
+ {l:'Planner',a:'fused pipelines + placement',i:[H('new','Device placement','GPU, CPU or split'),H('have','Pipeline fusion','filter, project, agg','jitSparkSql'),H('new','Cost model','transfer + launch aware'),H('have','Proof or fallback','bounds, nulls, ANSI','jitsparksql-expr')]},
+ {l:'Compilers',a:'kernel source per pipeline',i:[H('core','Plan-to-kernel compiler','typed IR to one fused KernelContext kernel','grows from jitsparksql-expr',2),H('new','Function registry','Spark + Presto rules'),H('have','AI operators','llm, forecast, knn','jitllm, jitcast, jitNN'),H('have','CPU twin','Vector API kernels','jitNN CPU backend')]},
+ {l:'Runtime: task, driver, pipeline',a:'device-resident batches',i:[H('have','Pipeline capture','one TaskGraph each','jitNN engine'),H('have','Plan cache','keyed by shape','jitcast PlanCache'),H('have','Graph replay','CUDA graphs, async','jitllm'),H('have','Batch coalescing','small to device batch','jitSparkSql runtime'),H('have','Admission','GPU semaphore','jitSparkSql runtime')]},
+ {l:'Operators',a:'kernel calls',i:[H('new','Scan + decode','Parquet on device'),H('have','Filter / project','compaction','jitSparkSql (partial)'),H('have','Hash aggregate','partials + atomics','jitSparkSql'),H('have','Hash join','columnar build/probe','jitSparkSql'),H('new','Sort / top-N','radix sort'),H('new','Window','segmented scans')]},
+ {l:'Kernel library: KernelContext and Tile API only',a:'tasks in a TaskGraph',i:[H('have','Primitives','scan, compact, sort','jitsparksql-kernels'),H('have','Hashing','build, probe, partition','jitsparksql-kernels'),H('have','GEMM','FP16, TF32, FP32','tornado-blas'),H('have','Matrix fragments','tensor cores, WMMA','TornadoVM-amd'),H('have','Vendor tasks','cuVS, cuBLAS, cuDNN','jitlucene, jitNN')]},
  {l:'TornadoVM',a:'JIT to native code',i:[H('have','TaskGraph','ExecutionPlan','8.2.0'),H('have','KernelContext','Tile, GridScheduler','8.2.0'),H('have','JIT compiler','Graal, TC','8.2.0'),H('have','Device buffers','shared across plans','8.2.0'),H('have','Multi-device','NCCL, async','jitllm, jitNN'),H('have','Backends','PTX, OpenCL, Metal, HIP','8.2.0')]},
  {l:'Hardware',a:'',i:[H('hw','NVIDIA','A100, RTX, A6000'),H('hw','AMD','R9700 (RDNA4)'),H('hw','Apple','M-series, Metal'),H('hw','Intel','OpenCL, SPIR-V'),H('hw','CPU','Java Vector API')]}
 ];
@@ -174,9 +174,9 @@ bands.forEach((bd,j)=>{
  if(bd.a){const y1=y+BH,y2=y1+G;o+=`<line class="ar" x1="440" y1="${y1}" x2="440" y2="${y2-1}" marker-end="url(#ah)"/><text class="al" x="452" y="${y1+17}">${esc(bd.a)}</text>`}
 });
 const side=[
- {y:2*(BH+G),h:190,t:'Columnar vectors',ls:['TornadoVM native arrays, off-heap','Arrow C Data import, zero copy','flat, dictionary, constant','validity bitmaps','strings as offsets + bytes'],r:'jitsql-columnar'},
+ {y:2*(BH+G),h:190,t:'Columnar vectors',ls:['TornadoVM native arrays, off-heap','Arrow C Data import, zero copy','flat, dictionary, constant','validity bitmaps','strings as offsets + bytes'],r:'jitsparksql-columnar'},
  {y:2*(BH+G)+206,h:170,t:'Memory',ls:['device budget per query','buffers shared across plans','host and disk spill','arbitration between queries'],r:'TornadoVM 8.2.0, jitcast'},
- {y:2*(BH+G)+392,h:6*(BH+G)+BH-(2*(BH+G)+392),t:'Exchange',ls:['columnar shuffle','NCCL inside a node','Arrow Flight across nodes'],r:'jitsql, jitNN, jitllm'}
+ {y:2*(BH+G)+392,h:6*(BH+G)+BH-(2*(BH+G)+392),t:'Exchange',ls:['columnar shuffle','NCCL inside a node','Arrow Flight across nodes'],r:'jitSparkSql, jitNN, jitllm'}
 ];
 const sy=2*(BH+G)-28,sh=6*(BH+G)+BH-sy;
 o+=`<rect class="bd" x="904" y="${sy}" width="296" height="${sh+8}"/><text class="bl" x="916" y="${sy+18}">Shared by every middle layer</text>`;
@@ -207,17 +207,17 @@ f+='<text class="al" x="628" y="240" text-anchor="middle">bounds proven per batc
 document.getElementById('flow').innerHTML=f;
 
 const rows=[
- ['Vectors (flat, dictionary, constant, lazy)','Columnar batches on TornadoVM native arrays; Arrow C Data import','jitsql-columnar','part'],
- ['Type system','Spark and Presto types; decimal64 now, decimal128 next','jitsql','part'],
- ['Expression evaluation (vectorized, CSE, peeling)','Compiled: typed IR to fused Java kernel source, JIT per backend','jitsql-expr','part'],
+ ['Vectors (flat, dictionary, constant, lazy)','Columnar batches on TornadoVM native arrays; Arrow C Data import','jitsparksql-columnar','part'],
+ ['Type system','Spark and Presto types; decimal64 now, decimal128 next','jitSparkSql','part'],
+ ['Expression evaluation (vectorized, CSE, peeling)','Compiled: typed IR to fused Java kernel source, JIT per backend','jitsparksql-expr','part'],
  ['Function packages (Presto, Spark)','Function registry with per-dialect semantics, golden-tested','new','new'],
- ['Operators','Hash aggregate and join on GPU; scan, sort, window to build','jitsql','part'],
+ ['Operators','Hash aggregate and join on GPU; scan, sort, window to build','jitSparkSql','part'],
  ['Task, Driver, Pipeline','Pipeline captured as one TaskGraph, cached by shape, replayed','jitNN engine, jitcast PlanCache, jitllm','have'],
- ['Memory pools, arbitration, spill','Device budget, admission, cross-plan buffers, host and disk spill','TornadoVM 8.2.0, jitsql runtime','part'],
- ['Connectors and file formats','Parquet and ORC decoded on the device, DataSource V2','jitsql-io (planned)','new'],
- ['Exchange','Columnar shuffle; NCCL in a node; Arrow Flight between nodes','jitsql-shuffle, jitNN collectives, jitllm','part'],
+ ['Memory pools, arbitration, spill','Device budget, admission, cross-plan buffers, host and disk spill','TornadoVM 8.2.0, jitSparkSql runtime','part'],
+ ['Connectors and file formats','Parquet and ORC decoded on the device, DataSource V2','jitsparksql-io (planned)','new'],
+ ['Exchange','Columnar shuffle; NCCL in a node; Arrow Flight between nodes','jitsparksql-shuffle, jitNN collectives, jitllm','part'],
  ['Substrait','Substrait importer to PlanNode','new','new'],
- ['Prestissimo, Gluten','Spark plugin today; Trino worker or Spark Connect next','jitsql','part'],
+ ['Prestissimo, Gluten','Spark plugin today; Trino worker or Spark Connect next','jitSparkSql','part'],
  ['None in Velox','AI operators: LLM, forecasting, embeddings, kNN, graph, GEMM','jitllm, jitcast, jitNN, jitlucene, tornado-gds, tornado-blas','have']
 ];
 const nm={have:'exists',part:'partial',new:'to build'};

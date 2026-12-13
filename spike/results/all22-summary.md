@@ -1,14 +1,14 @@
 # Baselines on all 22 TPC-H queries
 
-caprica: NVIDIA A100, 128-core Arm host. Times in ms. DuckDB: median of warm runs. Velox: time per iteration, best driver count. Spark CPU and jitsql: medians from jitsql's runner.
+caprica: NVIDIA A100, 128-core Arm host. Times in ms. DuckDB: median of warm runs. Velox: time per iteration, best driver count. Spark CPU and jitSparkSql: medians from jitSparkSql's runner.
 
 - Velox's TPC-H benchmark has no Q11 or Q20.
 - Spark Q17 at SF100 failed: executor heartbeat timeout (`RpcTimeoutException`).
-- The last column compares jitsql's answers with Spark's; it says nothing about Velox or DuckDB.
+- The last column compares jitSparkSql's answers with Spark's; it says nothing about Velox or DuckDB.
 
 ### SF10
 
-| Query | DuckDB | Velox CPU | Velox cuDF | Spark CPU | jitsql | Velox CPU answer | Velox cuDF answer | jitsql vs Spark |
+| Query | DuckDB | Velox CPU | Velox cuDF | Spark CPU | jitSparkSql | Velox CPU answer | Velox cuDF answer | jitSparkSql vs Spark |
 |---|---|---|---|---|---|---|---|---|
 | Q1 | 63 | 132 | 462 | 515 | 1032 | ok | ok | DIFFER |
 | Q2 | 62 | 322 | 396 | 844 | 703 | ok | ok | match |
@@ -35,7 +35,7 @@ caprica: NVIDIA A100, 128-core Arm host. Times in ms. DuckDB: median of warm run
 
 ### SF100
 
-| Query | DuckDB | Velox CPU | Velox cuDF | Spark CPU | jitsql | Velox CPU answer | Velox cuDF answer | jitsql vs Spark |
+| Query | DuckDB | Velox CPU | Velox cuDF | Spark CPU | jitSparkSql | Velox CPU answer | Velox cuDF answer | jitSparkSql vs Spark |
 |---|---|---|---|---|---|---|---|---|
 | Q1 | 454 | 912 | 1530 | 2697 | 3953 | ok | ok | DIFFER |
 | Q2 | 269 | 2930 | 777 | 4930 | 5586 | ok | ok | match |

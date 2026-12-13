@@ -73,13 +73,13 @@ td:first-child{font-weight:500}
 
 <section class="band plane"><div class="wrap">
 <h2>Spike: four weeks, four queries, three engines</h2>
-<p>A standalone Java harness with no Spark, so it is compared like for like with Velox's own TPC-H benchmark binary. It reuses jitsql's kernels and expression code; nothing is extracted into a library yet.</p>
+<p>A standalone Java harness with no Spark, so it is compared like for like with Velox's own TPC-H benchmark binary. It reuses jitSparkSql's kernels and expression code; nothing is extracted into a library yet.</p>
 <div class="cols">
 <div>
 <h3>Queries, chosen for what each tests</h3>
 <table class="stack"><thead><tr><th>Query</th><th>Tests</th></tr></thead><tbody>
-<tr><td>Q1</td><td>Decimal aggregation over one scan. jitsql's best case (4.76× vs Spark).</td></tr>
-<tr><td>Q6</td><td>Selective scan with one sum. jitsql's worst case (0.48×): transfer-bound.</td></tr>
+<tr><td>Q1</td><td>Decimal aggregation over one scan. jitSparkSql's best case (4.76× vs Spark).</td></tr>
+<tr><td>Q6</td><td>Selective scan with one sum. jitSparkSql's worst case (0.48×): transfer-bound.</td></tr>
 <tr><td>Q3</td><td>Two joins, aggregate, top-10. The first real join on the device.</td></tr>
 <tr><td>Q12</td><td>Join plus <code>case when</code> and a string <code>in</code> on dictionary ids.</td></tr>
 </tbody></table>
@@ -90,7 +90,7 @@ td:first-child{font-weight:500}
 <tr><td>Velox CPU</td><td>Primary baseline: its <code>velox_tpch_benchmark</code>, all physical cores, hot cache.</td></tr>
 <tr><td>Velox + cuDF</td><td>The GPU competitor: Velox's experimental cuDF backend, where it builds.</td></tr>
 <tr><td>DuckDB</td><td>Answer checker and a second, well-known CPU number.</td></tr>
-<tr><td>jitsql (Spark)</td><td>Context only: shows what dropping Spark buys.</td></tr>
+<tr><td>jitSparkSql (Spark)</td><td>Context only: shows what dropping Spark buys.</td></tr>
 </tbody></table>
 </div>
 </div>
@@ -99,9 +99,9 @@ td:first-child{font-weight:500}
 <div class="scroll"><table class="stack">
 <thead><tr><th>Week</th><th>Work</th><th>Done when</th></tr></thead>
 <tbody>
-<tr><td>1</td><td>Generate TPC-H SF10 and SF100 Parquet once for all engines. Build Velox (release, pinned commit) on caprica and cyclone; build the cuDF backend where it builds. Run Velox, DuckDB and jitsql on the four queries. Write the result schema and run script.</td><td>A baseline table with every number below except ours, results cross-checked.</td></tr>
-<tr><td>2</td><td>Harness: Parquet into TornadoVM native arrays, a hand-built plan per query, jitsql's generated filter, project and aggregate kernels. Q1 and Q6 end to end. Pinned host staging, if TornadoVM allows it; else recorded as a gap.</td><td>Q1 and Q6 correct at SF10, with a time breakdown.</td></tr>
-<tr><td>3</td><td>Q3 and Q12: device hash build and probe from jitsql's columnar join kernels, top-N on the host. Device-resident mode: tables uploaded once, each query captured as one TaskGraph and replayed under CUDA graphs.</td><td>All four correct at SF10 and SF100, both modes.</td></tr>
+<tr><td>1</td><td>Generate TPC-H SF10 and SF100 Parquet once for all engines. Build Velox (release, pinned commit) on caprica and cyclone; build the cuDF backend where it builds. Run Velox, DuckDB and jitSparkSql on the four queries. Write the result schema and run script.</td><td>A baseline table with every number below except ours, results cross-checked.</td></tr>
+<tr><td>2</td><td>Harness: Parquet into TornadoVM native arrays, a hand-built plan per query, jitSparkSql's generated filter, project and aggregate kernels. Q1 and Q6 end to end. Pinned host staging, if TornadoVM allows it; else recorded as a gap.</td><td>Q1 and Q6 correct at SF10, with a time breakdown.</td></tr>
+<tr><td>3</td><td>Q3 and Q12: device hash build and probe from jitSparkSql's columnar join kernels, top-N on the host. Device-resident mode: tables uploaded once, each query captured as one TaskGraph and replayed under CUDA graphs.</td><td>All four correct at SF10 and SF100, both modes.</td></tr>
 <tr><td>4</td><td>Measurement campaign on the A100 (primary) and 5070 Ti, then one Nsight Systems trace per query. Report with the gate decision.</td><td>Report published; go, pivot or stop decided.</td></tr>
 </tbody></table></div>
 </div></section>
@@ -116,13 +116,13 @@ td:first-child{font-weight:500}
 <li><b>Runs.</b> One warm-up, then 9 runs; median and fastest. Engines interleaved per round, so drift hits all of them.</li>
 <li><b>Machine.</b> One experiment per machine, GPU idle-checked before every run. caprica's CPU baselines varied up to 2.5× on a busy host, so CPU runs need the machine to themselves.</li>
 <li><b>Correctness.</b> Every result diffed against DuckDB; decimals exact, doubles to 1e-9 relative.</li>
-<li><b>Provenance.</b> Commits of Velox, TornadoVM, jitsql; driver, CUDA, JDK; written next to every number.</li>
+<li><b>Provenance.</b> Commits of Velox, TornadoVM, jitSparkSql; driver, CUDA, JDK; written next to every number.</li>
 </ul>
 </div>
 <div>
 <h2>Machines</h2>
 <table class="stack"><thead><tr><th>Host</th><th>Use</th></tr></thead><tbody>
-<tr><td>caprica</td><td>Primary. A100 80 GB PCIe, aarch64, 128 cores. Where jitsql's numbers come from; SF100 fits on the device.</td></tr>
+<tr><td>caprica</td><td>Primary. A100 80 GB PCIe, aarch64, 128 cores. Where jitSparkSql's numbers come from; SF100 fits on the device.</td></tr>
 <tr><td>cyclone</td><td>RTX 5070 Ti, i9-13900K, x86. SF10 only on the device. Fallback host for Velox + cuDF if it does not build on aarch64.</td></tr>
 <tr><td>Mac M4 Pro</td><td>Metal portability check, Q1 and Q6 only. Not timed against Velox.</td></tr>
 </tbody></table>
@@ -158,7 +158,7 @@ td:first-child{font-weight:500}
 <h2>TornadoVM upstream track</h2>
 <p>Runs beside the engine from week 3. Each item lands as its own TornadoVM pull request, with a test.</p>
 <ul>
-<li><b>Pinned host arrays.</b> jitsql's spike found staging copies 4 to 5× slower on some runs from pageable memory. Needed by phase 2.</li>
+<li><b>Pinned host arrays.</b> jitSparkSql's spike found staging copies 4 to 5× slower on some runs from pageable memory. Needed by phase 2.</li>
 <li><b>Device-side sizes between tasks.</b> Filter and join output counts passed on the device, no host round trip. Needed by phase 2.</li>
 <li><b>Stream per execution plan.</b> Concurrent pipelines overlap upload and compute. Phase 2.</li>
 <li><b>Strings.</b> Offsets plus bytes, with compare, <code>like</code> and substring kernels on every backend. Phase 3.</li>
@@ -180,7 +180,7 @@ td:first-child{font-weight:500}
 </div></section>
 
 <section class="band"><div class="wrap">
-<p class="note">Thresholds, weeks and the engine name (jitexec, a working name) are proposals. jitsql figures are from its phase 0 and phase 1 reports (TPC-H SF10, A100).</p>
+<p class="note">Thresholds, weeks and the engine name (jitexec, a working name) are proposals. jitSparkSql figures are from its phase 0 and phase 1 reports (TPC-H SF10, A100).</p>
 </div></section>
 
 <script>
@@ -189,7 +189,7 @@ const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'
 const W=48;
 const rows=[
  {n:'Spike',d:'Velox comparison',s:1,e:4,c:'sp',t:'Q1, Q3, Q6, Q12 vs Velox'},
- {n:'1. Core library',d:'extract from jitsql',s:5,e:10,t:'columnar, expr, runtime, kernels'},
+ {n:'1. Core library',d:'extract from jitSparkSql',s:5,e:10,t:'columnar, expr, runtime, kernels'},
  {n:'2. Device pipelines',d:'performance base',s:9,e:16,t:'resident data, replay, decode'},
  {n:'3. Operator breadth',d:'TPC-H 22/22',s:17,e:28,t:'joins, sort, window, strings, spill'},
  {n:'4. Scale out',d:'front ends',s:29,e:38,t:'NCCL, Flight, Spark Connect'},
@@ -204,10 +204,10 @@ document.getElementById('tl').innerHTML=rows.map(r=>{
 document.getElementById('ticks').innerHTML=[1,5,13,25,37,48].map(w=>w===48?`<span style="right:0;transform:none">wk 48</span>`:`<span style="left:${pct(w)}%">wk ${w}</span>`).join('');
 
 const ph=[
- {t:'1. Core library',w:'Weeks 5 to 10',g:['Split jitsql into jitexec-columnar, -expr, -runtime and -kernels, with no Spark dependency; jitsql depends on them.','Java PlanNode API; the spike harness rewritten on it.','Recorded performance run per merge on the four spike queries, as jitllm records its runs.'],x:'Exit: spike numbers reproduced on the library, jitsql tests pass.'},
+ {t:'1. Core library',w:'Weeks 5 to 10',g:['Split jitSparkSql into jitexec-columnar, -expr, -runtime and -kernels, with no Spark dependency; jitSparkSql depends on them.','Java PlanNode API; the spike harness rewritten on it.','Recorded performance run per merge on the four spike queries, as jitllm records its runs.'],x:'Exit: spike numbers reproduced on the library, jitSparkSql tests pass.'},
  {t:'2. Device-resident pipelines',w:'Weeks 9 to 16',g:['Operators pass device columns; a scan uploads once per query.','Pipeline capture into one TaskGraph, plan cache keyed by shape, CUDA graph replay.','Device Parquet decode: fixed width, dictionary, RLE.','Pinned staging and one stream per pipeline, from the upstream track.'],x:'Exit: all four spike queries at least at Velox CPU parity end to end at SF100.'},
  {t:'3. Operator breadth',w:'Weeks 17 to 28',g:['Joins of every type, sort, top-N, window, decimal128, timestamps, strings.','Spill to host and disk; per-query device budget and admission.','Substrait importer; Spark and Presto function registries.'],x:'Exit: TPC-H 22 of 22 correct at SF100; full table vs Velox CPU and Velox + cuDF.'},
- {t:'4. Scale out and front ends',w:'Weeks 29 to 38',g:['Columnar exchange: NCCL inside a node, Arrow Flight across nodes.','Spark Connect server; jitsql moves onto the engine.','Multi-GPU TPC-H on s3 (4× A6000), in one exclusive 6-hour booking per campaign.'],x:'Exit: TPC-H SF1000 across 4 GPUs, compared with Velox on the same host.'},
+ {t:'4. Scale out and front ends',w:'Weeks 29 to 38',g:['Columnar exchange: NCCL inside a node, Arrow Flight across nodes.','Spark Connect server; jitSparkSql moves onto the engine.','Multi-GPU TPC-H on s3 (4× A6000), in one exclusive 6-hour booking per campaign.'],x:'Exit: TPC-H SF1000 across 4 GPUs, compared with Velox on the same host.'},
  {t:'5. AI operators and TPC-DS',w:'Weeks 39 to 48',g:['jitllm, jitcast, jitNN, jitlucene and tornado-gds as table functions sharing device memory with the query.','TPC-DS subset driven by measured operator gaps.'],x:'Exit: one end-to-end demo query mixing SQL with LLM or forecast operators; TPC-DS coverage report.'},
  {t:'6. Portability',w:'After week 48',g:['AMD R9700 (HIP) and Apple Metal performance runs of the spike queries.','Matrix fragments for GEMM-backed operators on AMD and Apple.'],x:'Exit: spike queries within 2× of CUDA per unit of memory bandwidth.'}
 ];

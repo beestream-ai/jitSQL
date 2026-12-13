@@ -56,7 +56,7 @@ Medians of 9 warm runs, ms. The first (cold) run is reported apart.
 
 ### SF100
 
-| Query | Resident (CUDA graph) | Resident, kernels only¹ | End to end | DuckDB | Velox CPU | Velox cuDF | jitsql |
+| Query | Resident (CUDA graph) | Resident, kernels only¹ | End to end | DuckDB | Velox CPU | Velox cuDF | jitSparkSql |
 |---|---|---|---|---|---|---|---|
 | Q1 | **15** | 14.5 | 1514² | 456 | 935 | 1590 | 3937 |
 | Q3 | **36** | 35 | 1211³ | 866 | 1760 | 1310 | 7838 |
@@ -65,7 +65,7 @@ Medians of 9 warm runs, ms. The first (cold) run is reported apart.
 
 ### SF10
 
-| Query | Resident (CUDA graph) | Resident, kernels only¹ | End to end | DuckDB | Velox CPU | Velox cuDF | jitsql |
+| Query | Resident (CUDA graph) | Resident, kernels only¹ | End to end | DuckDB | Velox CPU | Velox cuDF | jitSparkSql |
 |---|---|---|---|---|---|---|---|
 | Q1 | **2.2** | 2.0 | 183² | 61 | 134 | 486 | 913 |
 | Q3 | **5.3** | 3.9 | 128³ | 117 | 542 | 249 | 1263 |
@@ -160,10 +160,10 @@ useful way (it gave 0.06 GB for the producer), so the memory figures come from `
 
 ## TornadoVM 8.0.1 and 8.2.0
 
-The first campaign ran on jitsql's TornadoVM SDK, a CUDA development build of 2026-10-28 (8.0.1-dev,
+The first campaign ran on jitSparkSql's TornadoVM SDK, a CUDA development build of 2026-10-28 (8.0.1-dev,
 `f8d63a9`). The harness now defaults to the 8.2.0 release (`scripts/harness.sh`, `TVM_SDK` overrides it),
 and every result line records the version (`tornadovm`). Nothing in the harness changed for 8.2.0;
-jitsql's kernel jar, built against 8.0.1, runs unchanged.
+jitSparkSql's kernel jar, built against 8.0.1, runs unchanged.
 
 Every query and mode was rerun on 8.2.0 (9 runs each). All answers still match DuckDB. Medians, ms:
 

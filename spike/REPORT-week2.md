@@ -12,10 +12,10 @@ A standalone Java program (`harness/`, no Spark) that runs TPC-H Q1 and Q6 from 
    `IntArray`/`DoubleArray`) alternate: the CPU decodes batch *i+1* while the GPU runs batch *i*.
 3. Decode the needed columns, one task per (row group, column), 128 threads.
 4. Per batch, one TornadoVM execution plan: upload, a fused filter + project + partial-aggregate
-   kernel, jitsql's `ReduceKernels.reduceSlots`, download of the reduced slots (6 groups for Q1,
+   kernel, jitSparkSql's `ReduceKernels.reduceSlots`, download of the reduced slots (6 groups for Q1,
    1 for Q6). The host adds batch results and computes the averages.
 
-The kernels have the shape jitsql generates (per-thread partial slots, strided rows), written by hand
+The kernels have the shape jitSparkSql generates (per-thread partial slots, strided rows), written by hand
 for the two queries with `KernelContext`, an explicit bounds check, and a `WorkerGrid` with local size
 256 per task. Q1's two flag columns are packed into one group id (0–5) during decode.
 
@@ -59,7 +59,7 @@ GPU time split (profiled runs, direct decoder):
 
 Against the week-1 baselines (ms):
 
-| SF | Query | Harness | jitsql | Velox cuDF | Velox CPU | DuckDB |
+| SF | Query | Harness | jitSparkSql | Velox cuDF | Velox CPU | DuckDB |
 |---|---|---|---|---|---|---|
 | 10 | Q1 | 182 | 913 | 486 | 134 | 61 |
 | 10 | Q6 | 148 | 657 | 172 | 64 | 46 |
@@ -95,7 +95,7 @@ so a batch's 64-bit sums cannot overflow (the largest Q1 charge per row is about
 - **Narrow wire types cut H2D 3–3.4×** (SF100 Q1 1934 → 564 ms) and the total by another 32–40%.
 - **CPU decode is the critical path again**: 1079 of 1526 ms for SF100 Q1. The GPU side (upload plus
   kernels) overlaps it and finishes earlier.
-- The harness is 2.5–5× faster than jitsql (Spark + A100). At SF100 it is level with Velox cuDF on Q1
+- The harness is 2.5–5× faster than jitSparkSql (Spark + A100). At SF100 it is level with Velox cuDF on Q1
   (1526 vs 1590 ms) and 1.4× slower on Q6. It beats cuDF at SF10 on both. It is still 1.6–3.5× slower
   than the CPU engines, which read the same data from memory with no copy.
 

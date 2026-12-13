@@ -2,15 +2,15 @@
 # Spike harness (standalone Q1/Q6 on TornadoVM): build, then run.
 #   harness.sh build
 #   harness.sh run <sf> <query> [extra Main args...]     appends JSON lines to $VX_RES/harness.jsonl
-# Env: PREFIX (a command to run java under, e.g. nsys profile ...), JITSQL_HOME (default ~/jitsql), JITSQL_ENV (jitsql env script), TVM_SDK (TornadoVM SDK dir), HEAP (16g), DEVMEM (24GB)
+# Env: PREFIX (a command to run java under, e.g. nsys profile ...), JITSPARKSQL_HOME (default ~/jitSparkSql), JITSPARKSQL_ENV (jitSparkSql env script), TVM_SDK (TornadoVM SDK dir), HEAP (16g), DEVMEM (24GB)
 set -euo pipefail; . "$(dirname "$0")/env.sh"
-# TornadoVM SDK: 8.2.0 release by default; TVM_SDK=<dir> picks another (jitsql's env honours SDK).
+# TornadoVM SDK: 8.2.0 release by default; TVM_SDK=<dir> picks another (jitSparkSql's env honours SDK).
 export SDK=${TVM_SDK:-$HOME/tornadovm-8.2.0/tornadovm-8.2.0-cuda}
-source "${JITSQL_ENV:-$HOME/jitsql-run/env.sh}" > /dev/null
+source "${JITSPARKSQL_ENV:-$HOME/jitSparkSql-run/env.sh}" > /dev/null
 TVM_NAME=$(basename "$TORNADOVM_HOME")
-JITSQL_HOME=${JITSQL_HOME:-$HOME/jitsql}
-H=$VX/harness; KJAR=$JITSQL_HOME/jitsql-kernels/target/jitsql-kernels-0.1.0-SNAPSHOT.jar
-DEPS=$(cat "$JITSQL_HOME/jitsql-bench/target/classpath.txt")   # Parquet, Hadoop and their logging, as jitsql uses them
+JITSPARKSQL_HOME=${JITSPARKSQL_HOME:-$HOME/jitSparkSql}
+H=$VX/harness; KJAR=$JITSPARKSQL_HOME/jitsparksql-kernels/target/jitsparksql-kernels-0.1.0-SNAPSHOT.jar
+DEPS=$(cat "$JITSPARKSQL_HOME/jitsparksql-bench/target/classpath.txt")   # Parquet, Hadoop and their logging, as jitSparkSql uses them
 CP="$H/build:$KJAR:$DEPS"
 case $1 in
   build)

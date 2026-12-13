@@ -20,8 +20,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
-import io.github.beehivelab.jitsql.kernels.AggParams;
-import io.github.beehivelab.jitsql.kernels.ReduceKernels;
+import io.github.beehivelab.jitsparksql.kernels.AggParams;
+import io.github.beehivelab.jitsparksql.kernels.ReduceKernels;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.ImmutableTaskGraph;
 import uk.ac.manchester.tornado.api.KernelContext;

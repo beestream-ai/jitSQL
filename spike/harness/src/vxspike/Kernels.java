@@ -1,6 +1,6 @@
 package vxspike;
 
-import io.github.beehivelab.jitsql.kernels.AggParams;
+import io.github.beehivelab.jitsparksql.kernels.AggParams;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.DoubleArray;
@@ -9,10 +9,10 @@ import uk.ac.manchester.tornado.api.types.arrays.LongArray;
 import uk.ac.manchester.tornado.api.types.arrays.ShortArray;
 
 /**
- * Fused filter + project + partial-aggregate kernels for TPC-H Q1 and Q6, in the shape jitsql generates:
+ * Fused filter + project + partial-aggregate kernels for TPC-H Q1 and Q6, in the shape jitSparkSql generates:
  * thread {@code t} owns partial slot entries {@code slot * threads + t}, zeroes them, then walks rows
  * {@code t, t + threads, ...}. Long slot 0 of each group counts rows. The partials are then summed by
- * jitsql's {@code ReduceKernels.reduceSlots}.
+ * jitSparkSql's {@code ReduceKernels.reduceSlots}.
  */
 public final class Kernels {
     /** Q1: l_shipdate <= 1998-09-02. */

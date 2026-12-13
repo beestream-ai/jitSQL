@@ -2,7 +2,7 @@
 
   python3 summarize.py <results-dir> <sf>
 DuckDB: median of warm runs. Velox (CPU, cuDF): folly time/iter in one process, best of the driver counts tried.
-Spark CPU and jitsql: medians from jitsql's runner (logs/jitsql-sf<N>.summary).
+Spark CPU and jitSparkSql: medians from jitSparkSql's runner (logs/jitsparksql-sf<N>.summary).
 Velox prints the first five fields of each result row; those are compared with DuckDB's answer to 1e-9 relative.
 """
 import csv, json, os, re, statistics, sys
@@ -22,11 +22,11 @@ for r in load("velox.jsonl"):
     if k not in best or v < best[k][0]: best[k] = (v, r["drivers"])
 med = {k: statistics.median(v) for k, v in t.items()}
 med.update({k: v[0] for k, v in best.items()})
-p = os.path.join(R, "logs", f"jitsql-sf{SF}.summary"); same = {}
+p = os.path.join(R, "logs", f"jitsparksql-sf{SF}.summary"); same = {}
 if os.path.exists(p):
     for l in open(p):
-        m = re.match(r"q(\d+): cpu (\d+) ms, jitsql (\d+) ms, [\d.]+x, (\w+)", l)
-        if m: q = int(m[1]); med[("Spark CPU", q)] = int(m[2]); med[("jitsql", q)] = int(m[3]); same[q] = m[4]
+        m = re.match(r"q(\d+): cpu (\d+) ms, (?:jitsql|jitSparkSql) (\d+) ms, [\d.]+x, (\w+)", l)
+        if m: q = int(m[1]); med[("Spark CPU", q)] = int(m[2]); med[("jitSparkSql", q)] = int(m[3]); same[q] = m[4]
 def close(a, b):
     try: x, y = float(a), float(b); return abs(x - y) <= 1e-9 * max(1.0, abs(x), abs(y))
     except ValueError: return a.strip() == b.strip()
@@ -37,9 +37,9 @@ def check(engine, q):
     if len(got) != len(want): return f"rows {len(got)}/{len(want)}"
     bad = sum(not close(a, b) for g, w in zip(got, want) for a, b in zip([x.strip() for x in g.split(",") if "more" not in x], w))
     return "ok" if bad == 0 else f"{bad} differ"
-E = ["DuckDB", "Velox CPU", "Velox cuDF", "Spark CPU", "jitsql"]
+E = ["DuckDB", "Velox CPU", "Velox cuDF", "Spark CPU", "jitSparkSql"]
 qs = sorted({q for _, q in med})
-print(f"### SF{SF}\n\n| Query | " + " | ".join(E) + " | Velox CPU answer | Velox cuDF answer | jitsql vs Spark |")
+print(f"### SF{SF}\n\n| Query | " + " | ".join(E) + " | Velox CPU answer | Velox cuDF answer | jitSparkSql vs Spark |")
 print("|---" * (len(E) + 4) + "|")
 for q in qs:
     cells = [f"{med[(e, q)]:.0f}" if (e, q) in med else "-" for e in E]

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Velox CPU, Velox cuDF and Spark CPU (with jitsql) on all 22 TPC-H queries, one query per process so a failure
+# Velox CPU, Velox cuDF and Spark CPU (with jitSparkSql) on all 22 TPC-H queries, one query per process so a failure
 # costs only that query. Holds the machine lock throughout.
 #   all22.sh [sf...]    env: ENGINES (default "velox cudf spark"), QUERIES (default 1-22)
 # Results in $VX/results/all22 (velox.jsonl, logs/), summarized with summarize.py.
@@ -19,12 +19,12 @@ for SF in ${*:-10 100}; do
         cudf)  "$D/machine_idle.sh" gpu >/dev/null
                VX_QUERIES=$q DRIVERS_LIST=8 LOGTAG=-q$q ENGINE=velox-cudf "$D/run_velox.sh" "$SF" _build/release-cudf ;;
         spark) "$D/machine_idle.sh" gpu >/dev/null
-               VX_QUERIES=$q "$D/run_jitsql.sh" "$SF"
-               mv "$VX_LOG/jitsql-sf$SF.log" "$VX_LOG/jitsql-sf$SF-q$q.log"
-               cat "$VX_LOG/jitsql-sf$SF.summary" >> "$VX_LOG/jitsql-sf$SF.all" 2>/dev/null ;;
+               VX_QUERIES=$q "$D/run_jitsparksql.sh" "$SF"
+               mv "$VX_LOG/jitsparksql-sf$SF.log" "$VX_LOG/jitsparksql-sf$SF-q$q.log"
+               cat "$VX_LOG/jitsparksql-sf$SF.summary" >> "$VX_LOG/jitsparksql-sf$SF.all" 2>/dev/null ;;
       esac
     done
   done
-  [ -f "$VX_LOG/jitsql-sf$SF.all" ] && cp "$VX_LOG/jitsql-sf$SF.all" "$VX_LOG/jitsql-sf$SF.summary"
+  [ -f "$VX_LOG/jitsparksql-sf$SF.all" ] && cp "$VX_LOG/jitsparksql-sf$SF.all" "$VX_LOG/jitsparksql-sf$SF.summary"
 done
 echo "== done $(date +%T)"

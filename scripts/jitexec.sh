@@ -5,7 +5,7 @@
 # On the host:
 #   jitexec.sh run <sf> <query> [Bench args...]      appends JSON lines to $VX_RES/jitexec.jsonl
 # Env: VX (~/vx), VX_DATA ($VX/data, holding sf<N>/<table>/*.parquet), VX_RES ($VX/results, answers in
-# answers/sf<N>), JX ($VX/jitexec), TVM_SDK (TornadoVM SDK; default the 8.2.0 CUDA release), JITSQL_ENV (a script
+# answers/sf<N>), JX ($VX/jitexec), TVM_SDK (TornadoVM SDK; default the 8.2.0 CUDA release), JITSPARKSQL_ENV (a script
 # that sets JAVA_HOME and TORNADOVM_HOME from SDK), HEAP (16g), DEVMEM (24GB), PREFIX (a command to run java under),
 # CUDF_LIBS ($VX/cudf2608/lib: libcudf for --mode device).
 set -euo pipefail
@@ -17,7 +17,7 @@ case ${1:-} in
     echo "shipped" ;;
   run)
     export SDK=${TVM_SDK:-$HOME/tornadovm-8.2.0/tornadovm-8.2.0-cuda}
-    source "${JITSQL_ENV:-$HOME/jitsql-run/env.sh}" > /dev/null
+    source "${JITSPARKSQL_ENV:-$HOME/jitSparkSql-run/env.sh}" > /dev/null
     # Device mode loads libcudf (the version TornadoVM 8.2.0's cudf library links), staged in $CUDF_LIBS.
     export LD_LIBRARY_PATH=${CUDF_LIBS:-$VX/cudf2608/lib}:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
     SF=$2; Q=$3; shift 3
