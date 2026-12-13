@@ -11,6 +11,9 @@ import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import uk.ac.manchester.tornado.api.types.arrays.IntArray;
+import uk.ac.manchester.tornado.api.types.arrays.LongArray;
+
 /**
  * A generated kernel compiled for the host. The GPU source is rewritten: its {@code KernelContext} becomes a
  * {@link CpuContext}, and each grid-stride loop ({@code for (i = t; i < n; i += threads)}) a loop over the
@@ -19,12 +22,22 @@ import java.util.regex.Pattern;
  *
  * <p>With a {@link VectorCodegen.Prefilter}, the loop over a thread's rows goes by blocks: the prefilter tests
  * the block's rows with vector instructions, and the loop body runs only for the rows that pass.
+ *
+ * <p>An array the kernel only adds to atomically ({@code ctx.atomicAdd}) is not added to atomically on the
+ * host: each worker sums into its own copy of it, merged into the array after the kernel, when merging costs
+ * less than the atomics would (at most {@link #MAX_COPIES_PER_ROW} copied elements per row, within an eighth
+ * of the heap); otherwise each worker combines its adds to one index and makes one atomic add per run of them.
  */
 public final class CpuKernel {
     private static final Pattern GRID_LOOP = Pattern.compile("for \\(int (\\w+) = \\w+; \\1 < (\\w+); \\1 \\+= threads\\)");
     private static final Pattern ADD = Pattern.compile("\\n    public static void add\\(TaskGraph.*?\\n    }\\n", Pattern.DOTALL);
 
     private final MethodHandle kernel;
+    /** Elements of the workers' copies, all arrays together, per row of the kernel's input, at most. */
+    static final long MAX_COPIES_PER_ROW = 8;
+    /** Kernel arguments (after the context) that the kernel only adds to atomically. */
+    private final int[] summed;
+    private final java.util.concurrent.ConcurrentLinkedQueue<Object[][]> spare = new java.util.concurrent.ConcurrentLinkedQueue<>();
     /** The host source the kernel was compiled from. */
     public final String source;
 
@@ -49,6 +62,7 @@ public final class CpuKernel {
             throw new IllegalStateException("a grid-stride loop the host rewrite does not know:\n" + src);
         }
         this.source = src;
+        this.summed = summed(src, method);
         try {
             Class<?> k = KernelCompiler.compile(AggregateKernel.PACKAGE + "." + cls, src);
             Method found = null;
@@ -62,6 +76,28 @@ public final class CpuKernel {
         } catch (IllegalAccessException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    private static final Pattern ATOMIC_ADD = Pattern.compile("ctx\\.atomicAdd\\((\\w+), ");
+
+    /** The parameters (counted after the context) that the kernel adds to atomically and reads or writes nowhere else. */
+    static int[] summed(String src, String method) {
+        int sig = src.indexOf("public static void " + method + "(");
+        String[] params = src.substring(src.indexOf('(', sig) + 1, src.indexOf(')', sig)).split(", ");
+        List<String> names = new ArrayList<>();
+        for (int i = 1; i < params.length; i++) {
+            names.add(params[i].substring(params[i].lastIndexOf(' ') + 1));
+        }
+        java.util.TreeSet<Integer> out = new java.util.TreeSet<>();
+        Matcher m = ATOMIC_ADD.matcher(src);
+        while (m.find()) {
+            String n = m.group(1);
+            int i = names.indexOf(n);
+            if (i >= 0 && !src.contains(n + "$.getAtIndex") && !src.contains(n + "$.setAtIndex") && !src.contains(n + ".get(") && !src.contains(n + ".set(")) {
+                out.add(i);
+            }
+        }
+        return out.stream().mapToInt(Integer::intValue).toArray();
     }
 
     private static final Pattern ROW_LOOP = Pattern.compile("for \\(int row = \\w+; row < rows; row \\+= threads\\) \\{\n");
@@ -147,12 +183,24 @@ public final class CpuKernel {
      */
     public void run(ExecutorService pool, int workers, int virtualThreads, Object... args) {
         int w = Math.max(1, Math.min(workers, virtualThreads));
+        Object[][] parts = parts(w, args);
         List<Future<?>> fs = new ArrayList<>(w);
         for (int i = 0; i < w; i++) {
             int from = (int) ((long) virtualThreads * i / w);
             int to = (int) ((long) virtualThreads * (i + 1) / w);
+            int worker = i;
             fs.add(pool.submit(() -> {
                 CpuContext ctx = new CpuContext(virtualThreads);
+                for (int s = 0; s < summed.length; s++) {
+                    Object a = args[summed[s]];
+                    if (parts == null) {
+                        ctx.combine(a);
+                    } else if (a instanceof LongArray l) {
+                        ctx.partial(l, (long[]) parts[s][worker]);
+                    } else {
+                        ctx.partial((IntArray) a, (int[]) parts[s][worker]);
+                    }
+                }
                 Object[] a = new Object[args.length + 1];
                 a[0] = ctx;
                 System.arraycopy(args, 0, a, 1, args.length);
@@ -166,6 +214,7 @@ public final class CpuKernel {
                         throw new IllegalStateException(e);
                     }
                 }
+                ctx.flush();
                 return null;
             }));
         }
@@ -177,6 +226,112 @@ public final class CpuKernel {
                 throw new IllegalStateException(e);
             } catch (ExecutionException e) {
                 throw e.getCause() instanceof RuntimeException r ? r : new IllegalStateException(e.getCause());
+            }
+        }
+        if (parts != null) {
+            merge(pool, w, parts, args);
+            spare.add(parts);
+        }
+    }
+
+    /**
+     * Per summed array, per worker, a zeroed copy of it; or null where the copies would cost more than the
+     * atomics: more elements than {@link #MAX_COPIES_PER_ROW} per row, or more than an eighth of the heap.
+     */
+    private Object[][] parts(int w, Object[] args) {
+        if (summed.length == 0) {
+            return null;
+        }
+        long elements = 0;
+        for (int i : summed) {
+            elements += ((uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray) args[i]).getSize();
+        }
+        long rows = args[args.length - 1] instanceof IntArray p ? p.get(ai.beestream.jitexec.kernels.Params.ROWS) : 0;
+        if ((long) w * elements > MAX_COPIES_PER_ROW * rows || (long) w * elements * 8 > Runtime.getRuntime().maxMemory() / 8) {
+            return null;
+        }
+        Object[][] parts = spare.poll();
+        if (parts != null && fits(parts, w, args)) {
+            return parts;
+        }
+        parts = new Object[summed.length][w];
+        for (int s = 0; s < summed.length; s++) {
+            Object a = args[summed[s]];
+            for (int i = 0; i < w; i++) {
+                parts[s][i] = a instanceof LongArray l ? new long[l.getSize()] : new int[((IntArray) a).getSize()];
+            }
+        }
+        return parts;
+    }
+
+    private boolean fits(Object[][] parts, int w, Object[] args) {
+        for (int s = 0; s < summed.length; s++) {
+            Object a = args[summed[s]];
+            int n = a instanceof LongArray l ? l.getSize() : ((IntArray) a).getSize();
+            if (parts[s].length != w || (parts[s][0] instanceof long[] x ? x.length : ((int[]) parts[s][0]).length) != n
+                    || (parts[s][0] instanceof long[]) != (a instanceof LongArray)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Adds the workers' copies into their arrays, in stretches of the arrays on the pool, and zeroes the copies. */
+    private void merge(ExecutorService pool, int w, Object[][] parts, Object[] args) {
+        List<Future<?>> fs = new ArrayList<>();
+        for (int s = 0; s < summed.length; s++) {
+            Object a = args[summed[s]];
+            Object[] copies = parts[s];
+            java.lang.foreign.MemorySegment seg = ((uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray) a).getSegment();
+            int n = a instanceof LongArray l ? l.getSize() : ((IntArray) a).getSize();
+            int chunks = n < (1 << 14) ? 1 : w;
+            for (int c = 0; c < chunks; c++) {
+                int from = (int) ((long) n * c / chunks);
+                int to = (int) ((long) n * (c + 1) / chunks);
+                Runnable r = copies[0] instanceof long[] ? () -> mergeLongs(seg, copies, from, to) : () -> mergeInts(seg, copies, from, to);
+                if (chunks == 1) {
+                    r.run();
+                } else {
+                    fs.add(pool.submit(r));
+                }
+            }
+        }
+        for (Future<?> f : fs) {
+            try {
+                f.get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            } catch (ExecutionException e) {
+                throw e.getCause() instanceof RuntimeException r ? r : new IllegalStateException(e.getCause());
+            }
+        }
+    }
+
+    private static void mergeLongs(java.lang.foreign.MemorySegment seg, Object[] copies, int from, int to) {
+        for (int k = from; k < to; k++) {
+            long sum = 0;
+            for (Object c : copies) {
+                long[] x = (long[]) c;
+                sum += x[k];
+                x[k] = 0;
+            }
+            if (sum != 0) {
+                seg.setAtIndex(java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED, k, seg.getAtIndex(java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED, k) + sum);
+            }
+        }
+    }
+
+    private static void mergeInts(java.lang.foreign.MemorySegment seg, Object[] copies, int from, int to) {
+        for (int k = from; k < to; k++) {
+            int sum = 0;
+            for (Object c : copies) {
+                int[] x = (int[]) c;
+                sum += x[k];
+                x[k] = 0;
+            }
+            if (sum != 0) {
+                seg.setAtIndex(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, k, seg.getAtIndex(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, k) + sum);
             }
         }
     }
