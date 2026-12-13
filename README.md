@@ -286,7 +286,8 @@ no second code generator. `CpuKernel` rewrites each kernel's source before compi
   the rows pass; `-Djitsql.cpuVector=false` turns it off.
 - **Sums without atomics.** An array a kernel only adds to (per-key sums, group counts, flags) is not
   added to atomically. Each worker adds into its own copy, and the copies are merged in parallel after the
-  kernel, when the copies hold at most 8 elements per input row and fit in an eighth of the heap. Otherwise
+  kernel, when the copies hold at most 8 elements per input row and take at most 256 MB together (with
+  many workers and many keys, zeroing and merging the copies would cost more than the atomics). Otherwise
   each worker sums consecutive adds to the same index and makes one atomic add per run, which removes most
   atomics where keys are clustered, such as `l_orderkey` in `lineitem`.
 

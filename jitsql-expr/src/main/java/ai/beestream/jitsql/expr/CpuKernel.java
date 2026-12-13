@@ -25,8 +25,8 @@ import uk.ac.manchester.tornado.api.types.arrays.LongArray;
  *
  * <p>An array the kernel only adds to atomically ({@code ctx.atomicAdd}) is not added to atomically on the
  * host: each worker sums into its own copy of it, merged into the array after the kernel, when merging costs
- * less than the atomics would (at most {@link #MAX_COPIES_PER_ROW} copied elements per row, within an eighth
- * of the heap); otherwise each worker combines its adds to one index and makes one atomic add per run of them.
+ * less than the atomics would (at most {@link #MAX_COPIES_PER_ROW} copied elements per row, and at most
+ * {@link #MAX_COPY_BYTES} of copies in all); otherwise each worker combines its adds to one index and makes one atomic add per run of them.
  */
 public final class CpuKernel {
     private static final Pattern GRID_LOOP = Pattern.compile("for \\(int (\\w+) = \\w+; \\1 < (\\w+); \\1 \\+= threads\\)");
@@ -35,6 +35,12 @@ public final class CpuKernel {
     private final MethodHandle kernel;
     /** Elements of the workers' copies, all arrays together, per row of the kernel's input, at most. */
     static final long MAX_COPIES_PER_ROW = 8;
+    /**
+     * Bytes of the workers' copies, all arrays together, at most. Each run zeroes and merges every copy, so with
+     * many workers and many keys (Q10's 15M customers, 128 workers: 15 GB) the merge streams more memory than the
+     * atomics it saves; and copies this large no longer stay in cache while the kernel adds into them.
+     */
+    static final long MAX_COPY_BYTES = 256L << 20;
     /** Kernel arguments (after the context) that the kernel only adds to atomically. */
     private final int[] summed;
     private final java.util.concurrent.ConcurrentLinkedQueue<Object[][]> spare = new java.util.concurrent.ConcurrentLinkedQueue<>();
@@ -236,18 +242,21 @@ public final class CpuKernel {
 
     /**
      * Per summed array, per worker, a zeroed copy of it; or null where the copies would cost more than the
-     * atomics: more elements than {@link #MAX_COPIES_PER_ROW} per row, or more than an eighth of the heap.
+     * atomics: more elements than {@link #MAX_COPIES_PER_ROW} per row, or more than {@link #MAX_COPY_BYTES}.
      */
     private Object[][] parts(int w, Object[] args) {
         if (summed.length == 0) {
             return null;
         }
         long elements = 0;
+        long bytes = 0;
         for (int i : summed) {
-            elements += ((uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray) args[i]).getSize();
+            int n = ((uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray) args[i]).getSize();
+            elements += n;
+            bytes += (long) n * (args[i] instanceof LongArray ? Long.BYTES : Integer.BYTES);
         }
         long rows = args[args.length - 1] instanceof IntArray p ? p.get(ai.beestream.jitsql.kernels.Params.ROWS) : 0;
-        if ((long) w * elements > MAX_COPIES_PER_ROW * rows || (long) w * elements * 8 > Runtime.getRuntime().maxMemory() / 8) {
+        if ((long) w * elements > MAX_COPIES_PER_ROW * rows || (long) w * bytes > Math.min(MAX_COPY_BYTES, Runtime.getRuntime().maxMemory() / 8)) {
             return null;
         }
         Object[][] parts = spare.poll();

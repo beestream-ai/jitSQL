@@ -466,6 +466,15 @@ public final class ParquetTable {
      * column's scale. A value that fails is an error, never a silent rounding.
      */
     public void decode(RowGroup rg, Column c, TornadoNativeArray dst, int off) {
+        try {
+            decodeChecked(rg, c, dst, off);
+        } catch (IllegalStateException e) {
+            // Where the value is, to tell a bad file from a bad decode.
+            throw new IllegalStateException(e.getMessage() + " (" + rg.file().getFileName() + ", row group " + rg.index() + ")", e);
+        }
+    }
+
+    private void decodeChecked(RowGroup rg, Column c, TornadoNativeArray dst, int off) {
         Derivation d = derivations.get(c.name());
         if (d != null) {
             decodeDerived(rg, c, d, dst, off);
@@ -473,7 +482,7 @@ public final class ParquetTable {
         }
         String src = aliases.get(c.name());
         if (src != null) {
-            decode(rg, column(src), dst, off);
+            decodeChecked(rg, column(src), dst, off);
             return;
         }
         Chunk ch = rg.chunks().get(c.name());
