@@ -291,7 +291,7 @@ no second code generator. `CpuKernel` rewrites each kernel's source before compi
   selective kernels: Q17's per-part build adds for only 1% of the parts, and merging copies of every part
   would cost more than the atomics it saves. Otherwise each worker sums consecutive adds to the same index
   and makes one atomic add per run, which removes most atomics where keys are clustered, such as
-  `l_orderkey` in `lineitem`; a worker whose adds seldom repeat an index goes back to plain atomic adds.
+  `l_orderkey` in `lineitem`; a kernel whose adds seldom repeated an index in its previous run uses plain atomic adds.
   `-Djitsql.cpuSums=copies|runs|atomic` forces one way, for comparison.
 
 On a 12-core Apple Silicon laptop at SF1, the row tests cut the kernel time of the 22 TPC-H queries from
@@ -453,8 +453,9 @@ process boundary.
 - **Strings:**
   - Strings are dictionary codes, so every distinct value is read at prepare.
   - Device mode matches at most 256 distinct values per column.
-  - Wide strings (names, comments) can be tested, or joined after the aggregate, but not grouped by or
-    carried through a join.
+  - Wide strings (names, comments: string columns without a dictionary in tables of more than 65,536 rows)
+    can be tested, or joined after the aggregate. They can be grouped by or carried through a join only in
+    tables of at most 262,144 rows, where every value is read into a dictionary at prepare.
 - **Values and expressions:**
   - NULLs are read in the CPU and GPU modes, but not yet in device mode, which refuses such columns.
   - `MIN`, `COUNT(DISTINCT)` and `SINGLE` over a value that may be NULL work only as join builds (`MIN`)

@@ -629,7 +629,10 @@ public final class Tpcds {
                 .join(PlanNode.scan("store_sales"), List.of("sr_ticket_number", "sr_item_sk"), List.of("ss_ticket_number", "ss_item_sk"))
                 .filter(eq(col("ss_customer_sk"), col("sr_customer_sk")))
                 .semiJoin(PlanNode.scan("date_dim").filter(sold), "ss_sold_date_sk", "d_date_sk")
-                .aggregate(List.of("sr_customer_sk", "sr_item_sk", "sr_ticket_number", "ss_store_sk"), Agg.sum(ss, col(ss)), Agg.sum(sr, col(sr)));
+                // Grouped by store_returns' primary key (ticket, item), which a packed key holds at any scale; each
+                // group is one row, so the customer and store come through as one-row sums.
+                .aggregate(List.of("sr_item_sk", "sr_ticket_number"), Agg.sum(ss, col(ss)), Agg.sum(sr, col(sr)),
+                        Agg.sum("sr_customer_sk", col("sr_customer_sk")), Agg.sum("ss_store_sk", col("ss_store_sk")));
         PlanNode catalog = PlanNode.scan("catalog_sales")
                 .semiJoin(PlanNode.scan("date_dim").filter(again), "cs_sold_date_sk", "d_date_sk")
                 .aggregate(List.of("cs_bill_customer_sk", "cs_item_sk", "cs_order_number"), Agg.sum(cs, col(cs)));

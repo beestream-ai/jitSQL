@@ -244,6 +244,11 @@ public final class ParquetTable {
 
     /** Tables with at most this many rows keep every string column as dictionary codes. */
     public static final long WIDE_ROWS = 1 << 16;
+    /**
+     * Tables with at most this many rows may carry or group by a wide string column, as dictionary codes read
+     * from every value at prepare (TPC-DS's item at SF10 and SF100); tests of it still run on 0/1 columns.
+     */
+    public static final long CODED_WIDE_ROWS = 1 << 18;
 
     /**
      * True if string column {@code name} of a table of more than {@link #WIDE_ROWS} rows is stored without a

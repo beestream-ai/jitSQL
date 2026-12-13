@@ -28,6 +28,8 @@ public final class CpuContext {
     public final int threads;
     /** Adds made through this context, to every array. */
     public long adds;
+    /** Adds that went to the index of the run before them, in arrays that combine runs. */
+    public long hits;
 
     public CpuContext(int threads) {
         this.threads = threads;
@@ -130,6 +132,7 @@ public final class CpuContext {
         if (runIndex[s] == i) {
             runSum[s] += v;
             runHits[s]++;
+            hits++;
             return;
         }
         flush(s);

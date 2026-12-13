@@ -591,7 +591,7 @@ final class JoinPlan {
         List<Column> rows = new ArrayList<>();
         for (String c : all) {
             if (p.table.def().has(c) || derived.contains(c)) {
-                if (p.table.wideString(c)) {
+                if (p.table.wideString(c) && p.table.rows() > ParquetTable.CODED_WIDE_ROWS) {
                     throw new UnsupportedOperationException(c + " is a wide string column: filter on it, or join it after the aggregate");
                 }
                 rows.add(p.table.column(c));

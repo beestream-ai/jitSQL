@@ -43,6 +43,8 @@ public final class CpuKernel {
     static final long MAX_COPIES_PER_ADD = 8;
     /** Adds the kernel made in its last run, all workers together; -1 before its first run. */
     private volatile long lastAdds = -1;
+    /** Adds of the kernel's last run that repeated the index before them, where runs were combined. */
+    private volatile long lastHits;
     /**
      * Bytes of the workers' copies, all arrays together, at most. Each run zeroes and merges every copy, so with
      * many workers and many keys (Q10's 15M customers, 128 workers: 15 GB) the merge streams more memory than the
@@ -201,6 +203,9 @@ public final class CpuKernel {
         Object[][] parts = parts(w, args);
         List<Future<?>> fs = new ArrayList<>(w);
         java.util.concurrent.atomic.LongAdder adds = new java.util.concurrent.atomic.LongAdder();
+        java.util.concurrent.atomic.LongAdder hits = new java.util.concurrent.atomic.LongAdder();
+        // Runs pay only where adds repeat their index; else, once a run has shown it, plain atomics from the start.
+        boolean runs = SUMS.equals("runs") || SUMS.equals("auto") && (lastAdds <= 0 || 4 * lastHits >= lastAdds);
         for (int i = 0; i < w; i++) {
             int from = (int) ((long) virtualThreads * i / w);
             int to = (int) ((long) virtualThreads * (i + 1) / w);
@@ -210,7 +215,7 @@ public final class CpuKernel {
                 for (int s = 0; s < summed.length; s++) {
                     Object a = args[summed[s]];
                     if (parts == null) {
-                        if (!SUMS.equals("atomic")) {
+                        if (runs) {
                             ctx.combine(a);
                         }
                         continue;
@@ -236,6 +241,7 @@ public final class CpuKernel {
                 }
                 ctx.flush();
                 adds.add(ctx.adds);
+                hits.add(ctx.hits);
                 return null;
             }));
         }
@@ -254,6 +260,7 @@ public final class CpuKernel {
             spare.add(parts);
         }
         lastAdds = adds.sum();
+        lastHits = hits.sum();
     }
 
     /**
