@@ -258,13 +258,18 @@ public final class Engine implements AutoCloseable {
 
     /** Decodes {@code columns} of the row groups into {@code batch}, in order from row 0, on the decode threads. */
     void decode(ParquetTable table, List<ParquetTable.RowGroup> rowGroups, List<Column> columns, Batch batch) {
+        decode(table, rowGroups, columns, batch, null);
+    }
+
+    /** As {@link #decode(ParquetTable, List, List, Batch)}, for the rows set in {@code sel} (null: every row). */
+    void decode(ParquetTable table, List<ParquetTable.RowGroup> rowGroups, List<Column> columns, Batch batch, long[] sel) {
         List<Callable<Void>> tasks = new ArrayList<>();
         int off = 0;
         for (ParquetTable.RowGroup rg : rowGroups) {
             final int o = off;
             for (Column c : columns) {
                 tasks.add(() -> {
-                    table.decode(rg, c, batch.array(c.name()), o);
+                    table.decode(rg, c, batch.array(c.name()), o, sel);
                     return null;
                 });
             }

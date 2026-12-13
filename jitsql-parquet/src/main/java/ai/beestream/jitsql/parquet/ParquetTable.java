@@ -475,23 +475,35 @@ public final class ParquetTable {
      * column's scale. A value that fails is an error, never a silent rounding.
      */
     public void decode(RowGroup rg, Column c, TornadoNativeArray dst, int off) {
+        decode(rg, c, dst, off, null);
+    }
+
+    /**
+     * As {@link #decode(RowGroup, Column, TornadoNativeArray, int)}, for the rows set in {@code sel} (a bit per
+     * row of the table, row {@code off} the row group's first; null for every row). Other rows of {@code dst}
+     * keep their values; a row group with no row set is not read at all.
+     */
+    public void decode(RowGroup rg, Column c, TornadoNativeArray dst, int off, long[] sel) {
+        if (sel != null && !Narrow.any(sel, off, rg.rows())) {
+            return;
+        }
         try {
-            decodeChecked(rg, c, dst, off);
+            decodeChecked(rg, c, dst, off, sel);
         } catch (IllegalStateException e) {
             // Where the value is, to tell a bad file from a bad decode.
             throw new IllegalStateException(e.getMessage() + " (" + rg.file().getFileName() + ", row group " + rg.index() + ")", e);
         }
     }
 
-    private void decodeChecked(RowGroup rg, Column c, TornadoNativeArray dst, int off) {
+    private void decodeChecked(RowGroup rg, Column c, TornadoNativeArray dst, int off, long[] sel) {
         Derivation d = derivations.get(c.name());
         if (d != null) {
-            decodeDerived(rg, c, d, dst, off);
+            decodeDerived(rg, c, d, dst, off, sel);
             return;
         }
         String src = aliases.get(c.name());
         if (src != null) {
-            decodeChecked(rg, column(src), dst, off);
+            decodeChecked(rg, column(src), dst, off, sel);
             return;
         }
         Chunk ch = rg.chunks().get(c.name());
@@ -499,6 +511,8 @@ public final class ParquetTable {
         int n = rg.rows();
         MemorySegment seg = dst.getSegment();
         WireType w = c.wire();
+        dec.sel = sel;
+        dec.selFrom = off;
         try {
             switch (c.type().kind()) {
                 case INTEGER, DATE -> {
@@ -515,7 +529,11 @@ public final class ParquetTable {
                             }
                         }
                     }
-                    Narrow.ints(c, v, n, seg, off);
+                    if (sel != null) {
+                        Narrow.selected(c, v, null, true, n, seg, off, sel);
+                    } else {
+                        Narrow.ints(c, v, n, seg, off);
+                    }
                 }
                 case DECIMAL -> {
                     double[] v = doubles(n);
@@ -532,7 +550,11 @@ public final class ParquetTable {
                             }
                         }
                     }
-                    Narrow.decimals(c, v, n, seg, off);
+                    if (sel != null) {
+                        Narrow.selected(c, null, v, true, n, seg, off, sel);
+                    } else {
+                        Narrow.decimals(c, v, n, seg, off);
+                    }
                 }
                 case STRING -> {
                     int[] v = ints(n);
@@ -548,11 +570,17 @@ public final class ParquetTable {
                             }
                         }
                     }
-                    Narrow.store(w, v, n, seg, off);
+                    if (sel != null) {
+                        Narrow.selected(c, v, null, false, n, seg, off, sel);
+                    } else {
+                        Narrow.store(w, v, n, seg, off);
+                    }
                 }
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        } finally {
+            dec.sel = null;
         }
     }
 
@@ -622,7 +650,7 @@ public final class ParquetTable {
         return out;
     }
 
-    private void decodeDerived(RowGroup rg, Column c, Derivation d, TornadoNativeArray dst, int off) {
+    private void decodeDerived(RowGroup rg, Column c, Derivation d, TornadoNativeArray dst, int off, long[] sel) {
         Chunk ch = rg.chunks().get(d.source());
         PageDecoder dec = DECODER.get();
         int n = rg.rows();
@@ -643,6 +671,10 @@ public final class ParquetTable {
                 dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
             }
             for (int i = 0; i < n; i++) {
+                long r = (long) off + i;
+                if (sel != null && (sel[(int) (r >>> 6)] >>> (r & 63) & 1) == 0) {
+                    continue;
+                }
                 long x = nl != null && nl[i] ? c.nullValue() : d.strings() != null ? v[i] : d.numbers().applyAsLong(v[i]);
                 if (x < c.lo() || x > c.hi()) {
                     throw outOfRange(c, x);

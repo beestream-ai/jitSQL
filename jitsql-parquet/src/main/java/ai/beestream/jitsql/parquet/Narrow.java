@@ -120,6 +120,61 @@ final class Narrow {
         store(c.wire(), x, n, seg, off);
     }
 
+    /** True if any row of {@code [off, off + n)} is set in {@code sel}. */
+    static boolean any(long[] sel, long off, int n) {
+        long end = off + n;
+        for (long r = off; r < end; r = (r | 63) + 1) {
+            long m = sel[(int) (r >>> 6)] >>> (r & 63);
+            long left = end - r;
+            if (left < 64 - (r & 63)) {
+                m &= (1L << left) - 1;
+            }
+            if (m != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * As {@link #ints}, {@link #decimals} and {@link #store} together, for the rows of {@code [off, off + n)}
+     * set in {@code sel} only: {@code ints} or {@code doubles} holds the decoded values, {@code check} says
+     * whether to check them against the column. The other rows of {@code seg} are left as they are.
+     */
+    static void selected(Column c, int[] ints, double[] doubles, boolean check, int n, MemorySegment seg, long off, long[] sel) {
+        WireType w = c.wire();
+        long lo = c.lo();
+        long hi = c.hi();
+        int scale = c.type().scale();
+        double pow = Math.pow(10, scale);
+        long end = off + n;
+        for (long r = off; r < end; r = (r | 63) + 1) {
+            long m = sel[(int) (r >>> 6)] >>> (r & 63);
+            long left = end - r;
+            if (left < 64 - (r & 63)) {
+                m &= (1L << left) - 1;
+            }
+            while (m != 0) {
+                long row = r + Long.numberOfTrailingZeros(m);
+                m &= m - 1;
+                int i = (int) (row - off);
+                long x;
+                if (doubles != null) {
+                    x = Math.round(doubles[i] * pow);
+                    if (x / pow != doubles[i]) {
+                        throw new IllegalStateException(c.table() + "." + c.name() + " value " + doubles[i] + " is not exact at scale " + scale);
+                    }
+                } else {
+                    x = ints[i];
+                }
+                if (check && (x < lo || x > hi)) {
+                    throw new IllegalStateException(c.table() + "." + c.name() + " value " + x + " outside [" + lo + ", " + hi + "]");
+                }
+                w.set(seg, row, x);
+            }
+        }
+    }
+
     /** Stores ints already checked to fit {@code w}. */
     static void store(WireType w, int[] v, int n, MemorySegment seg, long off) {
         Buffers b = BUFFERS.get();

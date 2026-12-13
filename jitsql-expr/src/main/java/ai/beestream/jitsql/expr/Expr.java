@@ -368,7 +368,7 @@ public sealed interface Expr {
     }
 
     /** The columns {@code e} reads, in order of first use. */
-    static Set<String> columns(Expr e) {
+    public static Set<String> columns(Expr e) {
         Set<String> out = new LinkedHashSet<>();
         collect(e, out);
         return out;

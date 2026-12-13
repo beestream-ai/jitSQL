@@ -49,6 +49,14 @@ public final class PageDecoder {
      * have none: a null is then an error. Set before each decode.
      */
     public boolean[] nulls;
+    /**
+     * Rows wanted, a bit per row of the table with the chunk's first row at {@link #selFrom}, or null for every
+     * row. A data page with no wanted row is skipped without uncompressing it, its values left as they are. Set
+     * before each decode.
+     */
+    public long[] sel;
+    /** The table row of the chunk's first row, for {@link #sel}. */
+    public long selFrom;
     private int[] defs = new int[1 << 16];
     private byte[] chunk = new byte[1 << 20];
     private byte[] page = new byte[1 << 20];
@@ -91,6 +99,10 @@ public final class PageDecoder {
                 }
                 case DATA_PAGE -> {
                     DataPageHeader dh = h.getData_page_header();
+                    if (sel != null && !Narrow.any(sel, selFrom + row, dh.getNum_values())) {
+                        row += dh.getNum_values();
+                        continue;
+                    }
                     byte[] d = uncompress(body, csize, usize, snappy, 0);
                     // A flat column: no repetition levels; definition levels, length first, only if it is optional.
                     int n = dh.getNum_values();
@@ -108,6 +120,10 @@ public final class PageDecoder {
                 case DATA_PAGE_V2 -> {
                     DataPageHeaderV2 dh = h.getData_page_header_v2();
                     int n = dh.getNum_values();
+                    if (sel != null && !Narrow.any(sel, selFrom + row, n)) {
+                        row += n;
+                        continue;
+                    }
                     int present = n;
                     if (dh.getDefinition_levels_byte_length() > 0) {
                         int at = body + dh.getRepetition_levels_byte_length();
@@ -198,6 +214,21 @@ public final class PageDecoder {
      * into {@link #defs}: 1 for a value, 0 for a null. Returns the number of values.
      */
     private int levels(byte[] d, int p, int end, int n) {
+        // Most optional columns hold no nulls: their levels are one RLE run of 1s, which needs no expanding.
+        if (p < end) {
+            int h = 0;
+            int shift = 0;
+            int q = p;
+            int b;
+            do {
+                b = d[q++] & 0xFF;
+                h |= (b & 0x7F) << shift;
+                shift += 7;
+            } while ((b & 0x80) != 0 && shift < 35);
+            if ((h & 1) == 0 && (h >>> 1) >= n && q < end && d[q] == 1) {
+                return n;
+            }
+        }
         if (defs.length < n) {
             defs = new int[n];
         }

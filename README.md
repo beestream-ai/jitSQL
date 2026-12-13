@@ -303,6 +303,24 @@ about 2× faster) and in the keyed aggregates (Q13 3×, Q22 4.6×, Q18 1.35×). 
 bound by memory, not by instructions. Vector code also needs more warm-up runs than scalar code before the
 JIT compiler has compiled it.
 
+### Reading less in `CPU` mode
+
+In `CPU` mode, a table read by one pipeline with a filter is read filter first:
+
+- **Row groups skipped by statistics.** Where a row group's min/max statistics show that no row can pass
+  a comparison of an integer or date column with a constant (or `IN` constants), the row group is not
+  read at all. That column is filled once with a value that fails the comparison, so the kernels drop
+  those rows.
+- **Filter columns first.** In the other row groups, the columns of the filter and of the join keys are
+  read for every row. The filter's row-local tests then run with the Vector API, as in the kernels, and the
+  remaining columns are read only for the rows that may pass. A page with no such row is not even
+  uncompressed. This applies where the statistics estimate that at most 30% of the rows pass.
+
+Rows not read keep whatever they held. The kernels test every row and never read further for one that
+fails. On TPC-H's own files, which are ordered by order key, row groups seldom skip and the gain is 7 to
+13% on Q6, Q14, Q15 and Q20 at SF10. With `lineitem` ordered by ship date, as time-ordered data usually
+is, the same queries take 34, 30, 24 and 144 ms against 91, 114, 98 and 208 ms (Apple Silicon laptop).
+
 ## Performance
 
 TPC-H at SF100, all times in milliseconds, medians of warm runs, each answer checked against DuckDB's. The
