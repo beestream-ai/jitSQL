@@ -51,7 +51,8 @@ public sealed interface PlanNode {
         public Join {
             probeKeys = List.copyOf(probeKeys);
             buildKeys = List.copyOf(buildKeys);
-            if (probeKeys.size() != buildKeys.size() || probeKeys.isEmpty() && !(build instanceof Aggregate a && a.groupBy().isEmpty())) {
+            // Without keys, a cross join: of a scalar (an aggregate without groups), or on the host of two results.
+            if (probeKeys.size() != buildKeys.size()) {
                 throw new IllegalArgumentException("join on " + probeKeys + " = " + buildKeys);
             }
         }
@@ -87,7 +88,23 @@ public sealed interface PlanNode {
      * ({@code NOT EXISTS}). Semi and anti joins bring in no columns, and their build keys may repeat.
      */
     enum JoinType {
-        INNER, SEMI, ANTI, LEFT
+        INNER, SEMI, ANTI, LEFT,
+        /** Both sides' rows, matched where they can be, with NULLs for the other side's columns where not: on the host only. */
+        FULL
+    }
+
+    /**
+     * A window function, run on the host over a result: column {@code name} is {@code func} of {@code arg} over
+     * the rows that share the {@code partitionBy} values. {@code func} is {@code rank}, {@code dense_rank},
+     * {@code row_number}, or an aggregate ({@code sum}, {@code avg}, {@code min}, {@code max}, {@code count}).
+     * With {@code orderBy} (sort keys as {@link Sort}'s) an aggregate runs from the partition's first row to the
+     * current row and, unless {@code rows}, its peers (SQL's default frame); without, it covers the partition.
+     */
+    record Window(PlanNode input, String name, String func, Expr arg, List<String> partitionBy, List<String> orderBy, boolean rows) implements PlanNode {
+        public Window {
+            partitionBy = List.copyOf(partitionBy);
+            orderBy = List.copyOf(orderBy);
+        }
     }
 
     /**
@@ -95,6 +112,23 @@ public sealed interface PlanNode {
      * can be grouped by, filtered on and joined in like a column of the table.
      */
     record Derive(PlanNode input, String name, Expr expr) implements PlanNode {
+    }
+
+    /**
+     * {@code UNION ALL}: the rows of every input, in turn, run on the host. The inputs' columns match by
+     * position; the result takes the first input's names.
+     */
+    record Union(List<PlanNode> inputs) implements PlanNode {
+        public Union {
+            inputs = List.copyOf(inputs);
+            if (inputs.size() < 2) {
+                throw new IllegalArgumentException("a union of " + inputs.size() + " inputs");
+            }
+        }
+    }
+
+    static PlanNode unionAll(PlanNode... inputs) {
+        return new Union(List.of(inputs));
     }
 
     /** The first {@code n} rows of the input. */
@@ -149,6 +183,9 @@ public sealed interface PlanNode {
      * an average its sum and count bring in. It is computed on the device before the rows that use it.
      */
     default PlanNode crossJoin(PlanNode scalar) {
+        if (!ResultOps.producesResult(this) && !(scalar instanceof Aggregate a && a.groupBy().isEmpty())) {
+            throw new IllegalArgumentException("a cross join of a scan needs an aggregate without groups as its other side");
+        }
         return new Join(this, scalar, List.of(), List.of(), JoinType.INNER);
     }
 
@@ -178,6 +215,36 @@ public sealed interface PlanNode {
     /** Adds column {@code name}, computed from one column of this scan by {@code expr} (such as {@code year(...)}). */
     default PlanNode derive(String name, Expr expr) {
         return new Derive(this, name, expr);
+    }
+
+    /** Adds window function {@code name} = {@code func(arg) OVER (PARTITION BY partitionBy ORDER BY orderBy)}. */
+    default PlanNode window(String name, String func, Expr arg, List<String> partitionBy, List<String> orderBy) {
+        return new Window(this, name, func, arg, partitionBy, orderBy, false);
+    }
+
+    /** As {@link #window}, with the frame {@code ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW}. */
+    default PlanNode windowRows(String name, String func, Expr arg, List<String> partitionBy, List<String> orderBy) {
+        return new Window(this, name, func, arg, partitionBy, orderBy, true);
+    }
+
+    /** A full outer join on the host of two results, on several keys. */
+    default PlanNode fullJoin(PlanNode build, List<String> probeKeys, List<String> buildKeys) {
+        return new Join(this, build, probeKeys, buildKeys, JoinType.FULL);
+    }
+
+    /** A semi join on several keys. */
+    default PlanNode semiJoin(PlanNode build, List<String> probeKeys, List<String> buildKeys) {
+        return new Join(this, build, probeKeys, buildKeys, JoinType.SEMI);
+    }
+
+    /** An anti join on several keys. */
+    default PlanNode antiJoin(PlanNode build, List<String> probeKeys, List<String> buildKeys) {
+        return new Join(this, build, probeKeys, buildKeys, JoinType.ANTI);
+    }
+
+    /** A left join on the host of two results, on several keys. */
+    default PlanNode leftJoin(PlanNode build, List<String> probeKeys, List<String> buildKeys) {
+        return new Join(this, build, probeKeys, buildKeys, JoinType.LEFT);
     }
 
     default PlanNode limit(int n) {

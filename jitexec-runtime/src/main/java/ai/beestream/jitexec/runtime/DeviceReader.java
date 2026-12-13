@@ -61,6 +61,11 @@ final class DeviceReader {
         this.table = table;
         this.columns = List.copyOf(columns);
         this.stride = stride;
+        for (Column c : columns) {
+            if (c.nullable()) {
+                throw new UnsupportedOperationException(c.table() + "." + c.name() + " may hold NULLs, which device mode does not read yet; use another mode");
+            }
+        }
         if (!Cudf.isColumnsAvailable() || !Cudf.isStringColumnsAvailable()) {
             throw new UnsupportedOperationException("device mode needs libcudf: TornadoVM's cudf library could not be loaded");
         }

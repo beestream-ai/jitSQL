@@ -70,6 +70,8 @@ final class JoinPlan {
 
         Pipeline pipe;
         BuildKernel kernel;
+        /** The build's key column (one key), for checking that the probe's compares with it. */
+        Column keyColumn;
         HashBuildKernel hash;
         /** An aggregate's build: per-key count (the presence) and sums, indexed by {@code key - lo}. */
         KeyedAggregateKernel agg;
@@ -264,7 +266,7 @@ final class JoinPlan {
     /** Builds in execution order: a build's inner joins come before it. */
     final List<Stage> stages = new ArrayList<>();
     final Pipeline probe;
-    final Sink sink;
+    Sink sink;
     final List<String> groupBy;
     final List<Agg> aggs;
     final List<String> sortBy;
@@ -281,6 +283,9 @@ final class JoinPlan {
 
     /** The result of a distinct count: {@code cnt[g]} pairs in group {@code g}. */
     Result finishDistinct(long[] cnt) {
+        if (distinct.accumulate != null) {
+            return finishGrouped(cnt);
+        }
         List<Object[]> rows = new ArrayList<>();
         for (int g = 0; g < cnt.length; g++) {
             if (cnt[g] == 0) {
@@ -302,7 +307,7 @@ final class JoinPlan {
      * count of rows left out (into {@code flags[1]}, which the graph copies back). {@code params} holds the
      * batch's rows; returns the flags.
      */
-    IntArray addDistinctProbe(Tasks t, Object[] in, LongArray set, int capRows, IntArray params) {
+    IntArray addDistinctProbe(Tasks t, Object[] in, LongArray set, LongArray cnt, int capRows, IntArray params) {
         IntArray pos = new IntArray(capRows);
         IntArray flags = new IntArray(2);
         t.toDevice(pos, flags);
@@ -312,6 +317,11 @@ final class JoinPlan {
         args.addAll(List.of(set, pos, flags, params));
         Object[] a = args.toArray();
         t.rounds("d", DISTINCT_ROUNDS, distinct.claim, distinct.verify, distinct.unplaced, flags, a);
+        if (distinct.accumulate != null) {
+            List<Object> add = new ArrayList<>(Arrays.asList(in));
+            add.addAll(List.of(set, cnt, flags, params));
+            t.kernel("dadd", distinct.accumulate, add.toArray());
+        }
         t.toHost(flags);
         return flags;
     }
@@ -325,7 +335,8 @@ final class JoinPlan {
     /** Throws if a batch left rows out of the distinct-count set. */
     void checkDistinct(IntArray flags) {
         if (flags.get(1) != 0) {
-            throw new IllegalStateException(flags.get(1) + " rows found no slot in the COUNT(DISTINCT) set in " + DISTINCT_ROUNDS + " rounds");
+            throw new IllegalStateException(flags.get(1) + " rows found no slot in the " + (distinct.accumulate != null ? "group" : "COUNT(DISTINCT)") + " set in "
+                    + DISTINCT_ROUNDS + " rounds");
         }
     }
 
@@ -418,22 +429,84 @@ final class JoinPlan {
             }
             groups *= c.hi() - c.lo() + 1;
         }
-        if (small && groups <= (1 << 20)) {
-            if (having != null && limit >= 0) {
-                throw new UnsupportedOperationException("HAVING with LIMIT over few groups");
-            }
+        // HAVING with LIMIT must filter before the limit: the hash group-by does that.
+        if (small && groups <= (1 << 20) && !(having != null && limit >= 0)) {
             sink = Sink.DENSE;
             denseKernel = AggregateKernel.generate(new AggregateKernel.Spec(probe.inputs, probe.predicate, keys, sums.sums()));
             dense = new AggregatePlan(probe.table, probe.inputs.columns(), denseKernel, aggs, groupBy, sortBy, sums.slotOf());
             dense.limit = limit;
             return;
         }
-        sink = Sink.KEYED;
-        lowerKeyed(keys);
+        try {
+            sink = Sink.KEYED;
+            lowerKeyed(keys);
+        } catch (UnsupportedOperationException e) {
+            // Groups of columns from several joins, or too many to collect: group by hashing.
+            deps.clear();
+            depStages.clear();
+            keyed = null;
+            top = null;
+            grouped(keys, sums.sums());
+        }
+    }
+
+    /** Lowers the aggregate to a hash group-by over every group column (see {@link DistinctKernel#grouped}). */
+    private void grouped(List<Column> keys, List<Expr> sums) {
+        double groups = 1;
+        for (Column c : keys) {
+            groups *= c.hi() - c.lo() + 1;
+        }
+        long rows = Math.max(16, Math.min(probe.table.rows(), (long) Math.min(groups, 1L << 40)));
+        int bits = Math.max(4, Math.min(24, 64 - Long.numberOfLeadingZeros(2 * rows - 1)));
+        DistinctKernel k = DistinctKernel.grouped(probe.inputs, probe.predicate, keys, sums, bits);
+        if (k.maxAbs.multiply(BigInteger.valueOf(Math.max(1, probe.table.rows()))).compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
+            throw new ArithmeticException("a per-group sum over " + probe.table.rows() + " rows may overflow 64 bits");
+        }
+        sink = Sink.DISTINCT;
+        distinct = k;
+    }
+
+    /** The result of a hash group-by from its count array (see {@link DistinctKernel#grouped}). */
+    private Result finishGrouped(long[] cnt) {
+        DistinctKernel k = distinct;
+        int cap = 1 << k.bits;
+        AggregatePlan.Sums sums = AggregatePlan.sums(aggs);
+        List<Object[]> rows = new ArrayList<>();
+        for (int s = 0; s < cap; s++) {
+            long key = cnt[(k.slots << k.bits) + s];
+            long count = cnt[s];
+            if (key == DistinctKernel.EMPTY || count == 0) {
+                continue;
+            }
+            Object[] row = new Object[groupBy.size() + aggs.size()];
+            for (int i = 0; i < groupBy.size(); i++) {
+                row[i] = AggregatePlan.value(k.groups.get(i), k.groupValue(key, i));
+            }
+            for (int i = 0; i < aggs.size(); i++) {
+                Agg agg = aggs.get(i);
+                int slot = sums.slotOf()[i];
+                Object v;
+                if (agg.func() == Agg.Func.COUNT) {
+                    v = count;
+                } else {
+                    BigDecimal sum = BigDecimal.valueOf(cnt[(slot << k.bits) + s], k.sumScales[slot - 1]);
+                    v = agg.func() == Agg.Func.SUM ? sum : sum.divide(BigDecimal.valueOf(count), MathContext.DECIMAL64).doubleValue();
+                }
+                row[groupBy.size() + i] = v;
+            }
+            rows.add(row);
+        }
+        List<String> cols = outputColumns();
+        Result r = new Result(cols, rows);
+        if (having != null) {
+            r = ResultOps.filter(r, having);
+        }
+        return new Result(cols, AggregatePlan.sortAndLimit(new ArrayList<>(r.rows()), cols, sortBy, limit));
     }
 
     /** The {@code HAVING} condition the host applies to the result (few groups), or null. */
     Expr hostHaving() {
+        // A hash group-by applies its own, before the sort and limit.
         return sink == Sink.DENSE ? having : null;
     }
 
@@ -445,6 +518,8 @@ final class JoinPlan {
         return switch (n) {
             case PlanNode.Join j -> true;
             case PlanNode.Scan s -> false;
+            case PlanNode.Union u -> true;
+            case PlanNode.Window w -> true;
             case PlanNode.Filter f -> hasJoin(f.input());
             case PlanNode.Aggregate a -> hasJoin(a.input());
             case PlanNode.Sort s -> hasJoin(s.input());
@@ -557,6 +632,9 @@ final class JoinPlan {
             if (j.type() == PlanNode.JoinType.LEFT) {
                 throw new UnsupportedOperationException("a left join needs an aggregate grouped by its key as the build side");
             }
+            if (j.type() == PlanNode.JoinType.FULL) {
+                throw new UnsupportedOperationException("a full outer join of two results runs on the host: aggregate both sides first");
+            }
             if (j.probeKeys().size() > 1) {
                 Stage s = hashBuild(j.build(), j.buildKeys(), payload, j.type());
                 s.probeKey = String.join(",", j.probeKeys());
@@ -579,7 +657,45 @@ final class JoinPlan {
             }
         }
         p.inputs = in.build();
+        for (PlanNode.Join j : joins) {
+            for (int i = 0; i < j.probeKeys().size(); i++) {
+                Stage s = p.joins.get(joins.indexOf(j));
+                Column bk = s.keyColumn;
+                if (j.probeKeys().size() > 1) {
+                    String b = j.buildKeys().get(i);
+                    bk = s.hashColumns.stream().filter(c -> c.name().equals(b)).findFirst().orElseThrow();
+                }
+                if (bk != null) {
+                    sameCodes(p.inputs.columns().get(p.inputs.indexOf(j.probeKeys().get(i))), bk);
+                }
+            }
+        }
         return p;
+    }
+
+    /** Checks that {@code k} can be a join key: an integer or a date, or a string by its dictionary code. */
+    private static void keyType(Column k) {
+        boolean ok = switch (k.type().kind()) {
+            case INTEGER, DATE -> true;
+            case STRING -> k.dictionary() != null;
+            case DECIMAL -> false;
+        };
+        if (!ok) {
+            throw new UnsupportedOperationException("join key " + k.name() + " is a " + k.type().kind() + (k.type().kind() == SqlType.Kind.STRING ? " without a dictionary" : ""));
+        }
+    }
+
+    /**
+     * Checks that string keys compare as codes: the probe key {@code probe} must use the build key's dictionary
+     * (it reads the same column of the same table).
+     */
+    private static void sameCodes(Column probe, Column build) {
+        if (build.type().kind() == SqlType.Kind.STRING || probe.type().kind() == SqlType.Kind.STRING) {
+            if (probe.dictionary() == null || probe.dictionary() != build.dictionary()) {
+                throw new UnsupportedOperationException("a join of " + probe.name() + " = " + build.name()
+                        + ": string keys must be the same column, whose dictionary codes compare");
+            }
+        }
     }
 
     private Stage build(PlanNode node, String key, Set<String> payload) {
@@ -588,16 +704,15 @@ final class JoinPlan {
         Pipeline inner = pipeline(node, needed);
         List<Column> pay = payload.stream().map(c -> inner.inputs.columns().get(inner.inputs.indexOf(c))).toList();
         Column k = inner.inputs.columns().get(inner.inputs.indexOf(key));
-        if (k.type().kind() != SqlType.Kind.INTEGER) {
-            throw new UnsupportedOperationException("join key " + key + " is not an integer");
-        }
+        keyType(k);
         Stage s = new Stage();
+        s.keyColumn = k;
         s.pipe = inner;
         s.kernel = new BuildKernel(inner.inputs, inner.predicate, key, k.lo(), k.hi(), pay);
         if (s.kernel.sentinelColumn >= 0) {
             s.presence = pay.get(s.kernel.sentinelColumn);
         } else {
-            s.presence = new Column(k.table(), "$present_" + key, SqlType.INTEGER, WireType.I8, 0, 1, null);
+            s.presence = new Column(k.table(), "$present_" + key + "_" + stages.size(), SqlType.INTEGER, WireType.I8, 0, 1, null);
             s.ownPresence = true;
         }
         stages.add(s);
@@ -636,8 +751,8 @@ final class JoinPlan {
         }
         Pipeline inner = pipeline(a.input(), needed);
         Column k = key == null ? null : inner.inputs.columns().get(inner.inputs.indexOf(key));
-        if (k != null && k.type().kind() != SqlType.Kind.INTEGER) {
-            throw new UnsupportedOperationException("join key " + key + " is not an integer");
+        if (k != null) {
+            keyType(k);
         }
         String table = inner.table.def().name();
         KeyedAggregateKernel kk = new KeyedAggregateKernel(inner.inputs, inner.predicate, key, sums, true);
@@ -650,6 +765,7 @@ final class JoinPlan {
         Stage s = new Stage();
         s.pipe = inner;
         s.agg = kk;
+        s.keyColumn = k;
         List<Column> cols = new ArrayList<>();
         // A count the outer aggregate groups by (Q13's orders per customer) is taken to be below 65,536, so the
         // groups are few; the build checks it on every run.
@@ -660,8 +776,10 @@ final class JoinPlan {
         for (Agg g : a.aggs()) {
             if (g.func() == Agg.Func.SUM) {
                 int scale = kk.sumScales[i];
-                long lo = kk.sumLo[i].signum() >= 0 ? 0 : -bound;
-                cols.add(new Column(table, g.name(), scale == 0 ? SqlType.INTEGER : SqlType.decimal(scale), WireType.I64, lo, bound, null));
+                // This sum's own bound: its largest value per row, times the rows.
+                long own = kk.sumMaxAbs[i].multiply(BigInteger.valueOf(rows)).longValueExact();
+                long lo = kk.sumLo[i].signum() >= 0 ? 0 : -own;
+                cols.add(new Column(table, g.name(), scale == 0 ? SqlType.INTEGER : SqlType.decimal(scale), WireType.I64, lo, own, null));
                 i++;
             }
         }
@@ -716,10 +834,7 @@ final class JoinPlan {
             throw new UnsupportedOperationException("the build side of a join on several keys must be a scan with filters");
         }
         for (String k : keys) {
-            Column c = inner.inputs.columns().get(inner.inputs.indexOf(k));
-            if (c.type().kind() != SqlType.Kind.INTEGER) {
-                throw new UnsupportedOperationException("join key " + k + " is not an integer");
-            }
+            keyType(inner.inputs.columns().get(inner.inputs.indexOf(k)));
         }
         long rows = Math.max(1, inner.table.rows());
         int bits = Math.max(4, 64 - Long.numberOfLeadingZeros(2 * rows - 1));
@@ -842,7 +957,8 @@ final class JoinPlan {
         List<TopNKernel.Order> order = new ArrayList<>();
         for (String s : limit < 0 ? List.<String>of() : sortBy) {
             boolean desc = s.startsWith("-");
-            String name = desc ? s.substring(1) : s;
+            // Group keys that may be NULL are sorted on the host (see Nulls): here NULLS FIRST changes nothing.
+            String name = AggregatePlan.sortColumn(s);
             int v;
             if (name.equals(key.name())) {
                 v = 0;

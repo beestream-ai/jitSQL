@@ -39,10 +39,16 @@ public final class PageDecoder {
     public ToIntFunction<String> code;
 
     /**
-     * The column is optional in the file: its v1 data pages start with definition levels, which must all say
-     * "present" (nulls are not supported). Set before each decode.
+     * The column is optional in the file: its data pages carry definition levels, and hold values only for the
+     * rows that are not null. Set before each decode.
      */
     public boolean optional;
+    /**
+     * Where a decode marks its null rows ({@code nulls[row]} true, the value left 0), or null if the column must
+     * have none: a null is then an error. Set before each decode.
+     */
+    public boolean[] nulls;
+    private int[] defs = new int[1 << 16];
     private byte[] chunk = new byte[1 << 20];
     private byte[] page = new byte[1 << 20];
     private int[] ids = new int[1 << 16];
@@ -68,6 +74,9 @@ public final class PageDecoder {
         Cursor in = new Cursor(chunk, 0, size);
         dictSize = -1;
         int row = 0;
+        if (nulls != null) {
+            java.util.Arrays.fill(nulls, 0, rows, false);
+        }
         while (in.pos < size && row < rows) {
             PageHeader h = Util.readPageHeader(in);
             int csize = h.getCompressed_page_size();
@@ -82,14 +91,28 @@ public final class PageDecoder {
                 case DATA_PAGE -> {
                     DataPageHeader dh = h.getData_page_header();
                     byte[] d = uncompress(body, csize, usize, snappy, 0);
-                    // A flat column: no repetition levels; definition levels only if it is optional.
-                    int off = optional ? 4 + present(d, dh.getNum_values()) : 0;
-                    row += values(d, off, usize - off, dh.getEncoding(), dh.getNum_values(), type, row, ints, doubles);
+                    // A flat column: no repetition levels; definition levels, length first, only if it is optional.
+                    int n = dh.getNum_values();
+                    if (optional) {
+                        int levels = (d[0] & 0xFF) | (d[1] & 0xFF) << 8 | (d[2] & 0xFF) << 16 | (d[3] & 0xFF) << 24;
+                        int present = levels(d, 4, 4 + levels, n);
+                        int off = 4 + levels;
+                        values(d, off, usize - off, dh.getEncoding(), present, type, row, ints, doubles);
+                        spread(row, n, present, ints, doubles);
+                    } else {
+                        values(d, 0, usize, dh.getEncoding(), n, type, row, ints, doubles);
+                    }
+                    row += n;
                 }
                 case DATA_PAGE_V2 -> {
                     DataPageHeaderV2 dh = h.getData_page_header_v2();
-                    if (dh.getNum_nulls() != 0) {
-                        throw new IllegalStateException(dh.getNum_nulls() + " nulls in a page: nulls are not supported");
+                    int n = dh.getNum_values();
+                    int present = n;
+                    if (dh.getDefinition_levels_byte_length() > 0) {
+                        int at = body + dh.getRepetition_levels_byte_length();
+                        present = levels(chunk, at, at + dh.getDefinition_levels_byte_length(), n);
+                    } else if (dh.getNum_nulls() != 0) {
+                        throw new IllegalStateException(dh.getNum_nulls() + " nulls in a page without definition levels");
                     }
                     int levels = dh.getRepetition_levels_byte_length() + dh.getDefinition_levels_byte_length();
                     byte[] d;
@@ -104,7 +127,11 @@ public final class PageDecoder {
                         d = chunk;
                         off = body + levels;
                     }
-                    row += values(d, off, len, dh.getEncoding(), dh.getNum_values(), type, row, ints, doubles);
+                    values(d, off, len, dh.getEncoding(), present, type, row, ints, doubles);
+                    if (present < n) {
+                        spread(row, n, present, ints, doubles);
+                    }
+                    row += n;
                 }
                 default -> {
                     // index pages and others carry no values
@@ -151,57 +178,67 @@ public final class PageDecoder {
         }
         // No dictionary: every value, through the full decoder.
         ToIntFunction<String> saved = code;
+        boolean[] savedNulls = nulls;
         code = s -> {
             sink.accept(s);
             return 0;
         };
+        nulls = new boolean[rows];
         try {
             decode(ch, start, size, snappy, Type.STRING, rows, new int[rows], null);
         } finally {
             code = saved;
+            nulls = savedNulls;
         }
     }
 
     /**
-     * Checks that the definition levels at the start of a v1 page ({@code n} values, bit width 1, length-prefixed
-     * RLE/bit-packed hybrid) mark every value present, and returns the levels' length in bytes.
+     * Reads the definition levels of {@code n} rows from {@code d[p, end)} (bit width 1, RLE/bit-packed hybrid)
+     * into {@link #defs}: 1 for a value, 0 for a null. Returns the number of values.
      */
-    private static int present(byte[] d, int n) {
-        int len = (d[0] & 0xFF) | (d[1] & 0xFF) << 8 | (d[2] & 0xFF) << 16 | (d[3] & 0xFF) << 24;
-        int p = 4;
-        int end = 4 + len;
-        int seen = 0;
-        while (seen < n && p < end) {
-            int header = 0;
-            int shift = 0;
-            int b;
-            do {
-                b = d[p++] & 0xFF;
-                header |= (b & 0x7F) << shift;
-                shift += 7;
-            } while ((b & 0x80) != 0);
-            if ((header & 1) == 0) {
-                int count = header >>> 1;
-                if ((d[p++] & 1) == 0) {
-                    throw new IllegalStateException("a null in an optional column: nulls are not supported");
+    private int levels(byte[] d, int p, int end, int n) {
+        if (defs.length < n) {
+            defs = new int[n];
+        }
+        hybrid(d, p, end, 1, n, defs);
+        int present = 0;
+        for (int i = 0; i < n; i++) {
+            present += defs[i];
+        }
+        return present;
+    }
+
+    /**
+     * Moves the {@code present} values decoded at {@code [row, row + present)} to their rows in
+     * {@code [row, row + n)}, by the levels in {@link #defs}, and marks the others null.
+     */
+    private void spread(int row, int n, int present, int[] ints, double[] doubles) {
+        if (present == n) {
+            return;
+        }
+        if (nulls == null) {
+            throw new IllegalStateException("a null in a column whose statistics say it has none");
+        }
+        int j = row + present - 1;
+        for (int i = n - 1; i >= 0; i--) {
+            int at = row + i;
+            if (defs[i] != 0) {
+                if (ints != null) {
+                    ints[at] = ints[j];
+                } else {
+                    doubles[at] = doubles[j];
                 }
-                seen += count;
+                j--;
+                nulls[at] = false;
             } else {
-                int groups = header >>> 1;
-                for (int g = 0; g < groups; g++) {
-                    int bits = d[p++] & 0xFF;
-                    int valid = Math.min(8, n - seen);
-                    if ((bits & ((1 << valid) - 1)) != (1 << valid) - 1) {
-                        throw new IllegalStateException("a null in an optional column: nulls are not supported");
-                    }
-                    seen += valid;
+                if (ints != null) {
+                    ints[at] = 0;
+                } else {
+                    doubles[at] = 0;
                 }
+                nulls[at] = true;
             }
         }
-        if (seen < n) {
-            throw new IllegalStateException("definition levels cover " + seen + " of " + n + " values");
-        }
-        return len;
     }
 
     private void ensurePage(int n) {

@@ -77,6 +77,46 @@ public sealed interface Expr {
     record Case(Expr cond, Expr then, Expr otherwise) implements Expr {
     }
 
+    /** The SQL {@code NULL} literal, as a number. */
+    record Null() implements Expr {
+    }
+
+    /** {@code SUBSTRING(value, from, length)}, counting from 1; evaluated on the host. */
+    record Substr(Expr value, int from, int length) implements Expr {
+    }
+
+    /** {@code ROUND(value, digits)}, halves away from zero; evaluated on the host. */
+    record Round(Expr value, int digits) implements Expr {
+    }
+
+    /** {@code SQRT(value)}; evaluated on the host. */
+    record Sqrt(Expr value) implements Expr {
+    }
+
+    /** {@code ABS(value)}; evaluated on the host. */
+    record Abs(Expr value) implements Expr {
+    }
+
+    /** {@code UPPER(value)}; evaluated on the host. */
+    record Upper(Expr value) implements Expr {
+    }
+
+    /** {@code LOWER(value)}; evaluated on the host. */
+    record Lower(Expr value) implements Expr {
+    }
+
+    /** {@code a || b} of strings; evaluated on the host. NULL if either is. */
+    record Concat(Expr a, Expr b) implements Expr {
+    }
+
+    /** {@code value IS NULL}: true or false, never unknown. */
+    record IsNull(Expr value) implements Expr {
+    }
+
+    /** {@code COALESCE(value, otherwise)}: {@code value}, or {@code otherwise} where it is null. */
+    record Coalesce(Expr value, Expr otherwise) implements Expr {
+    }
+
     static Expr col(String name) {
         return new Col(name);
     }
@@ -143,6 +183,59 @@ public sealed interface Expr {
             throw new IllegalArgumentException("digits " + from + " for " + length);
         }
         return new Digits(value, from, length);
+    }
+
+    static Expr nullValue() {
+        return new Null();
+    }
+
+    static Expr substr(Expr value, int from, int length) {
+        return new Substr(value, from, length);
+    }
+
+    static Expr round(Expr value, int digits) {
+        return new Round(value, digits);
+    }
+
+    static Expr sqrt(Expr value) {
+        return new Sqrt(value);
+    }
+
+    static Expr abs(Expr value) {
+        return new Abs(value);
+    }
+
+    static Expr upper(Expr value) {
+        return new Upper(value);
+    }
+
+    static Expr lower(Expr value) {
+        return new Lower(value);
+    }
+
+    static Expr concat(Expr a, Expr... more) {
+        Expr e = a;
+        for (Expr m : more) {
+            e = new Concat(e, m);
+        }
+        return e;
+    }
+
+    static Expr isNull(Expr value) {
+        return new IsNull(value);
+    }
+
+    static Expr isNotNull(Expr value) {
+        return new Not(new IsNull(value));
+    }
+
+    /** {@code COALESCE(first, rest...)}. */
+    static Expr coalesce(Expr first, Expr... rest) {
+        Expr e = rest.length == 0 ? first : null;
+        for (int i = rest.length - 1; i >= 0; i--) {
+            e = e == null ? rest[i] : new Coalesce(rest[i], e);
+        }
+        return rest.length == 0 ? first : new Coalesce(first, e);
     }
 
     static Expr year(Expr date) {
@@ -319,6 +412,23 @@ public sealed interface Expr {
             case Case c -> {
                 collect(c.cond(), out);
                 collect(c.then(), out);
+                collect(c.otherwise(), out);
+            }
+            case IsNull n -> collect(n.value(), out);
+            case Null n -> {
+            }
+            case Substr s -> collect(s.value(), out);
+            case Lower l -> collect(l.value(), out);
+            case Upper u -> collect(u.value(), out);
+            case Abs a -> collect(a.value(), out);
+            case Sqrt a -> collect(a.value(), out);
+            case Round a -> collect(a.value(), out);
+            case Concat c -> {
+                collect(c.a(), out);
+                collect(c.b(), out);
+            }
+            case Coalesce c -> {
+                collect(c.value(), out);
                 collect(c.otherwise(), out);
             }
         }

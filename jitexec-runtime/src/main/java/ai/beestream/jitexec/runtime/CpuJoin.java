@@ -94,7 +94,7 @@ final class CpuJoin implements Query {
             dcnt = new LongArray(p.distinct.groupCount);
             tasks.fill("dset", set, WireType.I64, 1 << p.distinct.bits, DistinctKernel.EMPTY);
             tasks.fill("dzero", dcnt, WireType.I64, p.distinct.groupCount, 0);
-            dflags = p.addDistinctProbe(tasks, probeIn, set, rows, tasks.params(rows));
+            dflags = p.addDistinctProbe(tasks, probeIn, set, dcnt, rows, tasks.params(rows));
             p.addDistinctCount(tasks, set, dcnt);
             sink = () -> { };
         } else {

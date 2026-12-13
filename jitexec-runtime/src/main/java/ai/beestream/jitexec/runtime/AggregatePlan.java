@@ -154,6 +154,9 @@ final class AggregatePlan {
 
     /** The SQL value of a device value of column {@code c}. */
     static Object value(Column c, long v) {
+        if (c.isNull(v)) {
+            return null;
+        }
         return switch (c.type().kind()) {
             case STRING -> c.dictionary().value((int) v);
             case DATE -> java.time.LocalDate.ofEpochDay(v);
@@ -162,24 +165,42 @@ final class AggregatePlan {
         };
     }
 
+    /** The suffix of a sort key that puts NULLs first: {@code "name nulls first"}. */
+    static final String NULLS_FIRST = " nulls first";
+
+    /** The column a sort key ({@code name}, {@code -name}, either with {@link #NULLS_FIRST}) orders by. */
+    static String sortColumn(String key) {
+        String s = key.startsWith("-") ? key.substring(1) : key;
+        return s.endsWith(NULLS_FIRST) ? s.substring(0, s.length() - NULLS_FIRST.length()) : s;
+    }
+
     static List<Object[]> sortAndLimit(List<Object[]> rows, List<String> cols, List<String> sortBy, int limit) {
         if (!sortBy.isEmpty()) {
+            rows.sort(comparator(cols, sortBy));
+        }
+        return limit >= 0 && rows.size() > limit ? new ArrayList<>(rows.subList(0, limit)) : rows;
+    }
+
+    /** The order of rows with columns {@code cols} by sort keys {@code sortBy}. */
+    static Comparator<Object[]> comparator(List<String> cols, List<String> sortBy) {
+        {
             Comparator<Object[]> cmp = null;
             for (String s : sortBy) {
                 boolean desc = s.startsWith("-");
-                int idx = cols.indexOf(desc ? s.substring(1) : s);
+                boolean nullsFirst = s.endsWith(NULLS_FIRST);
+                int idx = cols.indexOf(sortColumn(s));
                 if (idx < 0) {
                     throw new IllegalArgumentException("sort column " + s + " is not an output column");
                 }
-                Comparator<Object[]> c = Comparator.comparing(r -> (Comparable<Object>) asComparable(r[idx]), Comparator.nullsFirst(Comparator.naturalOrder()));
-                if (desc) {
-                    c = c.reversed();
-                }
+                // NULLs sort last either way unless asked, as DuckDB orders them by default.
+                Comparator<Object> natural = desc ? Comparator.<Object, Comparable<Object>>comparing(AggregatePlan::asComparable).reversed()
+                        : Comparator.comparing(AggregatePlan::asComparable);
+                Comparator<Object> values = nullsFirst ? Comparator.nullsFirst(natural) : Comparator.nullsLast(natural);
+                Comparator<Object[]> c = Comparator.comparing(r -> r[idx], values);
                 cmp = cmp == null ? c : cmp.thenComparing(c);
             }
-            rows.sort(cmp);
+            return cmp;
         }
-        return limit >= 0 && rows.size() > limit ? new ArrayList<>(rows.subList(0, limit)) : rows;
     }
 
     @SuppressWarnings("unchecked")

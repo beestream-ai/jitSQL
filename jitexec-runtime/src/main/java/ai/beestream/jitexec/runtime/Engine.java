@@ -63,6 +63,10 @@ public final class Engine implements AutoCloseable {
         });
     }
 
+    public Catalog catalog() {
+        return catalog;
+    }
+
     public Options options() {
         return options;
     }
@@ -89,6 +93,15 @@ public final class Engine implements AutoCloseable {
 
     /** Generates the plan's device code and, in resident mode, decodes its tables. */
     public Query prepare(PlanNode plan, Mode mode) {
+        if (plan instanceof PlanNode.Union u) {
+            List<Query> qs = u.inputs().stream().map(i -> prepare(i, mode)).toList();
+            return new HostQuery(qs, rs -> ResultOps.union(rs));
+        }
+        if (plan instanceof PlanNode.Join j && ResultOps.producesResult(j.probe()) && (j.probeKeys().isEmpty() || ResultOps.producesResult(j.build()))) {
+            // Both sides are results: a join on the host.
+            List<Query> qs = List.of(prepare(j.probe(), mode), prepare(j.build(), mode));
+            return new HostQuery(qs, rs -> ResultOps.hashJoin(rs.get(0), rs.get(1), j));
+        }
         PlanNode.Aggregate single = ResultOps.isResultOp(plan) ? null : Singles.find(plan);
         if (single != null) {
             Query q = prepare(Singles.rewrite(plan), mode);
@@ -118,6 +131,64 @@ public final class Engine implements AutoCloseable {
                 }
             };
         }
+        var nullable = Nulls.columns(this, plan);
+        Nulls.Split split = Nulls.split(plan, nullable);
+        if (split != null) {
+            Query q = prepare(split.core(), mode);
+            return new Query() {
+                @Override
+                public Result execute() {
+                    return split.finish().apply(q.execute());
+                }
+
+                @Override
+                public Timings timings() {
+                    return q.timings();
+                }
+            };
+        }
+        return prepareCore(Nulls.guardJoins(plan, nullable), mode);
+    }
+
+    /** Runs {@code inputs}, then combines their results on the host. */
+    private static final class HostQuery implements Query {
+        private final List<Query> inputs;
+        private final java.util.function.Function<List<Result>, Result> combine;
+        private Timings last;
+
+        HostQuery(List<Query> inputs, java.util.function.Function<List<Result>, Result> combine) {
+            this.inputs = inputs;
+            this.combine = combine;
+        }
+
+        @Override
+        public Result execute() {
+            List<Result> rs = new ArrayList<>();
+            long t0 = System.nanoTime();
+            long decode = 0, gpu = 0, h2d = 0, kernel = 0, d2h = 0;
+            for (Query q : inputs) {
+                rs.add(q.execute());
+                Timings t = q.timings();
+                if (t != null) {
+                    decode += t.decode();
+                    gpu += t.gpu();
+                    h2d += t.h2d();
+                    kernel += t.kernel();
+                    d2h += t.d2h();
+                }
+            }
+            Result r = combine.apply(rs);
+            last = new Timings(System.nanoTime() - t0, decode, gpu, h2d, kernel, d2h);
+            return r;
+        }
+
+        @Override
+        public Timings timings() {
+            return last;
+        }
+    }
+
+    private Query prepareCore(PlanNode plan, Mode mode) {
         boolean cpu = mode == Mode.CPU || mode == Mode.CPU_RESIDENT;
         if (mode == Mode.DEVICE || cpu || JoinPlan.hasJoin(plan) || wideGroups(plan)) {
             JoinPlan j = JoinPlan.of(plan, this);

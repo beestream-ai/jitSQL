@@ -128,7 +128,7 @@ final class ResidentJoin implements Query {
             g.transferToDevice(DataTransferMode.FIRST_EXECUTION, set, dcnt);
             addFill(g, "dset", ctx, set, WireType.I64, 1 << p.distinct.bits, DistinctKernel.EMPTY, gs, name);
             addFill(g, "dzero", ctx, dcnt, WireType.I64, p.distinct.groupCount, 0, gs, name);
-            dflags = p.addDistinctProbe(new Tasks.Tornado(g, ctx, gs, name), probeIn, set, rows, params(g, rows, GRID, 0, 0));
+            dflags = p.addDistinctProbe(new Tasks.Tornado(g, ctx, gs, name), probeIn, set, dcnt, rows, params(g, rows, GRID, 0, 0));
             p.addDistinctCount(new Tasks.Tornado(g, ctx, gs, name), set, dcnt);
         } else {
             var k = p.keyed;

@@ -20,6 +20,11 @@ import ai.beestream.jitexec.columnar.SqlType;
  * 64-bit range is refused, so a kernel never overflows silently. Dates compare as days. A string column
  * compares to string literals through its dictionary codes.
  *
+ * <p>SQL NULL: a nullable column stores NULL as a value above its range (see {@link Column}), and a code's
+ * {@code nul} is the test that its value is NULL (null when it never is). Arithmetic on a NULL is NULL. A
+ * condition has three values: its {@code src} is true only when it is TRUE, and its {@code nul} when it is
+ * UNKNOWN, so a filter keeps a row only when its condition is TRUE, and {@code NOT} of UNKNOWN stays UNKNOWN.
+ *
  * <p>Column {@code i} of the list passed in is the kernel parameter {@code c<i>}; its values are read as
  * {@code c<i>.get(<index i>)}: {@code row} for the scanned table's own columns, a key-indexed position for
  * columns a join brings in.
@@ -42,7 +47,20 @@ public final class Codegen {
      * A number's source is a Java {@code int} expression when its range and every intermediate fit 32 bits
      * ({@code wide} false), else a {@code long} one: GPUs compare and add 32-bit integers in one instruction.
      */
-    public record Code(String src, Kind kind, int scale, BigInteger lo, BigInteger hi, Dictionary dict, String text, boolean wide) {
+    public record Code(String src, Kind kind, int scale, BigInteger lo, BigInteger hi, Dictionary dict, String text, boolean wide, String nul) {
+        Code(String src, Kind kind, int scale, BigInteger lo, BigInteger hi, Dictionary dict, String text, boolean wide) {
+            this(src, kind, scale, lo, hi, dict, text, wide, null);
+        }
+
+        Code withNul(String n) {
+            return new Code(src, kind, scale, lo, hi, dict, text, wide, n);
+        }
+
+        /** For a condition: the test that it is FALSE. */
+        String falseSrc() {
+            return nul == null ? "(!" + src + ")" : "(!" + src + " && !" + nul + ")";
+        }
+
         BigInteger maxAbs() {
             return lo.abs().max(hi.abs());
         }
@@ -53,7 +71,7 @@ public final class Codegen {
         }
 
         Code withSrc(String s) {
-            return new Code(s, kind, scale, lo, hi, dict, text, wide);
+            return new Code(s, kind, scale, lo, hi, dict, text, wide, nul);
         }
     }
 
@@ -113,13 +131,24 @@ public final class Codegen {
         return c;
     }
 
-    /** The Java source of {@code e}, which must be a number (for a sum); its value is a {@code long}. */
+    /** The Java source of {@code e}, which must be a number that is never NULL (for a sum); its value is a {@code long}. */
     public Code number(Expr e) {
         Code c = gen(e);
         if (c.kind() != Kind.NUM) {
             throw new IllegalArgumentException("not a number: " + e + " is " + c.kind());
         }
+        if (c.nul() != null) {
+            throw new IllegalArgumentException("may be NULL where a value is needed (wrap it in coalesce): " + e);
+        }
         return c;
+    }
+
+    /** {@code a || b} of two tests that may be absent (null: never true). */
+    static String either(String a, String b) {
+        if (a == null) {
+            return b;
+        }
+        return b == null ? a : "(" + a + " || " + b + ")";
     }
 
     public Code gen(Expr e) {
@@ -131,15 +160,64 @@ public final class Codegen {
                 yield new Code(String.valueOf(v.longValue()), Kind.DATE, 0, v, v, null, null, false);
             }
             case Expr.Str s -> new Code(null, Kind.TEXT, 0, BigInteger.ZERO, BigInteger.ZERO, null, s.value(), false);
-            case Expr.Arith a -> arith(a.op(), num(a.left()), num(a.right()));
+            case Expr.Arith a when (a.op() == '+' || a.op() == '-') && gen(a.left()).kind() == Kind.DATE -> {
+                // A date plus or minus whole days is a date.
+                Code d = gen(a.left());
+                Code n = num(a.right());
+                if (n.scale() != 0) {
+                    throw new IllegalArgumentException("days added to a date must be whole: " + e);
+                }
+                Code days = new Code(d.src(), Kind.NUM, 0, d.lo(), d.hi(), null, null, d.wide(), d.nul());
+                Code r = arith(a.op(), days, n).withNul(either(d.nul(), n.nul()));
+                yield new Code(r.src(), Kind.DATE, 0, r.lo(), r.hi(), null, null, r.wide(), r.nul());
+            }
+            case Expr.Arith a -> {
+                Code x = num(a.left());
+                Code y = num(a.right());
+                yield arith(a.op(), x, y).withNul(either(x.nul(), y.nul()));
+            }
             case Expr.Neg n -> {
                 Code c = num(n.child());
-                yield numeric(Kind.NUM, c.scale(), c.hi().negate(), c.lo().negate(), !c.wide(), "(-" + c.src() + ")", "(-" + c.asLong() + ")");
+                yield numeric(Kind.NUM, c.scale(), c.hi().negate(), c.lo().negate(), !c.wide(), "(-" + c.src() + ")", "(-" + c.asLong() + ")").withNul(c.nul());
             }
             case Expr.Cmp c -> compare(c.op(), gen(c.left()), gen(c.right()));
-            case Expr.And a -> bool("(" + cond(a.left()) + " && " + cond(a.right()) + ")");
-            case Expr.Or o -> bool("(" + cond(o.left()) + " || " + cond(o.right()) + ")");
-            case Expr.Not n -> bool("(!" + cond(n.child()) + ")");
+            case Expr.And a -> {
+                Code x = condition(a.left());
+                Code y = condition(a.right());
+                String t = "(" + x.src() + " && " + y.src() + ")";
+                if (x.nul() == null && y.nul() == null) {
+                    yield bool(t);
+                }
+                String f = "(" + x.falseSrc() + " || " + y.falseSrc() + ")";
+                yield bool(t).withNul("(!" + t + " && !" + f + ")");
+            }
+            case Expr.Or o -> {
+                Code x = condition(o.left());
+                Code y = condition(o.right());
+                String t = "(" + x.src() + " || " + y.src() + ")";
+                if (x.nul() == null && y.nul() == null) {
+                    yield bool(t);
+                }
+                String f = "(" + x.falseSrc() + " && " + y.falseSrc() + ")";
+                yield bool(t).withNul("(!" + t + " && !" + f + ")");
+            }
+            case Expr.Not n -> {
+                Code x = condition(n.child());
+                yield bool(x.falseSrc()).withNul(x.nul());
+            }
+            case Expr.IsNull n -> {
+                Code x = gen(n.value());
+                yield bool(x.nul() == null ? "false" : x.nul());
+            }
+            case Expr.Coalesce c -> coalesce(gen(c.value()), gen(c.otherwise()));
+            case Expr.Null n -> new Code("0", Kind.NUM, 0, BigInteger.ZERO, BigInteger.ZERO, null, null, false, "true");
+            case Expr.Substr s -> throw new UnsupportedOperationException("SUBSTRING on the device (derive it, or apply it to the result): " + e);
+            case Expr.Round a -> throw new UnsupportedOperationException("ROUND on the device (apply it to the result): " + e);
+            case Expr.Sqrt a -> throw new UnsupportedOperationException("SQRT on the device (apply it to the result): " + e);
+            case Expr.Abs a -> throw new UnsupportedOperationException("ABS on the device (apply it to the result): " + e);
+            case Expr.Upper u -> throw new UnsupportedOperationException("UPPER on the device (apply it to the result): " + e);
+            case Expr.Lower l -> throw new UnsupportedOperationException("LOWER on the device (apply it to the result): " + e);
+            case Expr.Concat c -> throw new UnsupportedOperationException("string concatenation on the device (apply it to the result): " + e);
             case Expr.In i -> in(gen(i.value()), i.list());
             case Expr.Like l -> like(gen(l.value()), l.pattern());
             case Expr.Digits d -> throw new UnsupportedOperationException("digits of a string in a kernel; derive them as a column: " + d);
@@ -152,17 +230,20 @@ public final class Codegen {
                 long lo = java.time.LocalDate.ofEpochDay(d.lo().longValueExact()).getYear();
                 long hi = java.time.LocalDate.ofEpochDay(d.hi().longValueExact()).getYear();
                 yield new Code(yearOf(d.src(), d.lo().longValueExact(), d.hi().longValueExact()), Kind.NUM, 0, BigInteger.valueOf(lo),
-                        BigInteger.valueOf(hi), null, null, false);
+                        BigInteger.valueOf(hi), null, null, false, d.nul());
             }
             case Expr.Case k -> {
+                // An UNKNOWN condition takes the ELSE branch, as in SQL.
                 String cond = cond(k.cond());
                 Code a = num(k.then());
                 Code b = num(k.otherwise());
                 int s = Math.max(a.scale(), b.scale());
                 a = rescale(a, s);
                 b = rescale(b, s);
+                String nul = a.nul() == null && b.nul() == null ? null
+                        : "(" + cond + " ? " + (a.nul() == null ? "false" : a.nul()) + " : " + (b.nul() == null ? "false" : b.nul()) + ")";
                 yield numeric(Kind.NUM, s, a.lo().min(b.lo()), a.hi().max(b.hi()), !a.wide() && !b.wide(), "(" + cond + " ? " + a.src() + " : " + b.src() + ")",
-                        "(" + cond + " ? " + a.asLong() + " : " + b.asLong() + ")");
+                        "(" + cond + " ? " + a.asLong() + " : " + b.asLong() + ")").withNul(nul);
             }
         };
     }
@@ -174,12 +255,14 @@ public final class Codegen {
         }
         String read = reads.get(name);
         BigInteger lo = BigInteger.valueOf(c.lo());
-        BigInteger hi = BigInteger.valueOf(c.hi());
+        // The range of its values; a NULL is tested apart.
+        BigInteger hi = BigInteger.valueOf(c.valueHi()).max(lo);
         boolean wide = c.wire() == ai.beestream.jitexec.columnar.WireType.I64;
+        String nul = c.nullable() ? "(" + read + " == " + c.nullValue() + (wide ? "L" : "") + ")" : null;
         return switch (c.type().kind()) {
-            case INTEGER, DECIMAL -> new Code(read, Kind.NUM, c.type().scale(), lo, hi, null, null, wide);
-            case DATE -> new Code(read, Kind.DATE, 0, lo, hi, null, null, wide);
-            case STRING -> new Code(read, Kind.CODE, 0, lo, hi, c.dictionary(), null, false);
+            case INTEGER, DECIMAL -> new Code(read, Kind.NUM, c.type().scale(), lo, hi, null, null, wide, nul);
+            case DATE -> new Code(read, Kind.DATE, 0, lo, hi, null, null, wide, nul);
+            case STRING -> new Code(read, Kind.CODE, 0, lo, hi, c.dictionary(), null, false, nul);
         };
     }
 
@@ -214,6 +297,32 @@ public final class Codegen {
         return new Code(src, Kind.BOOL, 0, BigInteger.ZERO, BigInteger.ONE, null, null, false);
     }
 
+    /** A condition from a two-valued test over values that may be NULL ({@code nul}): UNKNOWN where one is. */
+    private static Code known(String test, String nul) {
+        return nul == null ? bool(test) : bool("(!" + nul + " && " + test + ")").withNul(nul);
+    }
+
+    /** {@code COALESCE(a, b)}: {@code a}, or {@code b} where {@code a} is NULL. */
+    private static Code coalesce(Code a, Code b) {
+        if (a.nul() == null) {
+            return a;
+        }
+        if (a.kind() == Kind.NUM && b.kind() == Kind.NUM) {
+            int s = Math.max(a.scale(), b.scale());
+            Code x = rescale(a, s);
+            Code y = rescale(b, s);
+            String nul = y.nul() == null ? null : "(" + a.nul() + " && " + y.nul() + ")";
+            return numeric(Kind.NUM, s, x.lo().min(y.lo()), x.hi().max(y.hi()), !x.wide() && !y.wide(), "(" + a.nul() + " ? " + y.src() + " : " + x.src() + ")",
+                    "(" + a.nul() + " ? " + y.asLong() + " : " + x.asLong() + ")").withNul(nul);
+        }
+        if (a.kind() == b.kind() && (a.kind() == Kind.DATE || (a.kind() == Kind.CODE && a.dict() == b.dict()))) {
+            boolean wide = a.wide() || b.wide();
+            String src = "(" + a.nul() + " ? " + (wide ? b.asLong() : b.src()) + " : " + (wide ? a.asLong() : a.src()) + ")";
+            return new Code(src, a.kind(), 0, a.lo().min(b.lo()), a.hi().max(b.hi()), a.dict(), null, wide, b.nul() == null ? null : "(" + a.nul() + " && " + b.nul() + ")");
+        }
+        throw new UnsupportedOperationException("coalesce of " + a.kind() + " and " + b.kind());
+    }
+
     private static Code checked(Code c) {
         if (c.hi().compareTo(LONG_MAX) > 0 || c.lo().compareTo(LONG_MIN) < 0) {
             throw new ArithmeticException("may overflow 64 bits (range [" + c.lo() + ", " + c.hi() + "]): " + c.src());
@@ -229,7 +338,7 @@ public final class Codegen {
         BigInteger f = BigInteger.TEN.pow(scale - c.scale());
         BigInteger lo = c.lo().multiply(f);
         BigInteger hi = c.hi().multiply(f);
-        return numeric(c.kind(), scale, lo, hi, !c.wide(), "(" + c.src() + " * " + f + ")", "(" + c.asLong() + " * " + f + "L)");
+        return numeric(c.kind(), scale, lo, hi, !c.wide(), "(" + c.src() + " * " + f + ")", "(" + c.asLong() + " * " + f + "L)").withNul(c.nul());
     }
 
     private static Code arith(char op, Code a, Code b) {
@@ -263,10 +372,10 @@ public final class Codegen {
                     throw new UnsupportedOperationException("only = and <> compare a string column with a literal");
                 }
                 // A literal missing from the dictionary gets code -1, which no row has.
-                return bool("(" + a.src() + " " + op + " " + a.dict().codeOf(b.text()) + ")");
+                return known("(" + a.src() + " " + op + " " + a.dict().codeOf(b.text()) + ")", a.nul());
             }
             if (b.kind() == Kind.CODE && a.dict() == b.dict()) {
-                return bool("(" + a.src() + " " + op + " " + b.src() + ")");
+                return known("(" + a.src() + " " + op + " " + b.src() + ")", either(a.nul(), b.nul()));
             }
             throw new UnsupportedOperationException("string comparison of " + a.kind() + " and " + b.kind());
         }
@@ -275,7 +384,7 @@ public final class Codegen {
             Code x = rescale(a, s);
             Code y = rescale(b, s);
             boolean narrow = !x.wide() && !y.wide();
-            return bool("(" + (narrow ? x.src() : x.asLong()) + " " + op + " " + (narrow ? y.src() : y.asLong()) + ")");
+            return known("(" + (narrow ? x.src() : x.asLong()) + " " + op + " " + (narrow ? y.src() : y.asLong()) + ")", either(a.nul(), b.nul()));
         }
         throw new IllegalArgumentException("cannot compare " + a.kind() + " with " + b.kind());
     }
@@ -319,7 +428,7 @@ public final class Codegen {
                 terms.add("(" + v.src() + " == " + k + ")");
             }
         }
-        return bool(terms.isEmpty() ? "false" : "(" + String.join(" || ", terms) + ")");
+        return known(terms.isEmpty() ? "false" : "(" + String.join(" || ", terms) + ")", v.nul());
     }
 
     private Code in(Code v, List<Expr> list) {
@@ -329,9 +438,9 @@ public final class Codegen {
             if (v.kind() == Kind.CODE && c.kind() == Kind.TEXT && v.dict().codeOf(c.text()) < 0) {
                 continue;
             }
-            terms.add(compare("==", v, c).src());
+            terms.add(compare("==", v.withNul(null), c).src());
         }
-        return bool(terms.isEmpty() ? "false" : "(" + String.join(" || ", terms) + ")");
+        return known(terms.isEmpty() ? "false" : "(" + String.join(" || ", terms) + ")", v.nul());
     }
 
     /** True if {@code type} can be a group key: a dictionary code or a small integer range. */

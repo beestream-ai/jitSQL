@@ -254,7 +254,7 @@ public final class AggregateKernel {
                 b.append("            for (int row = t; row < rows; row += threads) {\n");
                 b.append(loadsAt("                "));
                 b.append(open);
-                b.append("                    int b = ").append(gid).append(" * ").append(width * l).append(" + lid;\n");
+                b.append("                    int b = ").append(gid.isEmpty() ? "0" : gid).append(" * ").append(width * l).append(" + lid;\n");
                 b.append("                    acc[b] += 1L;\n");
                 for (int s = 1; s < width; s++) {
                     b.append("                    acc[b + ").append(s * l).append("] += ").append(sums.get(s - 1).src()).append(";\n");
@@ -274,7 +274,7 @@ public final class AggregateKernel {
                 b.append("            for (int row = t; row < rows; row += threads) {\n");
                 b.append(loadsAt("                "));
                 b.append(open);
-                b.append("                    int b = ").append(gid).append(" * ").append(width).append(" * threads + t;\n");
+                b.append("                    int b = ").append(gid.isEmpty() ? "0" : gid).append(" * ").append(width).append(" * threads + t;\n");
                 b.append("                    lp.set(b, lp.get(b) + 1L);\n");
                 for (int s = 1; s < width; s++) {
                     String i = "b + " + s + " * threads";

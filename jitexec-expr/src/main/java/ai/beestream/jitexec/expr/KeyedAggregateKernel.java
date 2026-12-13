@@ -29,6 +29,8 @@ public final class KeyedAggregateKernel {
     public final BigInteger maxAbs;
     /** Per sum: its smallest value; a sum whose every value is positive marks the keys that have rows. */
     public final BigInteger[] sumLo;
+    /** Per sum: the largest magnitude one row adds to it. */
+    public final BigInteger[] sumMaxAbs;
     public final Generated kernel;
 
     /** As below; a null {@code key} sums every row into index 0 (an aggregate without groups). */
@@ -51,6 +53,7 @@ public final class KeyedAggregateKernel {
         List<Codegen.Code> codes = sums.stream().map(cg::number).toList();
         sumScales = codes.stream().mapToInt(Codegen.Code::scale).toArray();
         sumLo = codes.stream().map(Codegen.Code::lo).toArray(BigInteger[]::new);
+        sumMaxAbs = codes.stream().map(Codegen.Code::maxAbs).toArray(BigInteger[]::new);
         BigInteger m = BigInteger.ONE;
         for (Codegen.Code c : codes) {
             m = m.max(c.maxAbs());

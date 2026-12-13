@@ -7,7 +7,8 @@ compiles these kernels for the GPU, and the same kernels can run on all CPU core
 
 It is a library, not a database server. You describe a query as a tree of plan nodes (`scan`, `filter`,
 `join`, `aggregate`, `orderBy`, ...), prepare it once and execute it as often as you like. It runs all 22
-TPC-H queries, and every answer is checked against DuckDB at scale factors 10 and 100.
+TPC-H queries, and every answer is checked against DuckDB at scale factors 10 and 100. It also runs all 99
+TPC-DS queries; those answers are checked against DuckDB at scale factor 1 in the CPU modes.
 
 At SF100 on an NVIDIA A100 with a 128-core Arm host (DuckDB 2.0.1, 128 threads, the same Parquet files):
 
@@ -149,7 +150,8 @@ PlanNode q3 = PlanNode.scan("lineitem").filter(gt(col("l_shipdate"), date("1995-
 ```
 
 `jitexec-bench/src/main/java/ai/beestream/jitexec/bench/Tpch.java` has all 22 TPC-H queries written
-this way. It is the most complete reference for the API.
+this way, and `Tpcds.java` all 99 TPC-DS queries. Together they are the most complete reference for the
+API.
 
 ## Supported operators
 
@@ -169,6 +171,23 @@ this way. It is the most complete reference for the API.
 | `orderBy(cols...)`, `limit(n)` | Sort, top-N | `-col` sorts descending; top-N runs on the device |
 | `select(cols...)` | Choose and order output columns | |
 | `project(as(name, expr)...)` | Expressions over the result | On the host; division is allowed here |
+| `unionAll(inputs...)` | `UNION ALL` of results | On the host |
+| `window(name, func, arg, partitionBy, orderBy)` | A window function over a result | On the host: `rank`, `dense_rank`, `row_number`, and `sum`, `avg`, `min`, `max`, `count` over the partition, or up to the row and its peers with an order; `windowRows` frames by rows |
+
+### Operators over results
+
+Once a plan has aggregated, the rest runs on the host over the result rows. There, joins have no
+restrictions:
+
+- Two results join by hashing one of them: inner, left, full outer (`fullJoin`), semi and anti, on any
+  number of keys (`join`, `leftJoin`, `semiJoin`, `antiJoin` with key lists). Without keys, `crossJoin`
+  pairs every row of both.
+- A result joins a scan by one key by reading only the rows whose keys it holds. This is how wide strings
+  (names, descriptions, addresses) reach the output.
+- An aggregate over a result supports every function, NULL-aware.
+
+`INTERSECT` and `EXCEPT` are semi and anti joins of distinct results. `ROLLUP` is a union of aggregates of
+one result, one per prefix of its keys; `Tpcds.rollup` builds it.
 
 ### Aggregates (`Agg`)
 
@@ -179,15 +198,21 @@ this way. It is the most complete reference for the API.
 | `mixed` | As a join build: 1 where a key's values differ (Q21: orders with several suppliers) |
 | `countDistinct` | Alone in its aggregate, up to 16M groups, through a hash set on the device (Q16) |
 | `single` | A value every row of a group shares, checked (Q2's supplier at the lowest cost) |
+| `max`, `stddev` | On the host, over a result |
+
+Grouping by columns that are neither one key nor columns a join on it brings in uses a hash group-by on the
+device: the group columns pack into one 64-bit key, and each group's count and sums add up atomically.
 
 ### Expressions (`Expr`)
 
 - **Values:** `col`, `lit` (integer), `dec` (decimal), `date`, `str`.
-- **Arithmetic:** `add`, `sub`, `mul`, `neg`, exact on integers, dates and decimals. `div` only on the
-  host, in `project`.
+- **Arithmetic:** `add`, `sub`, `mul`, `neg`, exact on integers, dates and decimals; a date plus or minus
+  whole days is a date. `div` only on the host, in `project`.
 - **Comparisons:** `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `between`, `in`.
 - **Logic:** `and`, `or`, `not`, and `when(cond, then, otherwise)` for `CASE`.
 - **Strings:** `like` with `%` and `_`. Equality and `IN` work on any string column.
+- **NULL:** `isNull`, `isNotNull`, `coalesce`, and `nullValue()` for a NULL literal.
+- **On the host only:** `substr`, `lower`, `upper`, `concat`, `abs`, `round`, `sqrt`.
 - **Over the whole result, on the host:** `sumOver`, `maxOver`, for Q11's share of the total and Q15's top
   supplier.
 
@@ -200,6 +225,21 @@ Every value is carried as an exact integer: decimals unscaled, dates as days, st
 Each column takes the narrowest width its Parquet statistics allow, so a discount column uses 1 byte per
 row. Sums are exact. A value outside its column's range, or not exact at its scale, fails the query. So
 does any expression that could overflow 64 bits.
+
+### NULL
+
+A column may hold NULLs when its files mark it optional and their statistics count nulls in it (or do not
+say). Such a column stores NULL as one value above its largest, so NULL groups, sorts and joins like any
+other value and a column without nulls pays nothing. The semantics are SQL's:
+
+- Arithmetic on a NULL gives NULL. Conditions have three values, and a filter keeps only rows where its
+  condition is TRUE; `NOT` of UNKNOWN stays UNKNOWN, and a `CASE` with an UNKNOWN condition takes `ELSE`.
+- A NULL join key matches nothing: inner and semi joins drop the row, anti joins keep it, left joins give
+  it no match.
+- `SUM`, `AVG` and `COUNT(x)` (`Agg.count(name, x)`) skip NULLs. A group with no values gets a NULL sum or
+  average. NULL is its own group.
+- Results sort NULLs last, ascending or descending, as DuckDB does. A sort key ending in `" nulls first"`
+  puts them first.
 
 ## Execution modes
 
@@ -273,22 +313,29 @@ TPC-H queries at SF100 hold 18.6 GB of GPU memory together instead of 55.3 GB. P
 
 ## Limits
 
-- **Joins:**
+- **Joins on the device** (before the plan aggregates; joins of results have no such limits):
   - Inner joins need a unique build side.
   - Key-indexed builds allocate the key's whole range.
   - A multi-key build must be a scan with filters.
   - Left joins work only with an aggregate as the build.
+  - String keys must be the same column on both sides, so that their dictionary codes compare.
 - **Strings:**
   - Strings are dictionary codes, so every distinct value is read at prepare.
   - Device mode matches at most 256 distinct values per column.
   - Wide strings (names, comments) can be tested, or joined after the aggregate, but not grouped by or
     carried through a join.
 - **Values and expressions:**
-  - No nulls; a null fails the decode.
+  - NULLs are read in the CPU and GPU modes, but not yet in device mode, which refuses such columns.
+  - `MIN`, `COUNT(DISTINCT)` and `SINGLE` over a value that may be NULL work only as join builds (`MIN`)
+    or not at all. A sum or average over such a value moves the aggregate's `HAVING`, sort and limit to the
+    host.
   - No division on the device.
   - No `MAX` as a build.
   - `MIN` and `MIXED` only as join builds over 32-bit values.
 - **Collecting every group** (no limit) keeps at most 2M groups, and fails rather than drop any.
+- **Hash group-by:** its group columns must pack into 62 bits. It is checked in the CPU modes; its GPU
+  run is not yet verified.
+- **Repeated subplans:** a plan that uses one result twice (a rollup, a self-join) computes it each time.
 - **Platforms:**
   - The GPU modes are measured on NVIDIA GPUs through TornadoVM's CUDA (PTX) backend. TornadoVM's OpenCL
     and Metal backends are not tested.
@@ -309,6 +356,9 @@ Run TPC-H with the bench runner. It prints one JSON line per run with timings an
 java --add-modules jdk.incubator.vector -cp "jitexec-bench/target/lib/*" ai.beestream.jitexec.bench.Bench \
     --query 6 --sf 10 --data /data/tpch/sf10 --answers /data/answers/sf10 --mode cpu --warmup 3 --runs 9
 ```
+
+TPC-DS runs the same way with `--suite tpcds`. `spike/scripts/gen_tpcds.py` writes its Parquet tables
+with DuckDB's `dsdgen`, and with `--answers` DuckDB's answers to all 99 queries.
 
 On a CUDA machine, `scripts/jitexec.sh` runs the bench under a TornadoVM SDK, and `scripts/core-check.sh`
 runs every query in every mode against DuckDB's answers. Both scripts describe their environment

@@ -17,10 +17,10 @@ import ai.beestream.jitexec.runtime.Query;
 import ai.beestream.jitexec.runtime.Result;
 
 /**
- * Runs TPC-H plans and checks every answer.
+ * Runs TPC-H or TPC-DS plans and checks every answer.
  *
  * <pre>
- *   Bench --data DIR --query Q[,Q...] (1, 3, 4, 5, 6, 10, 12, 14, 19) [--mode resident|streamed|device] [--batch-files 16] [--plans 3] [--runs 9] [--warmup 1] [--sf N] [--answers DIR]
+ *   Bench [--suite tpch|tpcds] --data DIR --query Q[,Q...] (1, 3, 4, 5, 6, 10, 12, 14, 19) [--mode resident|streamed|device] [--batch-files 16] [--plans 3] [--runs 9] [--warmup 1] [--sf N] [--answers DIR]
  *         [--out FILE] [--device 0:0] [--threads N] [--batch-rows N] [--rows-per-thread N] [--cuda-graph true|false]
  *         [--profile]
  * </pre>
@@ -57,13 +57,14 @@ public final class Bench {
                 .withPlans(Integer.parseInt(a.getOrDefault("plans", "3")));
         Path out = a.containsKey("out") ? Path.of(a.get("out")) : null;
 
-        try (Engine engine = new Engine(Tpch.catalog(), Path.of(a.get("data")), o)) {
+        boolean tpcds = a.getOrDefault("suite", "tpch").equals("tpcds");
+        try (Engine engine = new Engine(tpcds ? Tpcds.catalog() : Tpch.catalog(), Path.of(a.get("data")), o)) {
             // Every query is prepared first, so resident ones share the engine's device columns.
             Query[] qs = new Query[queries.length];
             double[] prepareMs = new double[queries.length];
             for (int i = 0; i < queries.length; i++) {
                 long p0 = System.nanoTime();
-                qs[i] = engine.prepare(Tpch.query(queries[i]), mode);
+                qs[i] = engine.prepare(tpcds ? Tpcds.query(queries[i]) : Tpch.query(queries[i]), mode);
                 prepareMs[i] = (System.nanoTime() - p0) / 1e6;
             }
             var ks = ai.beestream.jitexec.expr.KernelCompiler.stats();
@@ -116,6 +117,13 @@ public final class Bench {
                 return "columns " + got.length + " vs " + want.length;
             }
             for (int k = 0; k < got.length; k++) {
+                // A CSV answer writes NULL as an empty field, the empty string as "".
+                if (got[k] == null || want[k] == null) {
+                    if (got[k] != null || want[k] != null) {
+                        bad++;
+                    }
+                    continue;
+                }
                 if (!(got[k] instanceof Number)) {
                     if (!String.valueOf(got[k]).equals(want[k])) {
                         bad++;
@@ -140,6 +148,7 @@ public final class Bench {
         List<String> rec = new java.util.ArrayList<>();
         StringBuilder f = new StringBuilder();
         boolean quoted = false;
+        boolean wasQuoted = false;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             if (quoted) {
@@ -153,12 +162,15 @@ public final class Bench {
                 }
             } else if (c == '"') {
                 quoted = true;
+                wasQuoted = true;
             } else if (c == ',') {
-                rec.add(f.toString());
+                rec.add(field(f, wasQuoted));
                 f.setLength(0);
+                wasQuoted = false;
             } else if (c == '\n') {
-                rec.add(f.toString());
+                rec.add(field(f, wasQuoted));
                 f.setLength(0);
+                wasQuoted = false;
                 out.add(rec.toArray(String[]::new));
                 rec.clear();
             } else if (c != '\r') {
@@ -166,10 +178,15 @@ public final class Bench {
             }
         }
         if (f.length() > 0 || !rec.isEmpty()) {
-            rec.add(f.toString());
+            rec.add(field(f, wasQuoted));
             out.add(rec.toArray(String[]::new));
         }
         return out;
+    }
+
+    /** A field's text; an empty field is NULL unless quoted ({@code ""} is the empty string). */
+    private static String field(StringBuilder f, boolean quoted) {
+        return f.isEmpty() && !quoted ? null : f.toString();
     }
 
     static {

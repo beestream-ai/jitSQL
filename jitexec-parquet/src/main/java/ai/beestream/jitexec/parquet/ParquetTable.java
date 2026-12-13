@@ -56,6 +56,7 @@ public final class ParquetTable {
     private static final ThreadLocal<PageDecoder> DECODER = ThreadLocal.withInitial(PageDecoder::new);
     private static final ThreadLocal<int[]> INTS = ThreadLocal.withInitial(() -> new int[0]);
     private static final ThreadLocal<double[]> DOUBLES = ThreadLocal.withInitial(() -> new double[0]);
+    private static final ThreadLocal<boolean[]> NULLS = ThreadLocal.withInitial(() -> new boolean[0]);
 
     private final TableDef def;
     private final List<RowGroup> rowGroups = new ArrayList<>();
@@ -63,6 +64,8 @@ public final class ParquetTable {
     private final Map<String, Statistics<?>> stats = new HashMap<>();
     private final Map<String, Column> columns = new ConcurrentHashMap<>();
     private final java.util.Set<String> nullable = new java.util.HashSet<>();
+    /** Optional columns whose statistics count nulls, or do not say: their device form is nullable. */
+    private final java.util.Set<String> withNulls = new java.util.HashSet<>();
     /** Columns some row group has no statistics for: their range is the physical type's. */
     private final java.util.Set<String> noStats = new java.util.HashSet<>();
     private final long rows;
@@ -125,6 +128,9 @@ public final class ParquetTable {
                             throw new UnsupportedOperationException("codec " + cc.getCodec() + " in " + f);
                         }
                         Statistics<?> s = cc.getStatistics();
+                        if (nullable.contains(name) && (s == null || !s.isNumNullsSet() || s.getNumNulls() != 0)) {
+                            withNulls.add(name);
+                        }
                         if (s == null || s.isEmpty() || !s.hasNonNullValue()) {
                             noStats.add(name);
                         } else {
@@ -184,7 +190,11 @@ public final class ParquetTable {
             throw new IllegalArgumentException(name + " is a column of " + def.name());
         }
         physical(d.source());
-        Column c = new Column(def.name(), name, SqlType.INTEGER, WireType.narrowest(lo, hi), lo, hi, null);
+        boolean nulls = withNulls.contains(d.source());
+        if (nulls) {
+            hi = nullAbove(name, hi);
+        }
+        Column c = new Column(def.name(), name, SqlType.INTEGER, WireType.narrowest(lo, hi), lo, hi, null, nulls);
         Derivation prev = derivations.putIfAbsent(name, d);
         Column had = columns.putIfAbsent(name, c);
         if (prev != null && !prev.spec().equals(d.spec())) {
@@ -208,9 +218,18 @@ public final class ParquetTable {
         if (prev != null && !prev.equals(source)) {
             throw new IllegalArgumentException(name + " already names " + prev);
         }
-        Column c = new Column(def.name(), name, s.type(), s.wire(), s.lo(), s.hi(), s.dictionary());
+        Column c = new Column(def.name(), name, s.type(), s.wire(), s.lo(), s.hi(), s.dictionary(), s.nullable());
         Column had = columns.putIfAbsent(name, c);
         return had != null ? had : c;
+    }
+
+    /**
+     * True if column {@code name} (of the files, an alias or a derived column) may hold NULLs: its files mark
+     * it optional, and their statistics count nulls in it or do not say. Reads no data.
+     */
+    public boolean mayBeNull(String name) {
+        Derivation d = derivations.get(name);
+        return withNulls.contains(d != null ? d.source() : sourceOf(name));
     }
 
     /** The column of the files that {@code name} reads: itself, or the source of an alias. */
@@ -322,10 +341,6 @@ public final class ParquetTable {
         if (p == null) {
             throw new IllegalArgumentException("no column " + name + " in the files of " + def.name());
         }
-        if (nullable.contains(name)) {
-            // Nulls are not supported yet; a file with optional but null-free columns still decodes.
-            System.err.println("jitexec: " + def.name() + "." + name + " is optional in the files; any null fails the decode");
-        }
         Statistics<?> s = noStats.contains(name) ? null : stats.get(name);
         long lo;
         long hi;
@@ -364,10 +379,26 @@ public final class ParquetTable {
                 dict.freeze();
                 lo = 0;
                 hi = Math.max(0, dict.size() - 1);
+                if (withNulls.contains(name)) {
+                    // NULL is the code after the last string.
+                    hi = dict.size() - 1;
+                }
             }
             default -> throw new IllegalStateException();
         }
-        return new Column(def.name(), name, type, WireType.narrowest(lo, hi), lo, hi, dict);
+        boolean nulls = withNulls.contains(name);
+        if (nulls) {
+            hi = nullAbove(name, hi);
+        }
+        return new Column(def.name(), name, type, WireType.narrowest(lo, hi), lo, hi, dict, nulls);
+    }
+
+    /** The stored NULL of a nullable column whose largest value is {@code hi}: one above it. */
+    private static long nullAbove(String name, long hi) {
+        if (hi == Long.MAX_VALUE) {
+            throw new UnsupportedOperationException(name + " has nulls and values up to the 64-bit maximum: no value is left for NULL");
+        }
+        return hi + 1;
     }
 
     private static long scaled(double v, int scale, RoundingMode mode) {
@@ -407,6 +438,19 @@ public final class ParquetTable {
         return a;
     }
 
+    /** Marks for the null rows of a decode of nullable {@code c}, or null if {@code c} has none. */
+    private static boolean[] nulls(Column c, int n) {
+        if (!c.nullable()) {
+            return null;
+        }
+        boolean[] a = NULLS.get();
+        if (a.length < n) {
+            a = new boolean[n];
+            NULLS.set(a);
+        }
+        return a;
+    }
+
     private static double[] doubles(int n) {
         double[] a = DOUBLES.get();
         if (a.length < n) {
@@ -442,21 +486,50 @@ public final class ParquetTable {
                 case INTEGER, DATE -> {
                     int[] v = ints(n);
                     PageDecoder.Type t = physical.get(c.name()) == PrimitiveTypeName.INT64 ? PageDecoder.Type.INT64 : PageDecoder.Type.INT32;
+                    boolean[] nl = nulls(c, n);
                     dec.optional = ch.optional();
+                    dec.nulls = nl;
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
+                    if (nl != null) {
+                        for (int i = 0; i < n; i++) {
+                            if (nl[i]) {
+                                v[i] = (int) c.nullValue();
+                            }
+                        }
+                    }
                     Narrow.ints(c, v, n, seg, off);
                 }
                 case DECIMAL -> {
                     double[] v = doubles(n);
+                    boolean[] nl = nulls(c, n);
                     dec.optional = ch.optional();
+                    dec.nulls = nl;
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.DOUBLE, n, null, v);
+                    if (nl != null) {
+                        // NULL's stored value, written so that scaling gives it back exactly.
+                        double nv = c.nullValue() / Math.pow(10, c.type().scale());
+                        for (int i = 0; i < n; i++) {
+                            if (nl[i]) {
+                                v[i] = nv;
+                            }
+                        }
+                    }
                     Narrow.decimals(c, v, n, seg, off);
                 }
                 case STRING -> {
                     int[] v = ints(n);
                     dec.code = c.dictionary()::lookup;
+                    boolean[] nl = nulls(c, n);
                     dec.optional = ch.optional();
+                    dec.nulls = nl;
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
+                    if (nl != null) {
+                        for (int i = 0; i < n; i++) {
+                            if (nl[i]) {
+                                v[i] = (int) c.nullValue();
+                            }
+                        }
+                    }
                     Narrow.store(w, v, n, seg, off);
                 }
             }
@@ -476,6 +549,8 @@ public final class ParquetTable {
         SqlType type = def.column(name).type();
         int n = rg.rows();
         Object[] out = new Object[at.length];
+        boolean[] nl = withNulls.contains(name) ? new boolean[n] : null;
+        dec.nulls = nl;
         try {
             switch (type.kind()) {
                 case INTEGER, DATE -> {
@@ -484,6 +559,9 @@ public final class ParquetTable {
                     dec.optional = ch.optional();
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
                     for (int i = 0; i < at.length; i++) {
+                        if (nl != null && nl[at[i]]) {
+                            continue;
+                        }
                         long x = v[at[i]];
                         out[i] = type.kind() == SqlType.Kind.DATE ? (Object) java.time.LocalDate.ofEpochDay(x) : (Object) x;
                     }
@@ -494,6 +572,9 @@ public final class ParquetTable {
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.DOUBLE, n, null, v);
                     double pow = Math.pow(10, type.scale());
                     for (int i = 0; i < at.length; i++) {
+                        if (nl != null && nl[at[i]]) {
+                            continue;
+                        }
                         double d = v[at[i]];
                         long x = Math.round(d * pow);
                         if (x / pow != d) {
@@ -512,7 +593,7 @@ public final class ParquetTable {
                     dec.optional = ch.optional();
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
                     for (int i = 0; i < at.length; i++) {
-                        out[i] = seen.get(v[at[i]]);
+                        out[i] = nl != null && nl[at[i]] ? null : seen.get(v[at[i]]);
                     }
                 }
                 default -> throw new IllegalStateException();
@@ -530,6 +611,8 @@ public final class ParquetTable {
         MemorySegment seg = dst.getSegment();
         WireType w = c.wire();
         int[] v = ints(n);
+        boolean[] nl = withNulls.contains(d.source()) ? nulls(c, n) : null;
+        dec.nulls = nl;
         try {
             if (d.strings() != null) {
                 // Each distinct string (a dictionary entry, or each value of a plain chunk) is tested once.
@@ -542,7 +625,7 @@ public final class ParquetTable {
                 dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
             }
             for (int i = 0; i < n; i++) {
-                long x = d.strings() != null ? v[i] : d.numbers().applyAsLong(v[i]);
+                long x = nl != null && nl[i] ? c.nullValue() : d.strings() != null ? v[i] : d.numbers().applyAsLong(v[i]);
                 if (x < c.lo() || x > c.hi()) {
                     throw outOfRange(c, x);
                 }

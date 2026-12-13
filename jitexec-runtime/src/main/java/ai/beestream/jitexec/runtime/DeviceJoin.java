@@ -149,8 +149,9 @@ final class DeviceJoin implements Query {
                 gs.addWorkerGrid(name + ".reduce", rg);
             } else if (p.sink == JoinPlan.Sink.DISTINCT) {
                 params.set(Params.GRID, ResidentJoin.GRID);
-                dflags = p.addDistinctProbe(new Tasks.Tornado(g, ctx, gs, name), in, slots[0], stride, params);
+                dflags = p.addDistinctProbe(new Tasks.Tornado(g, ctx, gs, name), in, slots[0], slots[1], stride, params);
                 consumed.add(slots[0]);
+                consumed.add(slots[1]);
             } else {
                 List<Object> args = new ArrayList<>(Arrays.asList(in));
                 args.addAll(Arrays.asList(slots));

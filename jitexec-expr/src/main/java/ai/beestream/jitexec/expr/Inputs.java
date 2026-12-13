@@ -103,7 +103,10 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
         return column(p.key()).wire() == WireType.I64 ? "((int) " + off + ")" : off;
     }
 
-    /** The test that probe {@code p}'s key falls in the build range, or null when its statistics say it always does. */
+    /**
+     * The test that probe {@code p}'s key falls in the build range, or null when its statistics say it always
+     * does. A NULL key is outside it: it matches no build row.
+     */
     private String rangeGuard(Probe p) {
         if (p.key() == null) {
             return null;
@@ -111,10 +114,13 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
         Column k = column(p.key());
         List<String> terms = new ArrayList<>();
         String key = read(p.key());
+        if (k.nullable()) {
+            terms.add("(" + key + " != " + k.nullValue() + (k.wire() == WireType.I64 ? "L" : "") + ")");
+        }
         if (k.lo() < p.lo()) {
             terms.add("(" + key + " >= " + p.lo() + (k.wire() == WireType.I64 ? "L" : "") + ")");
         }
-        if (k.hi() > p.hi()) {
+        if (k.valueHi() > p.hi()) {
             terms.add("(" + key + " <= " + p.hi() + (k.wire() == WireType.I64 ? "L" : "") + ")");
         }
         return terms.isEmpty() ? null : String.join(" && ", terms);
@@ -170,20 +176,23 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
                 }
                 int mask = (1 << p.bits()) - 1;
                 String t = "c" + indexOf(p.presence());
+                // A row with a NULL key matches nothing: it skips the walk.
+                List<String> nullKeys = new ArrayList<>();
+                for (String key : p.keys()) {
+                    Column kc = column(key);
+                    if (kc.nullable()) {
+                        nullKeys.add("(" + read(key) + " == " + kc.nullValue() + (kc.wire() == WireType.I64 ? "L" : "") + ")");
+                    }
+                }
                 open.append("int j").append(n).append(" = -1;\n")
-                        .append("int s").append(n).append(" = ").append(HashBuildKernel.hash(own, p.bits())).append(";\n")
-                        .append("boolean w").append(n).append(" = true;\n")
+                        .append("int hs").append(n).append(" = ").append(HashBuildKernel.hash(own, p.bits())).append(";\n")
+                        .append("boolean w").append(n).append(" = ").append(nullKeys.isEmpty() ? "true" : "!(" + String.join(" || ", nullKeys) + ")").append(";\n")
                         .append("for (int q = 0; q <= ").append(mask).append(" && w").append(n).append("; q++) {\n")
-                        .append("int id = ").append(t).append(".get(s").append(n).append(");\n")
+                        .append("int id = ").append(t).append(".get(hs").append(n).append(");\n")
                         .append("if (id < 0) {\nw").append(n).append(" = false;\n")
                         .append("} else if (").append(same).append(") {\nj").append(n).append(" = id;\nw").append(n).append(" = false;\n")
-                        .append("} else {\ns").append(n).append(" = (s").append(n).append(" + 1) & ").append(mask).append(";\n}\n}\n");
-                List<String> terms = new ArrayList<>();
-                terms.add("(j" + n + (p.anti() ? " < 0)" : " >= 0)"));
-                if (n == probes.size() - 1) {
-                    terms.addAll(later);
-                }
-                open.append("if (").append(String.join(" && ", terms)).append(") {\n");
+                        .append("} else {\nhs").append(n).append(" = (hs").append(n).append(" + 1) & ").append(mask).append(";\n}\n}\n");
+                open.append("if ((j").append(n).append(p.anti() ? " < 0" : " >= 0").append(")) {\n");
                 depth++;
                 if (!p.anti()) {
                     // The table column's value is the build row id itself, a key to group by.
@@ -193,6 +202,11 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
                             open.append(columns.get(i).wire() == WireType.I64 ? "long" : "int").append(" v").append(i).append(" = ").append(v).append(";\n");
                         }
                     }
+                }
+                // The tests on joined columns, once this build's are loaded.
+                if (n == probes.size() - 1 && !later.isEmpty()) {
+                    open.append("if (").append(String.join(" && ", later)).append(") {\n");
+                    depth++;
                 }
                 continue;
             }

@@ -32,8 +32,9 @@ final class ResultOps {
             case PlanNode.Aggregate a -> producesResult(a.input());
             case PlanNode.Filter f -> producesResult(f.input()) && (Expr.overResult(f.predicate())
                     || !(f.input() instanceof PlanNode.Aggregate a && !producesResult(a.input()) && JoinPlan.hasJoin(a.input())));
-            case PlanNode.Sort s -> isResultOp(s.input());
-            case PlanNode.Limit l -> isResultOp(l.input());
+            case PlanNode.Sort s -> isResultOp(s.input()) || s.input() instanceof PlanNode.Union;
+            case PlanNode.Limit l -> isResultOp(l.input()) || l.input() instanceof PlanNode.Union;
+            case PlanNode.Window w -> true;
             default -> false;
         };
     }
@@ -50,6 +51,8 @@ final class ResultOps {
             case PlanNode.Filter f -> producesResult(f.input());
             case PlanNode.Derive d -> producesResult(d.input());
             case PlanNode.Scan s -> false;
+            case PlanNode.Union u -> true;
+            case PlanNode.Window w -> true;
         };
     }
 
@@ -63,6 +66,7 @@ final class ResultOps {
             case PlanNode.Filter f -> f.input();
             case PlanNode.Sort s -> s.input();
             case PlanNode.Limit l -> l.input();
+            case PlanNode.Window w -> w.input();
             default -> throw new IllegalArgumentException();
         };
     }
@@ -76,6 +80,7 @@ final class ResultOps {
             case PlanNode.Filter f -> filter(r, f.predicate());
             case PlanNode.Sort s -> new Result(r.columns(), AggregatePlan.sortAndLimit(new ArrayList<>(r.rows()), r.columns(), s.by(), -1));
             case PlanNode.Limit l -> new Result(r.columns(), AggregatePlan.sortAndLimit(new ArrayList<>(r.rows()), r.columns(), List.of(), l.n()));
+            case PlanNode.Window w -> window(r, w);
             default -> throw new IllegalArgumentException();
         };
     }
@@ -93,15 +98,54 @@ final class ResultOps {
     }
 
     private static boolean test(Expr e, Result r, Object[] row) {
+        return Boolean.TRUE.equals(truth(e, r, row));
+    }
+
+    /** SQL's three-valued truth of condition {@code e}: TRUE, FALSE, or null for UNKNOWN. */
+    private static Boolean truth(Expr e, Result r, Object[] row) {
         return switch (e) {
-            case Expr.And a -> test(a.left(), r, row) && test(a.right(), r, row);
-            case Expr.Or o -> test(o.left(), r, row) || test(o.right(), r, row);
-            case Expr.Not n -> !test(n.child(), r, row);
-            case Expr.Like l -> Expr.matches(String.valueOf(eval(l.value(), r, row)), l.pattern());
+            case Expr.And a -> {
+                Boolean x = truth(a.left(), r, row);
+                Boolean y = truth(a.right(), r, row);
+                yield Boolean.FALSE.equals(x) || Boolean.FALSE.equals(y) ? Boolean.FALSE : x == null || y == null ? null : Boolean.TRUE;
+            }
+            case Expr.Or o -> {
+                Boolean x = truth(o.left(), r, row);
+                Boolean y = truth(o.right(), r, row);
+                yield Boolean.TRUE.equals(x) || Boolean.TRUE.equals(y) ? Boolean.TRUE : x == null || y == null ? null : Boolean.FALSE;
+            }
+            case Expr.Not n -> {
+                Boolean x = truth(n.child(), r, row);
+                yield x == null ? null : !x;
+            }
+            case Expr.IsNull n -> eval(n.value(), r, row) == null;
+            case Expr.Like l -> {
+                Object v = eval(l.value(), r, row);
+                yield v == null ? null : Expr.matches(String.valueOf(v), l.pattern());
+            }
+            case Expr.In i -> {
+                Object v = eval(i.value(), r, row);
+                if (v == null) {
+                    yield null;
+                }
+                boolean unknown = false;
+                for (Expr x : i.list()) {
+                    Object w = eval(x, r, row);
+                    if (w == null) {
+                        unknown = true;
+                    } else if (compare(v, w) == 0) {
+                        yield Boolean.TRUE;
+                    }
+                }
+                yield unknown ? null : Boolean.FALSE;
+            }
             case Expr.Cmp c -> {
                 Object x = eval(c.left(), r, row);
                 Object y = eval(c.right(), r, row);
-                int k = x instanceof String || y instanceof String || x instanceof java.time.LocalDate ? asComparable(x).compareTo(y) : num(x).compareTo(num(y));
+                if (x == null || y == null) {
+                    yield null;
+                }
+                int k = compare(x, y);
                 yield switch (c.op()) {
                     case "==" -> k == 0;
                     case "!=" -> k != 0;
@@ -116,6 +160,10 @@ final class ResultOps {
         };
     }
 
+    private static int compare(Object x, Object y) {
+        return x instanceof String || y instanceof String || x instanceof java.time.LocalDate ? asComparable(x).compareTo(y) : num(x).compareTo(num(y));
+    }
+
     @SuppressWarnings("unchecked")
     private static Comparable<Object> asComparable(Object o) {
         return (Comparable<Object>) o;
@@ -124,50 +172,97 @@ final class ResultOps {
     /** Groups the rows by {@code groupBy} (in order of first appearance), with sums, counts and averages. */
     static Result aggregate(Result r, List<String> groupBy, List<Agg> aggs) {
         int[] g = groupBy.stream().mapToInt(c -> index(r, c)).toArray();
-        Map<List<Object>, Object[]> groups = new java.util.LinkedHashMap<>();
+        List<Expr> args = aggs.stream().map(a -> a.arg() == null ? null : resolve(a.arg(), r)).toList();
+        Map<List<Object>, Acc[]> groups = new java.util.LinkedHashMap<>();
+        Map<List<Object>, Object[]> keys = new HashMap<>();
         for (Object[] row : r.rows()) {
             List<Object> key = new ArrayList<>();
-            for (int i : g) {
-                key.add(row[i]);
+            Object[] values = new Object[g.length];
+            for (int i = 0; i < g.length; i++) {
+                values[i] = row[g[i]];
+                key.add(keyOf(row[g[i]]));
             }
-            Object[] acc = groups.computeIfAbsent(key, k -> {
-                Object[] a = new Object[2 * aggs.size()];
-                for (int i = 0; i < aggs.size(); i++) {
-                    a[2 * i] = BigDecimal.ZERO;
-                    a[2 * i + 1] = 0L;
+            keys.putIfAbsent(key, values);
+            Acc[] acc = groups.computeIfAbsent(key, k -> {
+                Acc[] a = new Acc[aggs.size()];
+                for (int i = 0; i < a.length; i++) {
+                    a[i] = new Acc();
                 }
                 return a;
             });
             for (int i = 0; i < aggs.size(); i++) {
-                Agg a = aggs.get(i);
-                if (a.func() != Agg.Func.COUNT) {
-                    acc[2 * i] = ((BigDecimal) acc[2 * i]).add(num(eval(a.arg(), r, row)));
-                }
-                acc[2 * i + 1] = (Long) acc[2 * i + 1] + 1;
+                acc[i].add(args.get(i) == null ? Boolean.TRUE : eval(args.get(i), r, row));
             }
+        }
+        if (groups.isEmpty() && groupBy.isEmpty()) {
+            Acc[] a = new Acc[aggs.size()];
+            for (int i = 0; i < a.length; i++) {
+                a[i] = new Acc();
+            }
+            groups.put(List.of(), a);
+            keys.put(List.of(), new Object[0]);
         }
         List<Object[]> rows = new ArrayList<>();
         groups.forEach((key, acc) -> {
             Object[] o = new Object[groupBy.size() + aggs.size()];
-            for (int i = 0; i < key.size(); i++) {
-                o[i] = key.get(i);
-            }
+            System.arraycopy(keys.get(key), 0, o, 0, groupBy.size());
             for (int i = 0; i < aggs.size(); i++) {
-                Agg a = aggs.get(i);
-                BigDecimal sum = (BigDecimal) acc[2 * i];
-                long n = (Long) acc[2 * i + 1];
-                o[groupBy.size() + i] = switch (a.func()) {
-                    case COUNT -> n;
-                    case SUM -> sum;
-                    case AVG -> sum.divide(BigDecimal.valueOf(n), MathContext.DECIMAL64).doubleValue();
-                    case MIXED, COUNT_DISTINCT, MIN, SINGLE -> throw new UnsupportedOperationException(a.func() + " over a result");
-                };
+                o[groupBy.size() + i] = acc[i].result(aggs.get(i).func());
             }
             rows.add(o);
         });
         List<String> cols = new ArrayList<>(groupBy);
         aggs.forEach(a -> cols.add(a.name()));
         return new Result(cols, rows);
+    }
+
+    /** One aggregate of one group, on the host: NULLs are skipped. */
+    private static final class Acc {
+        long n;
+        BigDecimal sum = BigDecimal.ZERO;
+        BigDecimal squares = BigDecimal.ZERO;
+        Object min;
+        Object max;
+        Set<Object> distinct;
+
+        void add(Object v) {
+            if (v == null) {
+                return;
+            }
+            n++;
+            if (v instanceof Number) {
+                BigDecimal x = num(v);
+                sum = sum.add(x);
+                squares = squares.add(x.multiply(x));
+            }
+            if (!(v instanceof Boolean)) {
+                if (min == null || compare(v, min) < 0) {
+                    min = v;
+                }
+                if (max == null || compare(v, max) > 0) {
+                    max = v;
+                }
+                if (distinct == null) {
+                    distinct = new HashSet<>();
+                }
+                distinct.add(keyOf(v));
+            }
+        }
+
+        Object result(Agg.Func f) {
+            return switch (f) {
+                case COUNT -> n;
+                case SUM -> n == 0 ? null : sum;
+                case AVG -> n == 0 ? null : sum.divide(BigDecimal.valueOf(n), MathContext.DECIMAL64).doubleValue();
+                case MIN -> min;
+                case MAX -> max;
+                case COUNT_DISTINCT -> distinct == null ? 0L : (long) distinct.size();
+                case STDDEV_SAMP -> n < 2 ? null
+                        : Math.sqrt(squares.subtract(sum.multiply(sum).divide(BigDecimal.valueOf(n), MathContext.DECIMAL128))
+                                .divide(BigDecimal.valueOf(n - 1), MathContext.DECIMAL128).max(BigDecimal.ZERO).doubleValue());
+                case MIXED, SINGLE -> throw new UnsupportedOperationException(f + " over a result");
+            };
+        }
     }
 
     private static int index(Result r, String c) {
@@ -226,18 +321,67 @@ final class ResultOps {
             case Expr.Str s -> s.value();
             case Expr.DateLit d -> d.value();
             case Expr.Over o -> over(o, r);
-            case Expr.Neg n -> num(eval(n.child(), r, row)).negate();
+            case Expr.Neg n -> {
+                Object v = eval(n.child(), r, row);
+                yield v == null ? null : num(v).negate();
+            }
             case Expr.Arith a -> {
-                BigDecimal x = num(eval(a.left(), r, row));
-                BigDecimal y = num(eval(a.right(), r, row));
+                Object xv = eval(a.left(), r, row);
+                Object yv = eval(a.right(), r, row);
+                if (xv == null || yv == null) {
+                    yield null;
+                }
+                BigDecimal x = num(xv);
+                BigDecimal y = num(yv);
                 yield switch (a.op()) {
                     case '+' -> x.add(y);
                     case '-' -> x.subtract(y);
                     case '*' -> x.multiply(y);
-                    case '/' -> x.divide(y, MathContext.DECIMAL64);
+                    // Division by zero gives NULL, as in DuckDB.
+                    case '/' -> y.signum() == 0 ? null : x.divide(y, MathContext.DECIMAL64);
                     default -> throw new IllegalArgumentException("operator " + a.op());
                 };
             }
+            case Expr.Null n -> null;
+            case Expr.Substr s -> {
+                Object v = eval(s.value(), r, row);
+                if (v == null) {
+                    yield null;
+                }
+                String t = String.valueOf(v);
+                int from = Math.min(t.length(), Math.max(0, s.from() - 1));
+                yield t.substring(from, Math.min(t.length(), from + s.length()));
+            }
+            case Expr.Round a -> {
+                Object v = eval(a.value(), r, row);
+                yield v == null ? null : num(v).setScale(a.digits(), java.math.RoundingMode.HALF_UP);
+            }
+            case Expr.Sqrt a -> {
+                Object v = eval(a.value(), r, row);
+                yield v == null ? null : num(v).sqrt(java.math.MathContext.DECIMAL128);
+            }
+            case Expr.Abs a -> {
+                Object v = eval(a.value(), r, row);
+                yield v == null ? null : num(v).abs();
+            }
+            case Expr.Upper u -> {
+                Object v = eval(u.value(), r, row);
+                yield v == null ? null : String.valueOf(v).toUpperCase(java.util.Locale.ROOT);
+            }
+            case Expr.Lower l -> {
+                Object v = eval(l.value(), r, row);
+                yield v == null ? null : String.valueOf(v).toLowerCase(java.util.Locale.ROOT);
+            }
+            case Expr.Concat c -> {
+                Object a = eval(c.a(), r, row);
+                Object b = eval(c.b(), r, row);
+                yield a == null || b == null ? null : String.valueOf(a) + b;
+            }
+            case Expr.Coalesce c -> {
+                Object v = eval(c.value(), r, row);
+                yield v != null ? v : eval(c.otherwise(), r, row);
+            }
+            case Expr.Case k -> Boolean.TRUE.equals(truth(k.cond(), r, row)) ? eval(k.then(), r, row) : eval(k.otherwise(), r, row);
             default -> throw new UnsupportedOperationException("in a projection of the result: " + e);
         };
     }
@@ -246,7 +390,11 @@ final class ResultOps {
     private static BigDecimal over(Expr.Over o, Result r) {
         BigDecimal acc = null;
         for (Object[] row : r.rows()) {
-            BigDecimal v = num(eval(o.value(), r, row));
+            Object ov = eval(o.value(), r, row);
+            if (ov == null) {
+                continue;
+            }
+            BigDecimal v = num(ov);
             acc = acc == null ? v : switch (o.func()) {
                 case "sum" -> acc.add(v);
                 case "max" -> acc.max(v);
@@ -266,6 +414,215 @@ final class ResultOps {
         };
     }
 
+    /** {@code UNION ALL} of results: their rows, with the first's column names. */
+    static Result union(List<Result> rs) {
+        List<Object[]> rows = new ArrayList<>();
+        int width = rs.get(0).columns().size();
+        for (Result r : rs) {
+            if (r.columns().size() != width) {
+                throw new IllegalArgumentException("a union of " + width + " and " + r.columns().size() + " columns");
+            }
+            rows.addAll(r.rows());
+        }
+        return new Result(rs.get(0).columns(), rows);
+    }
+
+    /** A value as a join or group key: numbers equal by value whatever their Java type. */
+    /** A number in one form for every scale: no trailing zeros, and never a negative scale (5270, not 5.27E+3). */
+    private static BigDecimal number(BigDecimal b) {
+        BigDecimal n = b.stripTrailingZeros();
+        return n.scale() < 0 ? n.setScale(0) : n;
+    }
+
+    static Object keyOf(Object v) {
+        return switch (v) {
+            case null -> null;
+            case BigDecimal b -> number(b);
+            case Long l -> number(BigDecimal.valueOf(l));
+            case Integer i -> number(BigDecimal.valueOf(i));
+            case Double d -> number(BigDecimal.valueOf(d));
+            default -> v;
+        };
+    }
+
+    /**
+     * Joins two results on the host by hashing the build's keys: inner, left (build columns NULL where no row
+     * matches), semi or anti; no keys joins every pair (a cross join). A NULL key matches nothing.
+     */
+    static Result hashJoin(Result probe, Result build, PlanNode.Join j) {
+        int[] pk = j.probeKeys().stream().mapToInt(c -> index(probe, c)).toArray();
+        int[] bk = j.buildKeys().stream().mapToInt(c -> index(build, c)).toArray();
+        Map<List<Object>, List<Object[]>> table = new HashMap<>();
+        for (Object[] row : build.rows()) {
+            List<Object> key = key(row, bk);
+            if (key != null) {
+                table.computeIfAbsent(key, k -> new ArrayList<>()).add(row);
+            }
+        }
+        boolean adds = j.type() == PlanNode.JoinType.INNER || j.type() == PlanNode.JoinType.LEFT || j.type() == PlanNode.JoinType.FULL;
+        Set<List<Object>> matched = new HashSet<>();
+        List<String> cols = new ArrayList<>(probe.columns());
+        List<Integer> from = new ArrayList<>();
+        if (adds) {
+            for (int i = 0; i < build.columns().size(); i++) {
+                if (!cols.contains(build.columns().get(i))) {
+                    cols.add(build.columns().get(i));
+                    from.add(i);
+                }
+            }
+        }
+        List<Object[]> rows = new ArrayList<>();
+        for (Object[] row : probe.rows()) {
+            List<Object> key = key(row, pk);
+            List<Object[]> match = key == null ? null : table.get(key);
+            switch (j.type()) {
+                case SEMI -> {
+                    if (match != null) {
+                        rows.add(row);
+                    }
+                }
+                case ANTI -> {
+                    if (match == null) {
+                        rows.add(row);
+                    }
+                }
+                case INNER, LEFT, FULL -> {
+                    if (match == null) {
+                        if (j.type() != PlanNode.JoinType.INNER) {
+                            rows.add(java.util.Arrays.copyOf(row, cols.size()));
+                        }
+                        continue;
+                    }
+                    matched.add(key);
+                    for (Object[] b : match) {
+                        Object[] o = java.util.Arrays.copyOf(row, cols.size());
+                        for (int i = 0; i < from.size(); i++) {
+                            o[row.length + i] = b[from.get(i)];
+                        }
+                        rows.add(o);
+                    }
+                }
+            }
+        }
+        if (j.type() == PlanNode.JoinType.FULL) {
+            // The build rows nothing matched, with NULL for the probe's columns.
+            for (Object[] b : build.rows()) {
+                List<Object> key = key(b, bk);
+                if (key != null && matched.contains(key)) {
+                    continue;
+                }
+                Object[] o = new Object[cols.size()];
+                for (int i = 0; i < from.size(); i++) {
+                    o[probe.columns().size() + i] = b[from.get(i)];
+                }
+                rows.add(o);
+            }
+        }
+        return new Result(cols, rows);
+    }
+
+    /** Window function {@code w} over {@code r}: a column added, the rows in their order. */
+    static Result window(Result r, PlanNode.Window w) {
+        int[] part = w.partitionBy().stream().mapToInt(c -> index(r, c)).toArray();
+        Expr arg = w.arg() == null ? null : resolve(w.arg(), r);
+        Map<List<Object>, List<Integer>> parts = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < r.rows().size(); i++) {
+            Object[] row = r.rows().get(i);
+            List<Object> key = new ArrayList<>();
+            for (int p : part) {
+                key.add(keyOf(row[p]));
+            }
+            parts.computeIfAbsent(key, k -> new ArrayList<>()).add(i);
+        }
+        java.util.Comparator<Object[]> order = w.orderBy().isEmpty() ? null : AggregatePlan.comparator(r.columns(), w.orderBy());
+        Object[] out = new Object[r.rows().size()];
+        for (List<Integer> rowsOf : parts.values()) {
+            if (order != null) {
+                rowsOf.sort((a, b) -> order.compare(r.rows().get(a), r.rows().get(b)));
+            }
+            int n = rowsOf.size();
+            switch (w.func()) {
+                case "rank", "dense_rank", "row_number" -> {
+                    int rank = 0;
+                    int dense = 0;
+                    for (int i = 0; i < n; i++) {
+                        boolean peer = i > 0 && order != null && order.compare(r.rows().get(rowsOf.get(i - 1)), r.rows().get(rowsOf.get(i))) == 0;
+                        if (!peer) {
+                            rank = i + 1;
+                            dense++;
+                        }
+                        out[rowsOf.get(i)] = (long) switch (w.func()) {
+                            case "rank" -> rank;
+                            case "dense_rank" -> dense;
+                            default -> i + 1;
+                        };
+                    }
+                }
+                default -> {
+                    Agg.Func f = switch (w.func()) {
+                        case "sum" -> Agg.Func.SUM;
+                        case "avg" -> Agg.Func.AVG;
+                        case "min" -> Agg.Func.MIN;
+                        case "max" -> Agg.Func.MAX;
+                        case "count" -> Agg.Func.COUNT;
+                        default -> throw new UnsupportedOperationException("window function " + w.func());
+                    };
+                    Acc acc = new Acc();
+                    if (order == null) {
+                        for (int i : rowsOf) {
+                            acc.add(arg == null ? Boolean.TRUE : eval(arg, r, r.rows().get(i)));
+                        }
+                        Object v = acc.result(f);
+                        for (int i : rowsOf) {
+                            out[i] = v;
+                        }
+                        continue;
+                    }
+                    for (int i = 0; i < n; i++) {
+                        acc.add(arg == null ? Boolean.TRUE : eval(arg, r, r.rows().get(rowsOf.get(i))));
+                        if (w.rows()) {
+                            out[rowsOf.get(i)] = acc.result(f);
+                            continue;
+                        }
+                        // RANGE: the row's peers are in its frame; they all take the value after the last.
+                        int last = i;
+                        while (last + 1 < n && order.compare(r.rows().get(rowsOf.get(last)), r.rows().get(rowsOf.get(last + 1))) == 0) {
+                            last++;
+                            acc.add(arg == null ? Boolean.TRUE : eval(arg, r, r.rows().get(rowsOf.get(last))));
+                        }
+                        Object v = acc.result(f);
+                        for (int k = i; k <= last; k++) {
+                            out[rowsOf.get(k)] = v;
+                        }
+                        i = last;
+                    }
+                }
+            }
+        }
+        List<String> cols = new ArrayList<>(r.columns());
+        cols.add(w.name());
+        List<Object[]> rows = new ArrayList<>();
+        for (int i = 0; i < out.length; i++) {
+            Object[] o = java.util.Arrays.copyOf(r.rows().get(i), cols.size());
+            o[cols.size() - 1] = out[i];
+            rows.add(o);
+        }
+        return new Result(cols, rows);
+    }
+
+    /** The key of {@code row} at columns {@code at}, or null if any part is NULL. */
+    private static List<Object> key(Object[] row, int[] at) {
+        List<Object> k = new ArrayList<>(at.length);
+        for (int i : at) {
+            Object v = keyOf(row[i]);
+            if (v == null) {
+                return null;
+            }
+            k.add(v);
+        }
+        return k;
+    }
+
     /** Joins the result's rows with {@code j.build()} by looking up their keys; rows without a match drop out. */
     static Result join(Result r, PlanNode.Join j, Engine engine) {
         if (j.type() != PlanNode.JoinType.INNER) {
@@ -274,7 +631,10 @@ final class ResultOps {
         int k = index(r, j.probeKey());
         Set<Long> keys = new HashSet<>();
         for (Object[] row : r.rows()) {
-            keys.add(((Number) row[k]).longValue());
+            // A NULL key matches nothing.
+            if (row[k] != null) {
+                keys.add(((Number) row[k]).longValue());
+            }
         }
         Set<String> have = new HashSet<>(r.columns());
         Map<Long, Map<String, Object>> found = lookup(j.build(), j.buildKey(), keys, engine);
@@ -292,7 +652,7 @@ final class ResultOps {
         cols.addAll(added);
         List<Object[]> rows = new ArrayList<>();
         for (Object[] row : r.rows()) {
-            Map<String, Object> m = found.get(((Number) row[k]).longValue());
+            Map<String, Object> m = row[k] == null ? null : found.get(((Number) row[k]).longValue());
             if (m == null) {
                 continue;
             }
