@@ -180,7 +180,7 @@ td:first-child{font-weight:500}
 </div></section>
 
 <section class="band"><div class="wrap">
-<p class="note">Thresholds, weeks and the engine name (jitexec, a working name) are proposals. jitSparkSql figures are from its phase 0 and phase 1 reports (TPC-H SF10, A100).</p>
+<p class="note">Thresholds, weeks and the engine name (jitSQL, a working name) are proposals. jitSparkSql figures are from its phase 0 and phase 1 reports (TPC-H SF10, A100).</p>
 </div></section>
 
 <script>
@@ -204,7 +204,7 @@ document.getElementById('tl').innerHTML=rows.map(r=>{
 document.getElementById('ticks').innerHTML=[1,5,13,25,37,48].map(w=>w===48?`<span style="right:0;transform:none">wk 48</span>`:`<span style="left:${pct(w)}%">wk ${w}</span>`).join('');
 
 const ph=[
- {t:'1. Core library',w:'Weeks 5 to 10',g:['Split jitSparkSql into jitexec-columnar, -expr, -runtime and -kernels, with no Spark dependency; jitSparkSql depends on them.','Java PlanNode API; the spike harness rewritten on it.','Recorded performance run per merge on the four spike queries, as jitllm records its runs.'],x:'Exit: spike numbers reproduced on the library, jitSparkSql tests pass.'},
+ {t:'1. Core library',w:'Weeks 5 to 10',g:['Split jitSparkSql into jitsql-columnar, -expr, -runtime and -kernels, with no Spark dependency; jitSparkSql depends on them.','Java PlanNode API; the spike harness rewritten on it.','Recorded performance run per merge on the four spike queries, as jitllm records its runs.'],x:'Exit: spike numbers reproduced on the library, jitSparkSql tests pass.'},
  {t:'2. Device-resident pipelines',w:'Weeks 9 to 16',g:['Operators pass device columns; a scan uploads once per query.','Pipeline capture into one TaskGraph, plan cache keyed by shape, CUDA graph replay.','Device Parquet decode: fixed width, dictionary, RLE.','Pinned staging and one stream per pipeline, from the upstream track.'],x:'Exit: all four spike queries at least at Velox CPU parity end to end at SF100.'},
  {t:'3. Operator breadth',w:'Weeks 17 to 28',g:['Joins of every type, sort, top-N, window, decimal128, timestamps, strings.','Spill to host and disk; per-query device budget and admission.','Substrait importer; Spark and Presto function registries.'],x:'Exit: TPC-H 22 of 22 correct at SF100; full table vs Velox CPU and Velox + cuDF.'},
  {t:'4. Scale out and front ends',w:'Weeks 29 to 38',g:['Columnar exchange: NCCL inside a node, Arrow Flight across nodes.','Spark Connect server; jitSparkSql moves onto the engine.','Multi-GPU TPC-H on s3 (4× A6000), in one exclusive 6-hour booking per campaign.'],x:'Exit: TPC-H SF1000 across 4 GPUs, compared with Velox on the same host.'},

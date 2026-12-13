@@ -1,5 +1,5 @@
 #!/bin/bash
-# jitexec on the TPC-H plans (QUERIES) in each mode (MODES, default all three), at SF10 and SF100 (SFS).
+# jitSQL on the TPC-H plans (QUERIES) in each mode (MODES, default all three), at SF10 and SF100 (SFS).
 # Streamed runs warm up longer: the host decoder needs a few runs before the JIT has compiled it.
 set -u
 VX=${VX:-$HOME/vx}
@@ -13,7 +13,7 @@ for sf in $SFS; do
       bash "$VX/scripts/machine_idle.sh" gpu > /dev/null
       if [ $mode = resident ]; then w=2; else w=6; fi
       echo "CFG sf$sf q$q $mode"
-      bash "$VX/jitexec/scripts/jitexec.sh" run $sf $q --mode $mode --warmup $w --runs 9 --threads 128 2>&1 | grep -E '^\{|Exception|Error'
+      bash "$VX/jitsql/scripts/jitsql.sh" run $sf $q --mode $mode --warmup $w --runs 9 --threads 128 2>&1 | grep -E '^\{|Exception|Error'
     done
   done
 done

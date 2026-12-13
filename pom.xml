@@ -3,20 +3,20 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
-    <groupId>ai.beestream.jitexec</groupId>
-    <artifactId>jitexec-parent</artifactId>
+    <groupId>ai.beestream.jitsql</groupId>
+    <artifactId>jitsql-parent</artifactId>
     <version>0.1.0-SNAPSHOT</version>
     <packaging>pom</packaging>
-    <name>jitexec</name>
+    <name>jitSQL</name>
     <description>A columnar SQL engine whose operators are Java kernels compiled for the GPU by TornadoVM</description>
 
     <modules>
-        <module>jitexec-columnar</module>
-        <module>jitexec-kernels</module>
-        <module>jitexec-expr</module>
-        <module>jitexec-parquet</module>
-        <module>jitexec-runtime</module>
-        <module>jitexec-bench</module>
+        <module>jitsql-columnar</module>
+        <module>jitsql-kernels</module>
+        <module>jitsql-expr</module>
+        <module>jitsql-parquet</module>
+        <module>jitsql-runtime</module>
+        <module>jitsql-bench</module>
     </modules>
 
     <properties>
@@ -94,7 +94,7 @@
                     <configuration>
                         <argLine>--add-modules jdk.incubator.vector</argLine>
                         <systemPropertyVariables>
-                            <jitexec.kernelCache>off</jitexec.kernelCache>
+                            <jitsql.kernelCache>off</jitsql.kernelCache>
                         </systemPropertyVariables>
                     </configuration>
                 </plugin>

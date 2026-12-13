@@ -1,0 +1,642 @@
+package ai.beestream.jitsql.parquet;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.foreign.MemorySegment;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.channels.FileChannel;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+import org.apache.parquet.ParquetReadOptions;
+import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.io.LocalInputFile;
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
+
+import ai.beestream.jitsql.columnar.Column;
+import ai.beestream.jitsql.columnar.Dictionary;
+import ai.beestream.jitsql.columnar.SqlType;
+import ai.beestream.jitsql.columnar.TableDef;
+import ai.beestream.jitsql.columnar.WireType;
+import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
+
+/**
+ * The Parquet files of one table directory ({@code *.parquet}, in name order). Opening reads only the
+ * footers: row groups, where each column chunk lives, and each column's statistics. Columns are then decoded
+ * one (row group, column) at a time, so decoding spreads over many threads, straight into device arrays.
+ *
+ * <p>Supported: flat, required columns; Snappy or no compression; PLAIN and dictionary encodings. INT64
+ * values must fit 32 bits.
+ */
+public final class ParquetTable {
+    /**
+     * Where one column chunk lives: its first byte, its size, and whether it starts with a dictionary page; for
+     * integer columns with statistics, its smallest and largest value (else {@code min > max}).
+     */
+    public record Chunk(long start, long size, long firstDataPage, boolean dictionary, long min, long max, long rawSize, boolean optional) {
+    }
+
+    /** One row group of one file. */
+    public record RowGroup(Path file, int index, int rows, Map<String, Chunk> chunks, boolean snappy) {
+    }
+
+    private static final Map<Path, FileChannel> CHANNELS = new ConcurrentHashMap<>();
+    private static final ThreadLocal<PageDecoder> DECODER = ThreadLocal.withInitial(PageDecoder::new);
+    private static final ThreadLocal<int[]> INTS = ThreadLocal.withInitial(() -> new int[0]);
+    private static final ThreadLocal<double[]> DOUBLES = ThreadLocal.withInitial(() -> new double[0]);
+    private static final ThreadLocal<boolean[]> NULLS = ThreadLocal.withInitial(() -> new boolean[0]);
+
+    private final TableDef def;
+    private final List<RowGroup> rowGroups = new ArrayList<>();
+    private final Map<String, PrimitiveTypeName> physical = new HashMap<>();
+    private final Map<String, Statistics<?>> stats = new HashMap<>();
+    private final Map<String, Column> columns = new ConcurrentHashMap<>();
+    private final java.util.Set<String> nullable = new java.util.HashSet<>();
+    /** Optional columns whose statistics count nulls, or do not say: their device form is nullable. */
+    private final java.util.Set<String> withNulls = new java.util.HashSet<>();
+    /** Columns some row group has no statistics for: their range is the physical type's. */
+    private final java.util.Set<String> noStats = new java.util.HashSet<>();
+    private final long rows;
+    /** Top-level column names in file schema order: a column's position is its index in libcudf reads. */
+    private final List<String> fieldOrder = new ArrayList<>();
+
+    private ParquetTable(TableDef def, Path dir) throws IOException {
+        this.def = def;
+        List<Path> files = new ArrayList<>();
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir, "*.parquet")) {
+            ds.forEach(files::add);
+        }
+        if (files.isEmpty()) {
+            throw new IOException("no Parquet files in " + dir);
+        }
+        files.sort(null);
+        long n = 0;
+        for (Path f : files) {
+            try (ParquetFileReader r = ParquetFileReader.open(new LocalInputFile(f), ParquetReadOptions.builder().build())) {
+                if (fieldOrder.isEmpty()) {
+                    r.getFileMetaData().getSchema().getFields().forEach(t -> fieldOrder.add(t.getName()));
+                } else {
+                    List<String> order = new ArrayList<>();
+                    r.getFileMetaData().getSchema().getFields().forEach(t -> order.add(t.getName()));
+                    if (!order.equals(fieldOrder)) {
+                        throw new IllegalStateException(f + " orders its columns differently from the table's other files");
+                    }
+                }
+                r.getFileMetaData().getSchema().getColumns().forEach(c -> {
+                    String name = String.join(".", c.getPath());
+                    PrimitiveTypeName t = c.getPrimitiveType().getPrimitiveTypeName();
+                    PrimitiveTypeName seen = physical.putIfAbsent(name, t);
+                    if (seen != null && seen != t) {
+                        throw new IllegalStateException(name + " is " + seen + " in one file and " + t + " in " + f);
+                    }
+                    if (c.getMaxRepetitionLevel() != 0 || c.getMaxDefinitionLevel() != 0) {
+                        // Optional columns are read as required: a null fails the row count check while decoding.
+                        nullable.add(name);
+                    }
+                });
+                List<BlockMetaData> blocks = r.getRowGroups();
+                for (int i = 0; i < blocks.size(); i++) {
+                    Map<String, Chunk> chunks = new HashMap<>();
+                    boolean snappy = false;
+                    for (ColumnChunkMetaData cc : blocks.get(i).getColumns()) {
+                        String name = cc.getPath().toDotString();
+                        Statistics<?> cs = cc.getStatistics();
+                        long min = 1;
+                        long max = 0;
+                        if (cs != null && !cs.isEmpty() && cs.hasNonNullValue() && cs.genericGetMin() instanceof Number lo
+                                && cs.genericGetMax() instanceof Number hi && !(lo instanceof Double)) {
+                            min = lo.longValue();
+                            max = hi.longValue();
+                        }
+                        chunks.put(name, new Chunk(cc.getStartingPos(), cc.getTotalSize(), cc.getFirstDataPageOffset(), cc.hasDictionaryPage(), min, max,
+                                cc.getTotalUncompressedSize(), nullable.contains(name)));
+                        if (cc.getCodec() == CompressionCodecName.SNAPPY) {
+                            snappy = true;
+                        } else if (cc.getCodec() != CompressionCodecName.UNCOMPRESSED) {
+                            throw new UnsupportedOperationException("codec " + cc.getCodec() + " in " + f);
+                        }
+                        Statistics<?> s = cc.getStatistics();
+                        if (nullable.contains(name) && (s == null || !s.isNumNullsSet() || s.getNumNulls() != 0)) {
+                            withNulls.add(name);
+                        }
+                        if (s == null || s.isEmpty() || !s.hasNonNullValue()) {
+                            noStats.add(name);
+                        } else {
+                            stats.merge(name, s.copy(), ParquetTable::union);
+                        }
+                    }
+                    int rgRows = Math.toIntExact(blocks.get(i).getRowCount());
+                    rowGroups.add(new RowGroup(f, i, rgRows, chunks, snappy));
+                    n += rgRows;
+                }
+            }
+        }
+        rows = n;
+    }
+
+    public static ParquetTable open(TableDef def, Path dir) {
+        try {
+            return new ParquetTable(def, dir);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static Statistics<?> union(Statistics<?> a, Statistics<?> b) {
+        a.mergeStatistics(b);
+        return a;
+    }
+
+    public TableDef def() {
+        return def;
+    }
+
+    public long rows() {
+        return rows;
+    }
+
+    public List<RowGroup> rowGroups() {
+        return rowGroups;
+    }
+
+    /**
+     * How a derived column is computed from one source column, row by row: a function of a string (a test of a
+     * column too wide for a dictionary, giving 1 or 0, or the number its leading digits spell), or a function of
+     * an integer or date (the year of a date). {@code spec} describes it for generators that compute it elsewhere, such as on the device.
+     */
+    public record Derivation(String source, java.util.function.ToLongFunction<String> strings, java.util.function.LongUnaryOperator numbers, Object spec) {
+    }
+
+    private final Map<String, Derivation> derivations = new ConcurrentHashMap<>();
+
+    /**
+     * Declares the derived integer column {@code name}, with values in {@code [lo, hi]}: decoding it reads
+     * {@code d.source()} and applies {@code d}. Declaring the same name again returns the first column.
+     */
+    public Column derive(String name, Derivation d, long lo, long hi) {
+        if (def.has(name)) {
+            throw new IllegalArgumentException(name + " is a column of " + def.name());
+        }
+        physical(d.source());
+        boolean nulls = withNulls.contains(d.source());
+        if (nulls) {
+            hi = nullAbove(name, hi);
+        }
+        Column c = new Column(def.name(), name, SqlType.INTEGER, WireType.narrowest(lo, hi), lo, hi, null, nulls);
+        Derivation prev = derivations.putIfAbsent(name, d);
+        Column had = columns.putIfAbsent(name, c);
+        if (prev != null && !prev.spec().equals(d.spec())) {
+            throw new IllegalArgumentException("derived column " + name + " is declared twice, differently");
+        }
+        return had != null ? had : c;
+    }
+
+    private final Map<String, String> aliases = new ConcurrentHashMap<>();
+
+    /**
+     * Declares {@code name} as another name for column {@code source}, with its type, range and dictionary, so
+     * that one table can play two parts in a plan (the supplier's nation and the customer's).
+     */
+    public Column alias(String name, String source) {
+        if (def.has(name)) {
+            throw new IllegalArgumentException(name + " is a column of " + def.name());
+        }
+        Column s = column(source);
+        String prev = aliases.putIfAbsent(name, source);
+        if (prev != null && !prev.equals(source)) {
+            throw new IllegalArgumentException(name + " already names " + prev);
+        }
+        Column c = new Column(def.name(), name, s.type(), s.wire(), s.lo(), s.hi(), s.dictionary(), s.nullable());
+        Column had = columns.putIfAbsent(name, c);
+        return had != null ? had : c;
+    }
+
+    /**
+     * True if column {@code name} (of the files, an alias or a derived column) may hold NULLs: its files mark
+     * it optional, and their statistics count nulls in it or do not say. Reads no data.
+     */
+    public boolean mayBeNull(String name) {
+        Derivation d = derivations.get(name);
+        return withNulls.contains(d != null ? d.source() : sourceOf(name));
+    }
+
+    /** The column of the files that {@code name} reads: itself, or the source of an alias. */
+    public String sourceOf(String name) {
+        return aliases.getOrDefault(name, name);
+    }
+
+    /** How {@code name} is derived, or null for a column of the files. */
+    public Derivation derivation(String name) {
+        return derivations.get(name);
+    }
+
+    /** Tables with at most this many rows keep every string column as dictionary codes. */
+    public static final long WIDE_ROWS = 1 << 16;
+
+    /**
+     * True if string column {@code name} of a table of more than {@link #WIDE_ROWS} rows is stored without a
+     * dictionary in some row group: its values are mostly distinct (names, comments), so it is read through
+     * predicates on it, not as dictionary codes.
+     */
+    public boolean wideString(String name) {
+        if (!def.has(name) || def.column(name).type().kind() != SqlType.Kind.STRING || rows() <= WIDE_ROWS) {
+            return false;
+        }
+        for (RowGroup rg : rowGroups) {
+            if (!rg.chunks().get(name).dictionary()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Uncompressed bytes of column {@code name} in row group {@code rg}. */
+    public long rawBytes(RowGroup rg, String name) {
+        return rg.chunks().get(name).rawSize();
+    }
+
+    /** A file of the table and its rows. */
+    public record FileRows(Path file, long rows) {
+    }
+
+    /** The table's files in order, with their rows. */
+    public List<FileRows> files() {
+        java.util.LinkedHashMap<Path, Long> m = new java.util.LinkedHashMap<>();
+        rowGroups.forEach(rg -> m.merge(rg.file(), (long) rg.rows(), Long::sum));
+        List<FileRows> out = new ArrayList<>();
+        m.forEach((f, n) -> out.add(new FileRows(f, n)));
+        return out;
+    }
+
+    /** The position of top-level column {@code name} in the files' schema. */
+    public int fieldIndex(String name) {
+        int i = fieldOrder.indexOf(sourceOf(name));
+        if (i < 0) {
+            throw new IllegalArgumentException("no column " + name + " in the files of " + def.name());
+        }
+        return i;
+    }
+
+    /** The Parquet physical type of {@code name}. */
+    public PrimitiveTypeName physical(String name) {
+        PrimitiveTypeName p = physical.get(sourceOf(name));
+        if (p == null) {
+            throw new IllegalArgumentException("no column " + name + " in the files of " + def.name());
+        }
+        return p;
+    }
+
+    /** Consecutive row groups, each run at most {@code maxRows} rows (a single larger row group is its own run). */
+    public List<List<RowGroup>> batches(int maxRows) {
+        List<List<RowGroup>> out = new ArrayList<>();
+        List<RowGroup> cur = new ArrayList<>();
+        long curRows = 0;
+        for (RowGroup rg : rowGroups) {
+            if (curRows + rg.rows() > maxRows && !cur.isEmpty()) {
+                out.add(cur);
+                cur = new ArrayList<>();
+                curRows = 0;
+            }
+            cur.add(rg);
+            curRows += rg.rows();
+        }
+        if (!cur.isEmpty()) {
+            out.add(cur);
+        }
+        return out;
+    }
+
+    /**
+     * The device form of {@code name}: its value range from the statistics (scaled for decimals) and the
+     * narrowest wire width that holds it. A string column's dictionary is filled from every row group's
+     * dictionary page (or values) and frozen. Computed once per column.
+     */
+    public Column column(String name) {
+        Column c = columns.get(name);
+        if (c == null) {
+            c = describe(name);
+            Column prev = columns.putIfAbsent(name, c);
+            if (prev != null) {
+                c = prev;
+            }
+        }
+        return c;
+    }
+
+    private Column describe(String name) {
+        SqlType type = def.column(name).type();
+        PrimitiveTypeName p = physical.get(name);
+        if (p == null) {
+            throw new IllegalArgumentException("no column " + name + " in the files of " + def.name());
+        }
+        Statistics<?> s = noStats.contains(name) ? null : stats.get(name);
+        long lo;
+        long hi;
+        Dictionary dict = null;
+        switch (type.kind()) {
+            case INTEGER, DATE -> {
+                if (p != PrimitiveTypeName.INT32 && p != PrimitiveTypeName.INT64) {
+                    throw new UnsupportedOperationException(name + ": " + type + " stored as " + p);
+                }
+                if (s != null) {
+                    lo = ((Number) s.genericGetMin()).longValue();
+                    hi = ((Number) s.genericGetMax()).longValue();
+                } else {
+                    lo = Integer.MIN_VALUE;
+                    hi = Integer.MAX_VALUE;
+                }
+            }
+            case DECIMAL -> {
+                if (p != PrimitiveTypeName.DOUBLE) {
+                    throw new UnsupportedOperationException(name + ": " + type + " stored as " + p);
+                }
+                if (s != null) {
+                    lo = scaled((Double) s.genericGetMin(), type.scale(), RoundingMode.FLOOR);
+                    hi = scaled((Double) s.genericGetMax(), type.scale(), RoundingMode.CEILING);
+                } else {
+                    lo = Long.MIN_VALUE;
+                    hi = Long.MAX_VALUE;
+                }
+            }
+            case STRING -> {
+                if (p != PrimitiveTypeName.BINARY) {
+                    throw new UnsupportedOperationException(name + ": string stored as " + p);
+                }
+                dict = new Dictionary();
+                fillDictionary(name, dict);
+                dict.freeze();
+                lo = 0;
+                hi = Math.max(0, dict.size() - 1);
+                if (withNulls.contains(name)) {
+                    // NULL is the code after the last string.
+                    hi = dict.size() - 1;
+                }
+            }
+            default -> throw new IllegalStateException();
+        }
+        boolean nulls = withNulls.contains(name);
+        if (nulls) {
+            hi = nullAbove(name, hi);
+        }
+        return new Column(def.name(), name, type, WireType.narrowest(lo, hi), lo, hi, dict, nulls);
+    }
+
+    /** The stored NULL of a nullable column whose largest value is {@code hi}: one above it. */
+    private static long nullAbove(String name, long hi) {
+        if (hi == Long.MAX_VALUE) {
+            throw new UnsupportedOperationException(name + " has nulls and values up to the 64-bit maximum: no value is left for NULL");
+        }
+        return hi + 1;
+    }
+
+    private static long scaled(double v, int scale, RoundingMode mode) {
+        return new BigDecimal(v).movePointRight(scale).setScale(0, mode).longValueExact();
+    }
+
+    private void fillDictionary(String name, Dictionary dict) {
+        PageDecoder dec = DECODER.get();
+        try {
+            for (RowGroup rg : rowGroups) {
+                Chunk c = rg.chunks().get(name);
+                int size = Math.toIntExact(c.dictionary() ? c.firstDataPage() - c.start() : c.size());
+                dec.optional = c.optional();
+                dec.strings(channel(rg.file()), c.start(), size, rg.snappy(), rg.rows(), dict::add);
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    static FileChannel channel(Path f) {
+        return CHANNELS.computeIfAbsent(f, p -> {
+            try {
+                return FileChannel.open(p, StandardOpenOption.READ);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
+    }
+
+    private static int[] ints(int n) {
+        int[] a = INTS.get();
+        if (a.length < n) {
+            a = new int[n];
+            INTS.set(a);
+        }
+        return a;
+    }
+
+    /** Marks for the null rows of a decode of nullable {@code c}, or null if {@code c} has none. */
+    private static boolean[] nulls(Column c, int n) {
+        if (!c.nullable()) {
+            return null;
+        }
+        boolean[] a = NULLS.get();
+        if (a.length < n) {
+            a = new boolean[n];
+            NULLS.set(a);
+        }
+        return a;
+    }
+
+    private static double[] doubles(int n) {
+        double[] a = DOUBLES.get();
+        if (a.length < n) {
+            a = new double[n];
+            DOUBLES.set(a);
+        }
+        return a;
+    }
+
+    /**
+     * Decodes column {@code c} of row group {@code rg} into {@code dst} at row {@code off}, as device values of
+     * the column's wire width. Every value is checked: within the column's range, and for decimals exact at the
+     * column's scale. A value that fails is an error, never a silent rounding.
+     */
+    public void decode(RowGroup rg, Column c, TornadoNativeArray dst, int off) {
+        Derivation d = derivations.get(c.name());
+        if (d != null) {
+            decodeDerived(rg, c, d, dst, off);
+            return;
+        }
+        String src = aliases.get(c.name());
+        if (src != null) {
+            decode(rg, column(src), dst, off);
+            return;
+        }
+        Chunk ch = rg.chunks().get(c.name());
+        PageDecoder dec = DECODER.get();
+        int n = rg.rows();
+        MemorySegment seg = dst.getSegment();
+        WireType w = c.wire();
+        try {
+            switch (c.type().kind()) {
+                case INTEGER, DATE -> {
+                    int[] v = ints(n);
+                    PageDecoder.Type t = physical.get(c.name()) == PrimitiveTypeName.INT64 ? PageDecoder.Type.INT64 : PageDecoder.Type.INT32;
+                    boolean[] nl = nulls(c, n);
+                    dec.optional = ch.optional();
+                    dec.nulls = nl;
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
+                    if (nl != null) {
+                        for (int i = 0; i < n; i++) {
+                            if (nl[i]) {
+                                v[i] = (int) c.nullValue();
+                            }
+                        }
+                    }
+                    Narrow.ints(c, v, n, seg, off);
+                }
+                case DECIMAL -> {
+                    double[] v = doubles(n);
+                    boolean[] nl = nulls(c, n);
+                    dec.optional = ch.optional();
+                    dec.nulls = nl;
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.DOUBLE, n, null, v);
+                    if (nl != null) {
+                        // NULL's stored value, written so that scaling gives it back exactly.
+                        double nv = c.nullValue() / Math.pow(10, c.type().scale());
+                        for (int i = 0; i < n; i++) {
+                            if (nl[i]) {
+                                v[i] = nv;
+                            }
+                        }
+                    }
+                    Narrow.decimals(c, v, n, seg, off);
+                }
+                case STRING -> {
+                    int[] v = ints(n);
+                    dec.code = c.dictionary()::lookup;
+                    boolean[] nl = nulls(c, n);
+                    dec.optional = ch.optional();
+                    dec.nulls = nl;
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
+                    if (nl != null) {
+                        for (int i = 0; i < n; i++) {
+                            if (nl[i]) {
+                                v[i] = (int) c.nullValue();
+                            }
+                        }
+                    }
+                    Narrow.store(w, v, n, seg, off);
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * The values of column {@code name} in row group {@code rg} at rows {@code at}, as Java values: {@code Long}
+     * for integers, {@code LocalDate} for dates, {@code BigDecimal} (exact at the column's scale) for decimals and
+     * {@code String} for strings. Reads without a dictionary, for the few rows a result looks up.
+     */
+    public Object[] values(RowGroup rg, String name, int[] at) {
+        Chunk ch = rg.chunks().get(name);
+        PageDecoder dec = DECODER.get();
+        SqlType type = def.column(name).type();
+        int n = rg.rows();
+        Object[] out = new Object[at.length];
+        boolean[] nl = withNulls.contains(name) ? new boolean[n] : null;
+        dec.nulls = nl;
+        try {
+            switch (type.kind()) {
+                case INTEGER, DATE -> {
+                    int[] v = new int[n];
+                    PageDecoder.Type t = physical(name) == PrimitiveTypeName.INT64 ? PageDecoder.Type.INT64 : PageDecoder.Type.INT32;
+                    dec.optional = ch.optional();
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
+                    for (int i = 0; i < at.length; i++) {
+                        if (nl != null && nl[at[i]]) {
+                            continue;
+                        }
+                        long x = v[at[i]];
+                        out[i] = type.kind() == SqlType.Kind.DATE ? (Object) java.time.LocalDate.ofEpochDay(x) : (Object) x;
+                    }
+                }
+                case DECIMAL -> {
+                    double[] v = new double[n];
+                    dec.optional = ch.optional();
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.DOUBLE, n, null, v);
+                    double pow = Math.pow(10, type.scale());
+                    for (int i = 0; i < at.length; i++) {
+                        if (nl != null && nl[at[i]]) {
+                            continue;
+                        }
+                        double d = v[at[i]];
+                        long x = Math.round(d * pow);
+                        if (x / pow != d) {
+                            throw new IllegalStateException(def.name() + "." + name + " value " + d + " is not exact at scale " + type.scale());
+                        }
+                        out[i] = BigDecimal.valueOf(x, type.scale());
+                    }
+                }
+                case STRING -> {
+                    int[] v = new int[n];
+                    List<String> seen = new ArrayList<>();
+                    dec.code = s -> {
+                        seen.add(s);
+                        return seen.size() - 1;
+                    };
+                    dec.optional = ch.optional();
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
+                    for (int i = 0; i < at.length; i++) {
+                        out[i] = nl != null && nl[at[i]] ? null : seen.get(v[at[i]]);
+                    }
+                }
+                default -> throw new IllegalStateException();
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return out;
+    }
+
+    private void decodeDerived(RowGroup rg, Column c, Derivation d, TornadoNativeArray dst, int off) {
+        Chunk ch = rg.chunks().get(d.source());
+        PageDecoder dec = DECODER.get();
+        int n = rg.rows();
+        MemorySegment seg = dst.getSegment();
+        WireType w = c.wire();
+        int[] v = ints(n);
+        boolean[] nl = withNulls.contains(d.source()) ? nulls(c, n) : null;
+        dec.nulls = nl;
+        try {
+            if (d.strings() != null) {
+                // Each distinct string (a dictionary entry, or each value of a plain chunk) is tested once.
+                dec.code = s -> Math.toIntExact(d.strings().applyAsLong(s));
+                dec.optional = ch.optional();
+                dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
+            } else {
+                PageDecoder.Type t = physical(d.source()) == PrimitiveTypeName.INT64 ? PageDecoder.Type.INT64 : PageDecoder.Type.INT32;
+                dec.optional = ch.optional();
+                dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
+            }
+            for (int i = 0; i < n; i++) {
+                long x = nl != null && nl[i] ? c.nullValue() : d.strings() != null ? v[i] : d.numbers().applyAsLong(v[i]);
+                if (x < c.lo() || x > c.hi()) {
+                    throw outOfRange(c, x);
+                }
+                w.set(seg, (long) off + i, x);
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static IllegalStateException outOfRange(Column c, long x) {
+        return new IllegalStateException(c.table() + "." + c.name() + " value " + x + " is outside its statistics' range [" + c.lo() + ", " + c.hi() + "]");
+    }
+}

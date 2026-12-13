@@ -1,6 +1,6 @@
-# jitexec: a JIT-compiled columnar query engine for GPUs and CPUs, in Java
+# jitSQL: a JIT-compiled columnar query engine for GPUs and CPUs, in Java
 
-jitexec runs analytical queries over Parquet files. It turns each query plan into Java kernels: one fused
+jitSQL runs analytical queries over Parquet files. It turns each query plan into Java kernels: one fused
 kernel per pipeline that filters, joins and aggregates in a single pass, specialised to the query's
 expressions and to the storage width of each column. [TornadoVM](https://github.com/beehive-lab/TornadoVM)
 compiles these kernels for the GPU. On the CPU the same kernels run on every core, with their row tests
@@ -20,7 +20,7 @@ What it runs, every answer checked against DuckDB:
 Headline numbers, TPC-H SF100 on an NVIDIA A100 with a 128-core Arm host (DuckDB 2.0.1 with 128 threads, the
 same Parquet files; details in [Performance](#performance)):
 
-- With the tables resident on the GPU, jitexec is faster than DuckDB on 20 of the 21 measured queries, and
+- With the tables resident on the GPU, jitSQL is faster than DuckDB on 20 of the 21 measured queries, and
   more than 10× faster on 17. Q6 takes 4.5 ms against 431 ms, and Q21 58 ms against 3.2 s.
 - Reading the files on every run, as DuckDB does, it is faster on 13 of 21.
 - On the CPU alone, with the data decoded in memory, it is faster than DuckDB on 20 of 22 queries and takes
@@ -34,7 +34,7 @@ same Parquet files; details in [Performance](#performance)):
 - [Execution modes](#execution-modes)
 - [How the CPU runs GPU kernels](#how-the-cpu-runs-gpu-kernels)
 - [Performance](#performance)
-- [Integrating jitexec with other systems](#integrating-jitexec-with-other-systems)
+- [Integrating jitSQL with other systems](#integrating-jitsql-with-other-systems)
 - [Design choices](#design-choices)
 - [Limits](#limits)
 - [Building and running](#building-and-running)
@@ -49,23 +49,23 @@ flowchart TB
         C["Catalog<br/>table and column types"]
     end
 
-    subgraph RT["jitexec-runtime"]
+    subgraph RT["jitsql-runtime"]
         E["Engine.prepare(plan, mode)"]
         N["NULL rewrites<br/>guards on join keys, nullable sums"]
         L["Planner<br/>device pipelines, builds, sinks"]
         H["Host result layer<br/>joins, windows, unions, rollups over results"]
     end
 
-    subgraph EX["jitexec-expr"]
+    subgraph EX["jitsql-expr"]
         G["Kernel generators<br/>filter+aggregate, keyed and hash aggregates,<br/>join and hash builds, MIN / MIXED / DISTINCT, top-N"]
         K["KernelCompiler<br/>javac in memory + disk cache"]
         V["CPU rewrite<br/>contiguous row ranges, Vector API row tests,<br/>per-worker sums instead of atomics"]
     end
 
     subgraph DATA["Data path"]
-        PQ["jitexec-parquet<br/>footers, statistics, dictionaries;<br/>page decoder with Vector API narrowing"]
+        PQ["jitsql-parquet<br/>footers, statistics, dictionaries;<br/>page decoder with Vector API narrowing"]
         CU["libcudf reader<br/>(device mode)"]
-        COL["jitexec-columnar<br/>exact integer columns at the narrowest width"]
+        COL["jitsql-columnar<br/>exact integer columns at the narrowest width"]
     end
 
     subgraph BE["Backends"]
@@ -100,7 +100,7 @@ flowchart TB
 5. **Compile.** `KernelCompiler` compiles the source in memory with javac and caches the bytecode in the
    JVM and on disk. TornadoVM compiles that bytecode for the GPU; for the CPU, `CpuKernel` rewrites the
    source first (see [How the CPU runs GPU kernels](#how-the-cpu-runs-gpu-kernels)).
-6. **Decode.** Column values are read from Parquet, by jitexec's own page decoder on the host or by
+6. **Decode.** Column values are read from Parquet, by jitSQL's own page decoder on the host or by
    libcudf on the GPU. Each value becomes an exact integer at the narrowest width its statistics allow.
 7. **Execute.** The kernels run as a TornadoVM task graph on the GPU, or on a host thread pool. What
    follows the first aggregate runs on the host over the result rows: projections with division, joins of
@@ -110,12 +110,12 @@ flowchart TB
 
 | Module | Contents |
 |---|---|
-| `jitexec-columnar` | Logical types (`INTEGER`, `DATE`, `DECIMAL(s)`, `STRING`), table definitions and the catalog, dictionaries, column batches |
-| `jitexec-kernels` | Hand-written kernels that do not depend on the query: fills, chunked reductions, keeping columns on the device |
-| `jitexec-expr` | The expression IR with exact decimal typing and overflow checks; the kernel generators; the in-memory compiler and its cache; the host rewrite of kernels and their Vector API row tests |
-| `jitexec-parquet` | Parquet footers, statistics and dictionaries; a page decoder that checks and narrows each value to its column's width |
-| `jitexec-runtime` | The `PlanNode` API, the NULL rewrites, the planner, the GPU and CPU executors, and the host operators over results |
-| `jitexec-bench` | The TPC-H and TPC-DS schemas, all 22 and all 99 queries as plans, and a runner that times them and checks every answer |
+| `jitsql-columnar` | Logical types (`INTEGER`, `DATE`, `DECIMAL(s)`, `STRING`), table definitions and the catalog, dictionaries, column batches |
+| `jitsql-kernels` | Hand-written kernels that do not depend on the query: fills, chunked reductions, keeping columns on the device |
+| `jitsql-expr` | The expression IR with exact decimal typing and overflow checks; the kernel generators; the in-memory compiler and its cache; the host rewrite of kernels and their Vector API row tests |
+| `jitsql-parquet` | Parquet footers, statistics and dictionaries; a page decoder that checks and narrows each value to its column's width |
+| `jitsql-runtime` | The `PlanNode` API, the NULL rewrites, the planner, the GPU and CPU executors, and the host operators over results |
+| `jitsql-bench` | The TPC-H and TPC-DS schemas, all 22 and all 99 queries as plans, and a runner that times them and checks every answer |
 
 ## Using it
 
@@ -131,9 +131,9 @@ Run the JVM with `--add-modules jdk.incubator.vector`.
 The data directory holds one folder of Parquet files per table: `<data>/<table>/*.parquet`.
 
 ```java
-import static ai.beestream.jitexec.columnar.SqlType.*;
-import static ai.beestream.jitexec.columnar.TableDef.table;
-import static ai.beestream.jitexec.expr.Expr.*;
+import static ai.beestream.jitsql.columnar.SqlType.*;
+import static ai.beestream.jitsql.columnar.TableDef.table;
+import static ai.beestream.jitsql.expr.Expr.*;
 
 Catalog catalog = new Catalog()
         .add(table("lineitem")
@@ -166,7 +166,7 @@ PlanNode q3 = PlanNode.scan("lineitem").filter(gt(col("l_shipdate"), date("1995-
         .orderBy("-revenue", "o_orderdate").limit(10);
 ```
 
-`jitexec-bench/src/main/java/ai/beestream/jitexec/bench/Tpch.java` has all 22 TPC-H queries written
+`jitsql-bench/src/main/java/ai/beestream/jitsql/bench/Tpch.java` has all 22 TPC-H queries written
 this way, and `Tpcds.java` all 99 TPC-DS queries. Together they are the most complete reference for the
 API.
 
@@ -283,7 +283,7 @@ no second code generator. `CpuKernel` rewrites each kernel's source before compi
   to 64) is tested at once, in int lanes or in long lanes when a value needs 64 bits, with NULLs handled as
   three-valued logic. The kernel's scalar body then runs only for the rows whose bit is set, and still
   tests everything itself. The block test is used where the column statistics estimate that at most half
-  the rows pass; `-Djitexec.cpuVector=false` turns it off.
+  the rows pass; `-Djitsql.cpuVector=false` turns it off.
 - **Sums without atomics.** An array a kernel only adds to (per-key sums, group counts, flags) is not
   added to atomically. Each worker adds into its own copy, and the copies are merged in parallel after the
   kernel, when the copies hold at most 8 elements per input row and fit in an eighth of the heap. Otherwise
@@ -304,7 +304,7 @@ machine has an NVIDIA A100 (80 GB) and a 128-core Arm (Neoverse-N1) host. DuckDB
 threads over the same Parquet files. Spark is Apache Spark 4.2.1 on the CPU, in local mode over the same
 files.
 
-| Query | jitexec GPU resident | jitexec GPU from files | jitexec CPU resident | jitexec CPU from files | DuckDB | Spark |
+| Query | jitSQL GPU resident | jitSQL GPU from files | jitSQL CPU resident | jitSQL CPU from files | DuckDB | Spark |
 |---|---|---|---|---|---|---|
 | Q1 | 15.3 | 593 | 59.5 | 1311 | 454 | 2697 |
 | Q2 | – | – | 294 | 420 | 269 | 4930 |
@@ -329,9 +329,9 @@ files.
 | Q21 | 57.6 | 1353 | 433 | 1190 | 3191 | 26456 |
 | Q22 | 8.6 | 179 | 172 | 305 | 368 | 2715 |
 
-- **jitexec GPU from files** is the better of `STREAMED` (host decode, overlapped copies) and `DEVICE`
+- **jitSQL GPU from files** is the better of `STREAMED` (host decode, overlapped copies) and `DEVICE`
   (libcudf decode on the GPU).
-- **jitexec CPU** columns were measured before the Vector API row tests and the per-worker sums; they
+- **jitSQL CPU** columns were measured before the Vector API row tests and the per-worker sums; they
   are the scalar kernels, at 128 threads.
 - Q2 on the GPU at SF100 was refused by an overflow guard at the time of measurement; see the note at the
   top. Spark's Q17 failed with an executor timeout.
@@ -341,7 +341,7 @@ What the numbers say:
 - **Resident on the GPU** only the kernels and the host work after the aggregate remain: 18 of the 21
   queries take 4 to 90 ms, and Q7, Q11 and Q20 take 150 to 300 ms.
 - **From files** the time is decoding and moving data: mostly 0.5 to 1.4 s per query whether the decoding
-  is on the host or on the GPU, which is DuckDB's range. jitexec wins where the work after decoding is heavy
+  is on the host or on the GPU, which is DuckDB's range. jitSQL wins where the work after decoding is heavy
   (joins and group-bys: Q9, Q13, Q18, Q21) and loses on the light scans (Q1, Q6, Q12, Q19).
 - **On the CPU** with data in memory, the same kernels are 2 to 19 times faster than DuckDB on 20 of the
   22 queries. From files they are as fast as DuckDB at SF10 (3.0 s against 3.1 s for all 22) and 13% slower
@@ -351,9 +351,9 @@ What the numbers say:
 The raw tables for both scale factors are in `spike/results/all22-summary.md` (baselines) and come from the
 runners in `scripts/` and `spike/scripts/`.
 
-## Integrating jitexec with other systems
+## Integrating jitSQL with other systems
 
-jitexec has no SQL parser and no adapters for other engines yet. It is built to be the execution layer
+jitSQL has no SQL parser and no adapters for other engines yet. It is built to be the execution layer
 under a system that already parses, plans and optimises queries. The interface is small: a `Catalog`, a
 directory of Parquet files per table, a `PlanNode` tree in, and a `Result` out. Being plain Java, it runs
 in the same JVM as the engine that calls it, with no native bridge and no copy of the plan across a
@@ -362,7 +362,7 @@ process boundary.
 ### The contract
 
 1. **Schema.** Declare each table in a `Catalog`, with its columns as `INTEGER`, `DATE`, `DECIMAL(s)` or
-   `STRING`. Point the `Engine` at a directory with one folder of Parquet files per table. jitexec reads
+   `STRING`. Point the `Engine` at a directory with one folder of Parquet files per table. jitSQL reads
    the footers, statistics and dictionaries at prepare, and sizes every column from them.
 2. **Plan.** Build the `PlanNode` tree from the engine's physical plan:
    - scans with pushed-down filters become `scan(...).filter(...)`;
@@ -374,7 +374,7 @@ process boundary.
    Correlated subqueries become joins against aggregates, `EXISTS` a semi join, `INTERSECT` and `EXCEPT`
    semi and anti joins of distinct results, and `ROLLUP` a union of aggregates. `Tpch.java` and
    `Tpcds.java` show each of these on real queries.
-3. **Refusal and fallback.** jitexec runs a plan exactly or not at all. `prepare` throws an unchecked
+3. **Refusal and fallback.** jitSQL runs a plan exactly or not at all. `prepare` throws an unchecked
    exception (`UnsupportedOperationException`, `IllegalArgumentException`, `IllegalStateException` or
    `ArithmeticException`) for a shape it cannot run or a sum that could overflow. `execute` throws when the data breaks an assumption, such as
    repeated keys in an inner join's build or a value outside its column's range. The calling engine
@@ -394,9 +394,9 @@ process boundary.
   enumerable operators as the fallback for the rest.
 - **Substrait** gives one translation for every system that can export Substrait plans (DataFusion and
   DuckDB's Substrait extension among them): a reader producing `PlanNode` trees, refusing the relations
-  jitexec lacks.
+  jitSQL lacks.
 - **Spark** can offload whole stages in the way Gluten offloads to Velox: a physical-plan rule replaces a
-  supported subtree with a node that calls jitexec in the executor's JVM. Since jitexec is Java, the
+  supported subtree with a node that calls jitSQL in the executor's JVM. Since jitSQL is Java, the
   results return as rows without a JNI or Arrow boundary, although a columnar return would serve Spark's
   vectorized readers better.
 - **Trino, Presto and Flink** can do the same from their own plan rewrites, for aggregation-heavy
@@ -409,7 +409,7 @@ process boundary.
 - **Columnar results.** Results are rows. An Arrow or column-batch result would avoid boxing large outputs.
 - **Partial plans.** A plan is run whole. Running a subtree and returning its rows to the host engine's
   operators works through the exceptions above, but there is no streaming interface for it yet.
-- **Statistics.** jitexec sizes each column from the files' statistics, and a value outside that range
+- **Statistics.** jitSQL sizes each column from the files' statistics, and a value outside that range
   fails the query rather than widen the column. Sources without trustworthy statistics need a first pass
   to compute them.
 
@@ -420,11 +420,11 @@ process boundary.
   bandwidth. Generating code also lets each column keep its own narrow width without one pre-written
   kernel per combination of widths. It also compiles literals and dictionary codes in as constants, and it
   avoids interpreting expressions inside a GPU kernel. Steps that do not depend on the query stay
-  hand-written (`jitexec-kernels`).
+  hand-written (`jitsql-kernels`).
 - **Kernel cache.** Kernels are named by a hash of their source. Their bytecode is kept in
-  `~/.cache/jitexec/kernels`, so a later JVM preparing the same plan skips javac. The `jitexec.kernelCache`
+  `~/.cache/jitsql/kernels`, so a later JVM preparing the same plan skips javac. The `jitsql.kernelCache`
   property moves the cache, and `off` turns it off. javac compiles against only TornadoVM's API and
-  jitexec, not the application's class path. TornadoVM's own compile for the device is not cached.
+  jitSQL, not the application's class path. TornadoVM's own compile for the device is not cached.
 - **No compare-and-swap.** TornadoVM's array atomics return no value, so hash tables are filled in
   claim-and-verify rounds. The GPU runs a fixed number of rounds and the CPU stops as soon as every row has
   a slot. A check kernel fails the query if any row was left out.
@@ -479,29 +479,29 @@ process boundary.
 
 ```bash
 mvn -q install                    # builds and runs the unit tests
-mvn -q package -DskipTests        # jitexec-bench/target/lib holds the runtime class path
+mvn -q package -DskipTests        # jitsql-bench/target/lib holds the runtime class path
 ```
 
 Run TPC-H with the bench runner. It prints one JSON line per run with timings and the answer check:
 
 ```bash
-java --add-modules jdk.incubator.vector -cp "jitexec-bench/target/lib/*" ai.beestream.jitexec.bench.Bench \
+java --add-modules jdk.incubator.vector -cp "jitsql-bench/target/lib/*" ai.beestream.jitsql.bench.Bench \
     --query 6 --sf 10 --data /data/tpch/sf10 --answers /data/answers/sf10 --mode cpu --warmup 3 --runs 9
 ```
 
 TPC-DS runs the same way with `--suite tpcds`. `spike/scripts/gen_tpcds.py` writes its Parquet tables
 with DuckDB's `dsdgen`, and with `--answers` DuckDB's answers to all 99 queries.
 
-On a CUDA machine, `scripts/jitexec.sh` runs the bench under a TornadoVM SDK, and `scripts/core-check.sh`
+On a CUDA machine, `scripts/jitsql.sh` runs the bench under a TornadoVM SDK, and `scripts/core-check.sh`
 runs every query in every mode against DuckDB's answers. Both scripts describe their environment
 variables at the top. `--mode` takes `resident`, `streamed`, `device`, `cpu` or `cpu_resident`.
 
 ## Repository layout
 
-- `jitexec-*`: the engine library.
+- `jitsql-*`: the engine library.
 - `scripts/`: run and check scripts for the library.
-- `index.html`, `velox-on-tornadovm.pdf`: the original architecture write-up.
-- `plan/`, `velox-on-tornadovm-plan.pdf`: the implementation plan.
+- `index.html`, `jitsql.pdf`: the original architecture write-up.
+- `plan/`, `jitsql-plan.pdf`: the implementation plan.
 - `spike/`: the measurement harness that preceded the library.
   - `results/all22-summary.md`: DuckDB, Spark and earlier baselines on all 22 TPC-H queries at SF10 and
     SF100.

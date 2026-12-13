@@ -1,0 +1,107 @@
+package ai.beestream.jitsql.expr;
+
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.List;
+
+import ai.beestream.jitsql.columnar.Column;
+import ai.beestream.jitsql.columnar.WireType;
+import ai.beestream.jitsql.kernels.Params;
+
+/**
+ * Sums per value of one integer key with a wide range (an order key, say): every row that passes the filter
+ * adds its values atomically into arrays indexed by {@code key - lo}. Used when there are too many groups to
+ * keep per thread; a top-N pass ({@link TopNKernel}) then reads the arrays.
+ *
+ * <p>Slot 0 counts rows when {@link #counted}; the other slots hold the sums. Kernel parameters: the inputs,
+ * one {@code LongArray} per slot, then the {@code IntArray} parameters ({@code ROWS}, {@code GRID}).
+ */
+public final class KeyedAggregateKernel {
+    public final Inputs inputs;
+    public final Column key;
+    public final long lo;
+    /** Values of the key: the length of every slot array. */
+    public final int keys;
+    public final boolean counted;
+    public final int slots;
+    public final int[] sumScales;
+    /** The largest magnitude one row adds to any sum. */
+    public final BigInteger maxAbs;
+    /** Per sum: its smallest value; a sum whose every value is positive marks the keys that have rows. */
+    public final BigInteger[] sumLo;
+    /** Per sum: the largest magnitude one row adds to it. */
+    public final BigInteger[] sumMaxAbs;
+    public final Generated kernel;
+
+    /** As below; a null {@code key} sums every row into index 0 (an aggregate without groups). */
+    public KeyedAggregateKernel(Inputs inputs, Expr predicate, String key, List<Expr> sums, boolean counted) {
+        this.inputs = inputs;
+        this.key = key == null ? null : inputs.column(key);
+        this.lo = key == null ? 0 : this.key.lo();
+        long n = key == null ? 1 : this.key.hi() - lo + 1;
+        if (n > Integer.MAX_VALUE - 16) {
+            throw new UnsupportedOperationException("group key " + key + " spans " + n + " values");
+        }
+        this.keys = (int) n;
+        this.counted = counted;
+        this.slots = (counted ? 1 : 0) + sums.size();
+        if (slots == 0) {
+            throw new IllegalArgumentException("nothing to aggregate");
+        }
+        Codegen cg = inputs.codegen();
+        Inputs.Gate gate = inputs.gate(cg, predicate);
+        List<Codegen.Code> codes = sums.stream().map(cg::number).toList();
+        sumScales = codes.stream().mapToInt(Codegen.Code::scale).toArray();
+        sumLo = codes.stream().map(Codegen.Code::lo).toArray(BigInteger[]::new);
+        sumMaxAbs = codes.stream().map(Codegen.Code::maxAbs).toArray(BigInteger[]::new);
+        BigInteger m = BigInteger.ONE;
+        for (Codegen.Code c : codes) {
+            m = m.max(c.maxAbs());
+        }
+        maxAbs = m;
+        String idx = key == null ? "0" : "(" + inputs.read(key) + " - " + lo + (this.key.wire() == WireType.I64 ? "L" : "") + ")";
+        if (key != null && this.key.wire() == WireType.I64) {
+            idx = "((int) " + idx + ")";
+        }
+        List<String> types = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        for (int i = 0; i < inputs.columns().size(); i++) {
+            types.add(inputs.columns().get(i).wire().arrayClass);
+            names.add("c" + i);
+        }
+        StringBuilder adds = new StringBuilder();
+        for (int s = 0; s < slots; s++) {
+            types.add("LongArray");
+            names.add("s" + s);
+            String v = counted && s == 0 ? "1L" : codes.get(s - (counted ? 1 : 0)).asLong();
+            adds.append("                    ctx.atomicAdd(s").append(s).append(", k, ").append(v).append(");\n");
+        }
+        types.add("IntArray");
+        names.add("p");
+        String body = "        int t = ctx.globalIdx;\n"
+                + "        int threads = p.get(" + Params.GRID + ");\n"
+                + "        if (t < threads) {\n"
+                + "            int rows = p.get(" + Params.ROWS + ");\n"
+                + "            for (int row = t; row < rows; row += threads) {\n"
+                + gate.open()
+                + "                    int k = " + idx + ";\n"
+                + adds
+                + gate.close()
+                + "            }\n"
+                + "        }\n";
+        this.kernel = new Generated("Keyed", "aggregate", types, names, body).withPrefilter(inputs, predicate);
+    }
+
+    /** The slot whose non-zero value marks a key with rows: the count, or a sum whose every row adds a positive value; -1 if none. */
+    public int presenceSlot() {
+        if (counted) {
+            return 0;
+        }
+        for (int i = 0; i < sumLo.length; i++) {
+            if (sumLo[i].signum() > 0) {
+                return i;
+            }
+        }
+        return -1;
+    }
+}
