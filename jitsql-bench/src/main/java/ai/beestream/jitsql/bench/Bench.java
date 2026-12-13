@@ -128,7 +128,7 @@ public final class Bench {
             return String.format(Locale.ROOT, "match (max rel %.1e)", worst[0]);
         }
         int[] keys = sortKeys(plan, r.columns());
-        if (keys.length > 0 && tiesOnly(r.rows(), want, keys, limited(plan))) {
+        if (keys.length > 0 && tiesOnly(r.rows(), want, keys, want.size() == limit(plan))) {
             return "match, ties reordered";
         }
         return bad + " fields differ" + String.format(Locale.ROOT, " (max rel %.1e)", worst[0]);
@@ -164,8 +164,8 @@ public final class Bench {
 
     /**
      * True if {@code got} differs from {@code want} only in the order of rows that tie on {@code keys}: each
-     * run of answer rows with equal keys holds the same rows in {@code got}, in any order. The last run, if a
-     * limit may have cut it, needs only the same keys.
+     * run of answer rows with equal keys holds the same rows in {@code got}, in any order. The last run, if the
+     * limit cut it ({@code limited}: the answer has as many rows as the limit), needs only the same keys.
      */
     static boolean tiesOnly(List<Object[]> got, List<String[]> want, int[] keys, boolean limited) {
         double[] ignore = {0};
@@ -267,11 +267,11 @@ public final class Bench {
         return out.stream().mapToInt(Integer::intValue).toArray();
     }
 
-    /** True if a limit applies after the plan's final sort. */
-    static boolean limited(PlanNode plan) {
+    /** The limit applied after the plan's final sort, or -1 if there is none. */
+    static long limit(PlanNode plan) {
         for (PlanNode n = plan; n != null; ) {
-            if (n instanceof PlanNode.Limit) {
-                return true;
+            if (n instanceof PlanNode.Limit l) {
+                return l.n();
             }
             n = switch (n) {
                 case PlanNode.Select s -> s.input();
@@ -279,7 +279,7 @@ public final class Bench {
                 default -> null;
             };
         }
-        return false;
+        return -1;
     }
 
     /** The records of a CSV text: fields split at commas, a quoted field may hold commas, newlines and doubled quotes. */

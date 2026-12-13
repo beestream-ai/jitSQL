@@ -37,8 +37,8 @@ import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
  * footers: row groups, where each column chunk lives, and each column's statistics. Columns are then decoded
  * one (row group, column) at a time, so decoding spreads over many threads, straight into device arrays.
  *
- * <p>Supported: flat, required columns; Snappy or no compression; PLAIN and dictionary encodings. INT64
- * values must fit 32 bits.
+ * <p>Supported: flat columns, required or optional (NULL is stored as one value above the column's largest);
+ * Snappy or no compression; PLAIN and dictionary encodings. INT64 values must fit 32 bits.
  */
 public final class ParquetTable {
     /**
@@ -394,6 +394,10 @@ public final class ParquetTable {
         boolean nulls = withNulls.contains(name);
         if (nulls) {
             hi = nullAbove(name, hi);
+            if (type.kind() != SqlType.Kind.DECIMAL && hi > Integer.MAX_VALUE) {
+                // Integers decode through 32 bits: a NULL above Integer.MAX_VALUE would wrap to a valid value.
+                throw new UnsupportedOperationException(name + " has nulls and values up to the 32-bit maximum (or no statistics): no value is left for NULL");
+            }
         }
         return new Column(def.name(), name, type, WireType.narrowest(lo, hi), lo, hi, dict, nulls);
     }

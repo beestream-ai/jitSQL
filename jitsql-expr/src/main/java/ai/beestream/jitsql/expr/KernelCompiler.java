@@ -68,6 +68,22 @@ public final class KernelCompiler {
     private KernelCompiler() {
     }
 
+    /** The jars (or class directories) of jitSQL's kernel module and of TornadoVM's API: their paths, sizes and times. */
+    private static final String BUILDS = build(KernelCompiler.class) + "|" + build(KernelContext.class);
+
+    private static String build(Class<?> type) {
+        try {
+            CodeSource cs = type.getProtectionDomain().getCodeSource();
+            if (cs == null || cs.getLocation() == null) {
+                return "?";
+            }
+            Path p = Path.of(cs.getLocation().toURI());
+            return p + ":" + (Files.isRegularFile(p) ? Files.size(p) + ":" + Files.getLastModifiedTime(p).toMillis() : "dir");
+        } catch (Exception e) {
+            return "?";
+        }
+    }
+
     /** Kernels compiled with javac in this JVM, the time they took, and kernels loaded from the disk cache. */
     public record Stats(long compiled, double compileMs, long fromDisk) {
     }
@@ -119,11 +135,16 @@ public final class KernelCompiler {
         return p != null && !p.isEmpty() ? Path.of(p) : Path.of(System.getProperty("user.home"), ".cache", "jitsql", "kernels");
     }
 
-    /** The disk cache key: the source and the JDK that compiled it, whose class file version the bytecode has. */
+    /**
+     * The disk cache key: the source, the JDK that compiled it (whose class file version the bytecode has), and
+     * the builds of jitSQL and TornadoVM it links against, so an upgrade never loads bytecode linked to old classes.
+     */
     static String key(String source) {
         try {
             MessageDigest d = MessageDigest.getInstance("SHA-256");
             d.update(Runtime.version().toString().getBytes(StandardCharsets.UTF_8));
+            d.update((byte) 0);
+            d.update(BUILDS.getBytes(StandardCharsets.UTF_8));
             d.update((byte) 0);
             d.update(source.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(d.digest());
@@ -230,7 +251,14 @@ public final class KernelCompiler {
                 ? List.of("-classpath", classPath, "-proc:none", "-g:none", "--add-modules", "jdk.incubator.vector")
                 : List.of("-classpath", classPath, "-proc:none", "-g:none");
         JavaFileObject unit = new SourceFile(className, source);
-        if (!javac.getTask(null, files, diagnostics, options, null, List.of(unit)).call()) {
+        boolean ok;
+        try {
+            ok = javac.getTask(null, files, diagnostics, options, null, List.of(unit)).call();
+        } catch (RuntimeException | StackOverflowError e) {
+            // javac itself failed, as on a very deep generated expression: say so rather than give empty diagnostics.
+            throw new IllegalStateException("javac failed on kernel " + className + " (" + source.length() + " chars of source): " + e, e);
+        }
+        if (!ok) {
             return null;
         }
         Map<String, byte[]> classes = new HashMap<>();

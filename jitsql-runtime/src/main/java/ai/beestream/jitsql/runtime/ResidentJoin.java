@@ -148,7 +148,10 @@ final class ResidentJoin implements Query {
 
             int cands = TOP_THREADS * p.top.limit;
             cand = new IntArray(cands + (p.top.collect ? ResidentJoin.TOP_THREADS : 0));
-            vals = new LongArray((long) cands * p.top.values > Integer.MAX_VALUE ? 1 : cands * p.top.values);
+            if ((long) cands * p.top.values > Integer.MAX_VALUE) {
+                throw new UnsupportedOperationException("a top " + p.top.limit + " of " + p.top.values + " values per row needs more than 2^31 candidate values");
+            }
+            vals = new LongArray(Math.max(1, cands * p.top.values));
             List<Object> targs = new ArrayList<>(Arrays.asList(slots));
             for (int d = 0; d < p.deps.size(); d++) {
                 targs.add(stageArrays.get(p.depStages.get(d)).get(p.deps.get(d).name()));

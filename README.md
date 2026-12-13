@@ -15,7 +15,8 @@ What it runs, every answer checked against DuckDB:
 - **TPC-H, all 22 queries:** in the CPU modes at SF1, SF10 and SF100, and in the three GPU modes at SF10.
   At SF100 the GPU modes are checked on 21 queries; Q2 was refused there by an overflow guard that has
   since been narrowed, and has not been measured on the GPU at SF100 again.
-- **TPC-DS, all 99 queries:** in the CPU modes at SF1.
+- **TPC-DS, all 99 queries:** in the CPU modes at SF1, and with the data resident on the CPU at SF10 (97 of
+  99: q67 differs only by DuckDB's rounding of double sums, and q72 is left out for its run time).
 
 Headline numbers, TPC-H SF100 on an NVIDIA A100 with a 128-core Arm host (DuckDB 2.0.1 with 128 threads, the
 same Parquet files; details in [Performance](#performance)):
@@ -24,7 +25,7 @@ same Parquet files; details in [Performance](#performance)):
   more than 10× faster on 17. Q6 takes 4.5 ms against 431 ms, and Q21 58 ms against 3.2 s.
 - Reading the files on every run, as DuckDB does, it is faster on 13 of 21.
 - On the CPU alone, with the data decoded in memory, it is faster than DuckDB on 20 of 22 queries and takes
-  4.9 s for all 22 against DuckDB's 21.2 s. Reading the files every run, it takes 24.0 s.
+  4.8 s for all 22 against DuckDB's 21.2 s. Reading the files every run, it takes 23.7 s.
 
 ## Contents
 
@@ -311,33 +312,34 @@ files.
 
 | Query | jitSQL GPU resident | jitSQL GPU from files | jitSQL CPU resident | jitSQL CPU from files | DuckDB | Spark |
 |---|---|---|---|---|---|---|
-| Q1 | 15.3 | 593 | 59.5 | 1311 | 454 | 2697 |
-| Q2 | – | – | 294 | 420 | 269 | 4930 |
-| Q3 | 36.0 | 717 | 180 | 1277 | 844 | 9188 |
-| Q4 | 8.4 | 675 | 62.2 | 650 | 470 | 4848 |
-| Q5 | 11.7 | 740 | 89.2 | 1279 | 1010 | 18293 |
-| Q6 | 4.5 | 447 | 45.8 | 965 | 431 | 992 |
-| Q7 | 150 | 830 | 121 | 1546 | 1036 | 9343 |
-| Q8 | 22.8 | 953 | 212 | 1705 | 1274 | 15243 |
-| Q9 | 85.7 | 1310 | 679 | 2374 | 2302 | 27804 |
-| Q10 | 16.8 | 756 | 102 | 1105 | 1074 | 8464 |
-| Q11 | 296 | 391 | 254 | 423 | 206 | 5106 |
-| Q12 | 8.7 | 705 | 66.0 | 849 | 538 | 3368 |
-| Q13 | 45.7 | 860 | 384 | 1038 | 1600 | 6351 |
-| Q14 | 4.4 | 594 | 41.9 | 1053 | 785 | 2122 |
-| Q15 | 62.6 | 565 | 146 | 1119 | 801 | 3473 |
-| Q16 | 67.0 | 278 | 168 | 308 | 342 | 3295 |
-| Q17 | 38.6 | 1154 | 356 | 1144 | 966 | – |
-| Q18 | 53.4 | 527 | 551 | 1184 | 1557 | 17245 |
-| Q19 | 6.8 | 1140 | 47.0 | 1295 | 764 | 1873 |
-| Q20 | 171 | 1134 | 457 | 1470 | 895 | 5210 |
-| Q21 | 57.6 | 1353 | 433 | 1190 | 3191 | 26456 |
-| Q22 | 8.6 | 179 | 172 | 305 | 368 | 2715 |
+| Q1 | 15.3 | 593 | 63.6 | 1311 | 454 | 2697 |
+| Q2 | – | – | 279 | 421 | 269 | 4930 |
+| Q3 | 36.0 | 717 | 189 | 1274 | 844 | 9188 |
+| Q4 | 8.4 | 675 | 75.2 | 642 | 470 | 4848 |
+| Q5 | 11.7 | 740 | 78.6 | 1265 | 1010 | 18293 |
+| Q6 | 4.5 | 447 | 35.1 | 958 | 431 | 992 |
+| Q7 | 150 | 830 | 142 | 1530 | 1036 | 9343 |
+| Q8 | 22.8 | 953 | 205 | 1700 | 1274 | 15243 |
+| Q9 | 85.7 | 1310 | 659 | 2301 | 2302 | 27804 |
+| Q10 | 16.8 | 756 | 92.3 | 1091 | 1074 | 8464 |
+| Q11 | 296 | 391 | 258 | 418 | 206 | 5106 |
+| Q12 | 8.7 | 705 | 59.9 | 842 | 538 | 3368 |
+| Q13 | 45.7 | 860 | 450 | 1045 | 1600 | 6351 |
+| Q14 | 4.4 | 594 | 37.7 | 1042 | 785 | 2122 |
+| Q15 | 62.6 | 565 | 133 | 1100 | 801 | 3473 |
+| Q16 | 67.0 | 278 | 156 | 297 | 342 | 3295 |
+| Q17 | 38.6 | 1154 | 486 | 1321 | 966 | – |
+| Q18 | 53.4 | 527 | 453 | 1096 | 1557 | 17245 |
+| Q19 | 6.8 | 1140 | 44.1 | 1285 | 764 | 1873 |
+| Q20 | 171 | 1134 | 458 | 1419 | 895 | 5210 |
+| Q21 | 57.6 | 1353 | 430 | 1201 | 3191 | 26456 |
+| Q22 | 8.6 | 179 | 54.9 | 175 | 368 | 2715 |
 
 - **jitSQL GPU from files** is the better of `STREAMED` (host decode, overlapped copies) and `DEVICE`
   (libcudf decode on the GPU).
-- **jitSQL CPU** columns were measured before the Vector API row tests and the per-worker sums; they
-  are the scalar kernels, at 128 threads.
+- **jitSQL CPU** columns are the current kernels (Vector API row tests, per-worker and run sums) at 128
+  threads. Against the earlier scalar kernels they total 4.84 s against 4.92 s resident; Q22 (172 to 55 ms)
+  and Q18 (551 to 453 ms) gained most, while Q13 (384 to 450 ms) and Q7 (121 to 142 ms) are slower.
 - Q2 on the GPU at SF100 was refused by an overflow guard at the time of measurement; see the note at the
   top. Spark's Q17 failed with an executor timeout.
 
@@ -426,8 +428,9 @@ process boundary.
   kernel per combination of widths. It also compiles literals and dictionary codes in as constants, and it
   avoids interpreting expressions inside a GPU kernel. Steps that do not depend on the query stay
   hand-written (`jitsql-kernels`).
-- **Kernel cache.** Kernels are named by a hash of their source. Their bytecode is kept in
-  `~/.cache/jitsql/kernels`, so a later JVM preparing the same plan skips javac. The `jitsql.kernelCache`
+- **Kernel cache.** Kernels are named by a hash of their source, the JDK, and the jitSQL and TornadoVM
+  builds they link against. Their bytecode is kept in `~/.cache/jitsql/kernels`, so a later JVM preparing
+  the same plan skips javac. The `jitsql.kernelCache`
   property moves the cache, and `off` turns it off. javac compiles against only TornadoVM's API and
   jitSQL, not the application's class path. TornadoVM's own compile for the device is not cached.
 - **No compare-and-swap.** TornadoVM's array atomics return no value, so hash tables are filled in
@@ -466,12 +469,17 @@ process boundary.
   - No `MAX` as a build.
   - `MIN` and `MIXED` only as join builds over 32-bit values.
 - **Collecting every group** (no limit) keeps at most 2M groups, and fails rather than drop any.
-- **Hash group-by:** its group columns must pack into 62 bits. It is checked in the CPU modes; its GPU
-  run is not yet verified.
+- **Hash group-by:** its group columns must pack into 62 bits, and it holds at most 2^24 (16.7M) groups,
+  failing rather than dropping any. It is checked in the CPU modes; its GPU run is not yet verified.
 - **Repeated subplans:** a plan that uses one result twice (a rollup, a self-join) computes it each time.
-  This makes a few TPC-DS queries (q67, q75, q80) take about 5 s at SF1.
-- **Checked scale:** TPC-DS answers are checked at SF1 in the CPU modes; the GPU modes and larger scale
-  factors are not checked yet.
+  This makes a few TPC-DS queries slow: at SF10 on 128 cores q67 takes 178 s, q75 59 s and q14 31 s, and
+  q72 runs for hours; DuckDB takes 11.5 s for all of TPC-DS at SF10.
+- **Checked scale:** TPC-DS answers are checked at SF1 in the CPU modes and at SF10 with the data resident
+  on the CPU; the GPU modes are not checked yet.
+- **NULL integers** need Parquet statistics whose largest value is below 2^31 - 1, so that one value is
+  left above it for NULL; otherwise the column is refused.
+- **Joins of results** on the host keep the probe side's column where both sides have a column of the same
+  name; give non-key columns distinct names.
 - **Platforms:**
   - The GPU modes are measured on NVIDIA GPUs through TornadoVM's CUDA (PTX) backend. TornadoVM's OpenCL
     and Metal backends are not tested.

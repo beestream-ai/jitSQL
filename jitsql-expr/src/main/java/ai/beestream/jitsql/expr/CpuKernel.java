@@ -269,8 +269,13 @@ public final class CpuKernel {
             spare.add(parts);
         }
         lastAdds = adds.sum();
-        if (auto && parts == null && summed.length > 0 && runAdds.sum() > 0) {
-            this.repeats = 4 * hits.sum() >= runAdds.sum() ? 1 : 0;
+        if (auto && parts == null && summed.length > 0) {
+            if (runAdds.sum() > 0) {
+                this.repeats = 4 * hits.sum() >= runAdds.sum() ? 1 : 0;
+            } else if (adds.sum() > 0) {
+                // The sampling worker's rows made no adds, the others did: decide for atomics rather than sample forever.
+                this.repeats = 0;
+            }
         }
     }
 

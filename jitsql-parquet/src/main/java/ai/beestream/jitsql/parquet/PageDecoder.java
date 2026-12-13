@@ -17,7 +17,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.function.ToIntFunction;
 
 /**
- * Decodes one column chunk of a required (non-null, flat) column straight from its pages: page headers,
+ * Decodes one column chunk of a flat column straight from its pages, required or optional (definition levels
+ * mark the null rows in {@link #nulls}): page headers,
  * Snappy or no compression, PLAIN dictionary pages, and PLAIN or dictionary (RLE/bit-packed hybrid) data
  * pages, v1 or v2. Values land in a plain {@code int[]} or {@code double[]} of the row group's length,
  * which the caller bulk-copies into the device staging arrays. Not thread-safe: one per thread.
