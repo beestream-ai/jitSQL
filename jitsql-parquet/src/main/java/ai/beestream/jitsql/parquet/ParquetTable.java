@@ -521,7 +521,15 @@ public final class ParquetTable {
                     boolean[] nl = nulls(c, n);
                     dec.optional = ch.optional();
                     dec.nulls = nl;
+                    if (sel == null && nl == null) {
+                        dec.direct = c;
+                        dec.directSeg = seg;
+                        dec.directOff = off;
+                    }
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
+                    if (dec.direct != null) {
+                        break;
+                    }
                     if (nl != null) {
                         for (int i = 0; i < n; i++) {
                             if (nl[i]) {
@@ -540,7 +548,15 @@ public final class ParquetTable {
                     boolean[] nl = nulls(c, n);
                     dec.optional = ch.optional();
                     dec.nulls = nl;
+                    if (sel == null && nl == null) {
+                        dec.direct = c;
+                        dec.directSeg = seg;
+                        dec.directOff = off;
+                    }
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.DOUBLE, n, null, v);
+                    if (dec.direct != null) {
+                        break;
+                    }
                     if (nl != null) {
                         // NULL's stored value, written so that scaling gives it back exactly.
                         double nv = c.nullValue() / Math.pow(10, c.type().scale());
@@ -562,7 +578,15 @@ public final class ParquetTable {
                     boolean[] nl = nulls(c, n);
                     dec.optional = ch.optional();
                     dec.nulls = nl;
+                    if (sel == null && nl == null) {
+                        dec.direct = c;
+                        dec.directSeg = seg;
+                        dec.directOff = off;
+                    }
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
+                    if (dec.direct != null) {
+                        break;
+                    }
                     if (nl != null) {
                         for (int i = 0; i < n; i++) {
                             if (nl[i]) {
@@ -581,6 +605,8 @@ public final class ParquetTable {
             throw new UncheckedIOException(e);
         } finally {
             dec.sel = null;
+            dec.direct = null;
+            dec.directSeg = null;
         }
     }
 
@@ -597,6 +623,12 @@ public final class ParquetTable {
         Object[] out = new Object[at.length];
         boolean[] nl = withNulls.contains(name) ? new boolean[n] : null;
         dec.nulls = nl;
+        long[] want = new long[(n + 63) >>> 6];
+        for (int r : at) {
+            want[r >>> 6] |= 1L << (r & 63);
+        }
+        dec.sel = want;
+        dec.selFrom = 0;
         try {
             switch (type.kind()) {
                 case INTEGER, DATE -> {
@@ -646,6 +678,8 @@ public final class ParquetTable {
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        } finally {
+            dec.sel = null;
         }
         return out;
     }

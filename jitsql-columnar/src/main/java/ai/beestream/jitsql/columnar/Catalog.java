@@ -14,6 +14,11 @@ public final class Catalog {
         return this;
     }
 
+    /** Every table, in the order they were added. */
+    public java.util.Collection<TableDef> tables() {
+        return java.util.Collections.unmodifiableCollection(tables.values());
+    }
+
     public TableDef table(String name) {
         TableDef t = tables.get(name);
         if (t == null) {

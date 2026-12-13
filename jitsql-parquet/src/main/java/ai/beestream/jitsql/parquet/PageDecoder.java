@@ -57,6 +57,26 @@ public final class PageDecoder {
     public long[] sel;
     /** The table row of the chunk's first row, for {@link #sel}. */
     public long selFrom;
+    /**
+     * When set, a decode writes the values itself, checked and narrowed to this column's width, into
+     * {@link #directSeg} from row {@link #directOff}, and leaves {@code ints} and {@code doubles} as scratch.
+     * A dictionary's entries are then converted once, not every row's value. Only for a column with no nulls
+     * and every row wanted. Set before each decode.
+     */
+    public ai.beestream.jitsql.columnar.Column direct;
+    public java.lang.foreign.MemorySegment directSeg;
+    public long directOff;
+    /** {@link #direct}'s dictionary entries, converted; {@link #BAD} where an entry does not fit the column. */
+    private long[] dictNarrow = new long[1 << 10];
+    /** True if some entry of {@link #dictNarrow} is {@link #BAD}. */
+    private boolean dictBad;
+    private byte[] out8 = new byte[1 << 12];
+    private short[] out16 = new short[1 << 12];
+    private int[] out32 = new int[1 << 12];
+    private long[] out64 = new long[1 << 12];
+    /** Rows of the data page being decoded, nulls included. */
+    private int pageRows;
+    private static final long BAD = Long.MIN_VALUE;
     private int[] defs = new int[1 << 16];
     private byte[] chunk = new byte[1 << 20];
     private byte[] page = new byte[1 << 20];
@@ -96,9 +116,13 @@ public final class PageDecoder {
                 case DICTIONARY_PAGE -> {
                     byte[] d = uncompress(body, csize, usize, snappy, 0);
                     readDictionary(d, usize, h.getDictionary_page_header().getNum_values(), type);
+                    if (direct != null) {
+                        narrowDictionary(dictSize, type);
+                    }
                 }
                 case DATA_PAGE -> {
                     DataPageHeader dh = h.getData_page_header();
+                    pageRows = dh.getNum_values();
                     if (sel != null && !Narrow.any(sel, selFrom + row, dh.getNum_values())) {
                         row += dh.getNum_values();
                         continue;
@@ -110,8 +134,15 @@ public final class PageDecoder {
                         int levels = (d[0] & 0xFF) | (d[1] & 0xFF) << 8 | (d[2] & 0xFF) << 16 | (d[3] & 0xFF) << 24;
                         int present = levels(d, 4, 4 + levels, n);
                         int off = 4 + levels;
-                        values(d, off, usize - off, dh.getEncoding(), present, type, row, ints, doubles);
-                        spread(row, n, present, ints, doubles);
+                        if (direct != null) {
+                            noNulls(present, n);
+                            direct(d, off, usize - off, dh.getEncoding(), n, type, row, ints, doubles);
+                        } else {
+                            values(d, off, usize - off, dh.getEncoding(), present, type, row, ints, doubles);
+                            spread(row, n, present, ints, doubles);
+                        }
+                    } else if (direct != null) {
+                        direct(d, 0, usize, dh.getEncoding(), n, type, row, ints, doubles);
                     } else {
                         values(d, 0, usize, dh.getEncoding(), n, type, row, ints, doubles);
                     }
@@ -120,6 +151,7 @@ public final class PageDecoder {
                 case DATA_PAGE_V2 -> {
                     DataPageHeaderV2 dh = h.getData_page_header_v2();
                     int n = dh.getNum_values();
+                    pageRows = n;
                     if (sel != null && !Narrow.any(sel, selFrom + row, n)) {
                         row += n;
                         continue;
@@ -144,9 +176,14 @@ public final class PageDecoder {
                         d = chunk;
                         off = body + levels;
                     }
-                    values(d, off, len, dh.getEncoding(), present, type, row, ints, doubles);
-                    if (present < n) {
-                        spread(row, n, present, ints, doubles);
+                    if (direct != null) {
+                        noNulls(present, n);
+                        direct(d, off, len, dh.getEncoding(), n, type, row, ints, doubles);
+                    } else {
+                        values(d, off, len, dh.getEncoding(), present, type, row, ints, doubles);
+                        if (present < n) {
+                            spread(row, n, present, ints, doubles);
+                        }
                     }
                     row += n;
                 }
@@ -290,6 +327,126 @@ public final class PageDecoder {
         return page;
     }
 
+    private static void noNulls(int present, int n) {
+        if (present < n) {
+            throw new IllegalStateException("a null in a column whose statistics say it has none");
+        }
+    }
+
+    /** As {@link #values}, writing {@code n} checked, narrowed values straight to {@link #direct}'s rows. */
+    private void direct(byte[] d, int off, int len, Encoding enc, int n, Type type, int row, int[] ints, double[] doubles) {
+        ai.beestream.jitsql.columnar.Column c = direct;
+        long at = directOff + row;
+        java.lang.foreign.MemorySegment seg = directSeg;
+        if (enc == Encoding.PLAIN) {
+            values(d, off, len, enc, n, type, 0, ints, doubles);
+            if (type == Type.DOUBLE) {
+                Narrow.decimals(c, doubles, n, seg, at);
+            } else if (type == Type.STRING) {
+                Narrow.store(c.wire(), ints, n, seg, at);
+            } else {
+                Narrow.ints(c, ints, n, seg, at);
+            }
+            return;
+        }
+        if (enc != Encoding.PLAIN_DICTIONARY && enc != Encoding.RLE_DICTIONARY) {
+            throw new UnsupportedOperationException("encoding " + enc);
+        }
+        if (dictSize < 0) {
+            throw new IllegalStateException("dictionary page missing");
+        }
+        if (ids.length < n) {
+            ids = new int[n];
+        }
+        hybrid(d, off + 1, off + len, d[off], n, ids);
+        long[] dict = dictNarrow;
+        int[] id = ids;
+        if (dictBad) {
+            for (int i = 0; i < n; i++) {
+                if (dict[id[i]] == BAD) {
+                    // The scalar path reports the value.
+                    values(d, off, len, enc, n, type, 0, ints, doubles);
+                    if (type == Type.DOUBLE) {
+                        Narrow.decimals(c, doubles, n, seg, at);
+                    } else {
+                        Narrow.ints(c, ints, n, seg, at);
+                    }
+                    throw new IllegalStateException(c.table() + "." + c.name() + " dictionary value does not fit the column");
+                }
+            }
+        }
+        // Gather into a typed array, then one bulk copy: no per-value bounds checks on the segment.
+        switch (c.wire()) {
+            case I8 -> {
+                if (out8.length < n) {
+                    out8 = new byte[n];
+                }
+                byte[] o = out8;
+                for (int i = 0; i < n; i++) {
+                    o[i] = (byte) dict[id[i]];
+                }
+                java.lang.foreign.MemorySegment.copy(o, 0, seg, java.lang.foreign.ValueLayout.JAVA_BYTE, at, n);
+            }
+            case I16 -> {
+                if (out16.length < n) {
+                    out16 = new short[n];
+                }
+                short[] o = out16;
+                for (int i = 0; i < n; i++) {
+                    o[i] = (short) dict[id[i]];
+                }
+                java.lang.foreign.MemorySegment.copy(o, 0, seg, java.lang.foreign.ValueLayout.JAVA_SHORT_UNALIGNED, at * 2, n);
+            }
+            case I32 -> {
+                if (out32.length < n) {
+                    out32 = new int[n];
+                }
+                int[] o = out32;
+                for (int i = 0; i < n; i++) {
+                    o[i] = (int) dict[id[i]];
+                }
+                java.lang.foreign.MemorySegment.copy(o, 0, seg, java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, at * 4, n);
+            }
+            case I64 -> {
+                if (out64.length < n) {
+                    out64 = new long[n];
+                }
+                long[] o = out64;
+                for (int i = 0; i < n; i++) {
+                    o[i] = dict[id[i]];
+                }
+                java.lang.foreign.MemorySegment.copy(o, 0, seg, java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED, at * 8, n);
+            }
+        }
+    }
+
+    /** Converts the dictionary just read for {@link #direct}: each entry checked and scaled once. */
+    private void narrowDictionary(int n, Type type) {
+        if (dictNarrow.length < n) {
+            dictNarrow = new long[n];
+        }
+        ai.beestream.jitsql.columnar.Column c = direct;
+        dictBad = false;
+        long lo = c.lo();
+        long hi = c.hi();
+        if (type == Type.DOUBLE) {
+            double pow = Math.pow(10, c.type().scale());
+            for (int i = 0; i < n; i++) {
+                double v = dictDouble[i];
+                long x = Math.round(v * pow);
+                dictNarrow[i] = x / pow != v || x < lo || x > hi ? BAD : x;
+                dictBad |= dictNarrow[i] == BAD;
+            }
+        } else {
+            boolean check = type != Type.STRING;
+            for (int i = 0; i < n; i++) {
+                long x = dictInt[i];
+                dictNarrow[i] = check && (x < lo || x > hi) ? BAD : x;
+                dictBad |= dictNarrow[i] == BAD;
+            }
+        }
+    }
+
     private void readDictionary(byte[] d, int len, int n, Type type) {
         dictSize = n;
         switch (type) {
@@ -357,9 +514,12 @@ public final class PageDecoder {
                     }
                     case FIRST_BYTE, STRING -> {
                         int p = off;
+                        // With every row present, value i is row i: unwanted rows need no string.
+                        long[] want = sel != null && n == pageRows ? sel : null;
                         for (int i = 0; i < n; i++) {
                             int l = (d[p] & 0xFF) | (d[p + 1] & 0xFF) << 8 | (d[p + 2] & 0xFF) << 16 | (d[p + 3] & 0xFF) << 24;
-                            ints[row + i] = stringValue(d, p + 4, l, type);
+                            long r = selFrom + row + i;
+                            ints[row + i] = want != null && (want[(int) (r >>> 6)] >>> (r & 63) & 1) == 0 ? 0 : stringValue(d, p + 4, l, type);
                             p += 4 + l;
                         }
                     }

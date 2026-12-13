@@ -27,6 +27,15 @@ public final class BuildKernel {
     /** Index in {@link #payload} of the column that marks missing keys, or -1 for a presence array of its own. */
     public final int sentinelColumn;
     public final Generated kernel;
+    /**
+     * For a build whose keys must be unique: counts the keys stored into {@code flags[1]} (over the key range,
+     * {@code ROWS} = the range), where the build counted its stored rows into {@code flags[0]}. Different counts
+     * mean a key repeated, and a later row overwrote an earlier one. It counts only while {@code flags[2]} is 0:
+     * the build's input is the same on every run, so one check is enough. Null when not checked.
+     */
+    public final Generated count;
+    /** Sets {@code flags[2]} after the first {@link #count} (run on one row), so later runs skip it. Null when not checked. */
+    public final Generated seal;
 
     /** The payload column that can mark missing keys with its wire's minimum, or -1. */
     public static int sentinelColumn(List<Column> payload) {
@@ -46,6 +55,14 @@ public final class BuildKernel {
 
     /** Stores {@code payload} (inputs read at the row) at {@code key - lo} for rows passing {@code predicate}; the key spans {@code [lo, hi]}. */
     public BuildKernel(Inputs inputs, Expr predicate, String key, long lo, long hi, List<Column> payload) {
+        this(inputs, predicate, key, lo, hi, payload, false);
+    }
+
+    /**
+     * As {@link #BuildKernel(Inputs, Expr, String, long, long, List)}; with {@code unique}, the kernel also counts
+     * its stored rows into an {@code IntArray flags} parameter before {@code p}, for {@link #count}.
+     */
+    public BuildKernel(Inputs inputs, Expr predicate, String key, long lo, long hi, List<Column> payload, boolean unique) {
         this.inputs = inputs;
         this.key = key;
         this.lo = lo;
@@ -87,19 +104,57 @@ public final class BuildKernel {
             names.add("present");
             stores.append("                    present.set(j, (byte) 1);\n");
         }
+        if (unique) {
+            types.add("IntArray");
+            names.add("flags");
+            stores.append("                    stored++;\n");
+        }
         types.add("IntArray");
         names.add("p");
         String body = "        int t = ctx.globalIdx;\n"
                 + "        int threads = p.get(" + Params.GRID + ");\n"
                 + "        if (t < threads) {\n"
                 + "            int rows = p.get(" + Params.ROWS + ");\n"
+                + (unique ? "            int stored = 0;\n" : "")
                 + "            for (int row = t; row < rows; row += threads) {\n"
                 + gate.open()
                 + "                    int j = " + idx + ";\n"
                 + stores
                 + gate.close()
                 + "            }\n"
+                + (unique ? "            if (stored != 0) {\n                ctx.atomicAdd(flags, 0, stored);\n            }\n" : "")
                 + "        }\n";
         this.kernel = new Generated("Build", "build", types, names, body).withPrefilter(inputs, predicate);
+        if (unique) {
+            WireType pw = sentinelColumn < 0 ? WireType.I8 : payload.get(sentinelColumn).wire();
+            String absent = absent() + (pw == WireType.I64 ? "L" : "");
+            String countBody = "        int t = ctx.globalIdx;\n"
+                    + "        int threads = p.get(" + Params.GRID + ");\n"
+                    + "        if (t < threads && flags.get(2) == 0) {\n"
+                    + "            int n = p.get(" + Params.ROWS + ");\n"
+                    + "            int stored = 0;\n"
+                    + "            for (int k = t; k < n; k += threads) {\n"
+                    + "                if (present.get(k) != " + absent + ") {\n"
+                    + "                    stored++;\n"
+                    + "                }\n"
+                    + "            }\n"
+                    + "            if (stored != 0) {\n"
+                    + "                ctx.atomicAdd(flags, 1, stored);\n"
+                    + "            }\n"
+                    + "        }\n";
+            this.count = new Generated("BuildCount", "count", List.of(pw.arrayClass, "IntArray", "IntArray"), List.of("present", "flags", "p"), countBody);
+            String sealBody = "        int t = ctx.globalIdx;\n"
+                    + "        int threads = p.get(" + Params.GRID + ");\n"
+                    + "        if (t < threads) {\n"
+                    + "            int n = p.get(" + Params.ROWS + ");\n"
+                    + "            for (int k = t; k < n; k += threads) {\n"
+                    + "                flags.set(2, 1);\n"
+                    + "            }\n"
+                    + "        }\n";
+            this.seal = new Generated("BuildSeal", "seal", List.of("IntArray", "IntArray"), List.of("flags", "p"), sealBody);
+        } else {
+            this.count = null;
+            this.seal = null;
+        }
     }
 }

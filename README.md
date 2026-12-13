@@ -6,17 +6,23 @@ expressions and to the storage width of each column. [TornadoVM](https://github.
 compiles these kernels for the GPU. On the CPU the same kernels run on every core, with their row tests
 vectorized through the Java Vector API.
 
-It is a library, not a database server. You describe a query as a tree of plan nodes (`scan`, `filter`,
-`join`, `aggregate`, `orderBy`, ...), prepare it once and execute it as often as you like. Answers are exact:
-decimals are carried as scaled 64-bit integers, and any expression that could overflow is refused at prepare.
+It is a library, not a database server, and it is meant to run under a SQL engine. Four integrations ship
+with it, for Apache Calcite, Apache Flink, Apache Spark and Apache Kylin: the host engine parses and plans
+the SQL, hands jitSQL the parts of the plan it can run, and runs the rest itself. A plan can also be built
+directly as a tree of plan nodes (`scan`, `filter`, `join`, `aggregate`, `orderBy`, ...), prepared once and
+executed as often as needed. Answers are exact: decimals are carried as scaled 64-bit integers, and any
+expression that could overflow is refused at prepare.
 
 What it runs, every answer checked against DuckDB:
 
-- **TPC-H, all 22 queries:** in the CPU modes at SF1, SF10 and SF100, and in the three GPU modes at SF10.
-  At SF100 the GPU modes are checked on 21 queries; Q2 was refused there by an overflow guard that has
-  since been narrowed, and has not been measured on the GPU at SF100 again.
-- **TPC-DS, all 99 queries:** in the CPU modes at SF1, and with the data resident on the CPU at SF10 (97 of
-  99: q67 differs only by DuckDB's rounding of double sums, and q72 is left out for its run time).
+- **TPC-H, all 22 queries,** as hand-written plans: in the CPU modes at SF1, SF10 and SF100, and in the
+  three GPU modes at SF10. At SF100 the GPU modes are checked on 21 queries; Q2 was refused there by an
+  overflow guard that has since been narrowed, and has not been measured on the GPU at SF100 again.
+- **TPC-H from SQL text** at SF1: all 22 through Calcite and through Spark, 20 through Flink. jitSQL runs
+  11 to 13 of them whole and parts of 3 to 4 more; the host engine runs the rest.
+- **TPC-DS, all 99 queries,** as hand-written plans: in the CPU modes at SF1, and with the data resident on
+  the CPU at SF10 (97 of 99: q67 differs only by DuckDB's rounding of double sums, and q72 is left out for
+  its run time).
 
 Headline numbers, TPC-H SF100 on an NVIDIA A100 with a 128-core Arm host (DuckDB 2.0.1 with 128 threads, the
 same Parquet files; details in [Performance](#performance)):
@@ -30,18 +36,45 @@ same Parquet files; details in [Performance](#performance)):
 ## Contents
 
 - [Architecture](#architecture)
-- [Using it](#using-it)
+- [Getting started](#getting-started)
+- [Integrations](#integrations)
 - [Supported operators](#supported-operators)
 - [Execution modes](#execution-modes)
 - [How the CPU runs GPU kernels](#how-the-cpu-runs-gpu-kernels)
+- [Reading Parquet](#reading-parquet)
 - [Performance](#performance)
-- [Integrating jitSQL with other systems](#integrating-jitsql-with-other-systems)
 - [Design choices](#design-choices)
 - [Limits](#limits)
 - [Building and running](#building-and-running)
 - [Repository layout](#repository-layout)
 
 ## Architecture
+
+### From a SQL engine to jitSQL
+
+![jitSQL integration architecture](docs/integration-architecture.svg)
+
+Every integration goes through Calcite's relational algebra and one translator, `jitsql-calcite`, so a
+plan shape jitSQL learns to run is learnt by every integration at once:
+
+1. **The host plans the query.** Spark's optimizer, Flink's planner, Calcite or Kylin's model checks
+   produce a logical plan. `jitsql-spark` converts Spark's Catalyst plan into Calcite's algebra; Flink's
+   planner already uses Calcite; `jitsql-kylin` rewrites the query onto one of the model's cuboid layouts.
+2. **Normalize.** Sub-queries are decorrelated, the markers that decorrelated `EXISTS`, `NOT EXISTS` and
+   `IN` leave become semi and anti joins, terms shared by every branch of an `OR` are pulled out so they can
+   become join keys, and joins are ordered by row counts.
+3. **Translate.** `PlanTranslator` turns the Calcite plan into a `PlanNode` tree: tables read twice are
+   aliased, and each inner join builds on its smaller side, or on the other side once a run has shown that
+   the build's keys repeat.
+4. **Run or refuse.** `Engine.prepare` either compiles the plan or refuses it with an exception; `execute`
+   may also fail when the data breaks an assumption. Calcite, Flink and Spark then run that part
+   themselves, so every query gets an answer; the Kylin module throws, where Kylin would push the query
+   down to its own engine. jitSQL's results come back to the host as rows.
+
+Being plain Java, jitSQL runs in the host engine's JVM, with no native bridge and no copy of the plan
+across a process boundary.
+
+### Inside the engine
 
 ```mermaid
 flowchart TB
@@ -117,8 +150,12 @@ flowchart TB
 | `jitsql-parquet` | Parquet footers, statistics and dictionaries; a page decoder that checks and narrows each value to its column's width |
 | `jitsql-runtime` | The `PlanNode` API, the NULL rewrites, the planner, the GPU and CPU executors, and the host operators over results |
 | `jitsql-bench` | The TPC-H and TPC-DS schemas, all 22 and all 99 queries as plans, and a runner that times them and checks every answer |
+| `jitsql-calcite` | SQL through Apache Calcite: plan normalization, the translator from Calcite's algebra to `PlanNode`s, and Calcite running what jitSQL refuses |
+| `jitsql-flink` | Apache Flink batch Table API: whole queries on jitSQL, the rest on Flink |
+| `jitsql-spark` | Apache Spark SQL: a planner strategy that runs subtrees of a query on jitSQL |
+| `jitsql-kylin` | Apache Kylin models: aggregate SQL answered from the cuboid layouts' Parquet files |
 
-## Using it
+## Getting started
 
 Requirements:
 
@@ -129,7 +166,28 @@ Requirements:
 
 Run the JVM with `--add-modules jdk.incubator.vector`.
 
-The data directory holds one folder of Parquet files per table: `<data>/<table>/*.parquet`.
+The data directory holds one folder of Parquet files per table: `<data>/<table>/*.parquet`. Tables are
+declared in a `Catalog` with their columns as `INTEGER`, `DATE`, `DECIMAL(s)` or `STRING`.
+
+### From SQL
+
+The shortest way in is SQL through Calcite (`jitsql-calcite`):
+
+```java
+try (Engine engine = new Engine(catalog, Path.of("/data/tpch-sf10"), Options.defaults());
+     JitsqlCalcite sql = new JitsqlCalcite(engine, Path.of("/data/tpch-sf10"), Engine.Mode.CPU_RESIDENT)) {
+    Result r = sql.query("""
+            SELECT l_returnflag, l_linestatus, sum(l_quantity) AS qty
+            FROM lineitem WHERE l_shipdate <= DATE '1998-09-02'
+            GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus""");
+}
+```
+
+Spark, Flink and Kylin users start from [Integrations](#integrations).
+
+### From a plan
+
+A host engine with its own planner, or an application that knows its queries, builds the plan directly:
 
 ```java
 import static ai.beestream.jitsql.columnar.SqlType.*;
@@ -170,6 +228,142 @@ PlanNode q3 = PlanNode.scan("lineitem").filter(gt(col("l_shipdate"), date("1995-
 `jitsql-bench/src/main/java/ai/beestream/jitsql/bench/Tpch.java` has all 22 TPC-H queries written
 this way, and `Tpcds.java` all 99 TPC-DS queries. Together they are the most complete reference for the
 API.
+
+## Integrations
+
+| Module | Host | What it does |
+|---|---|---|
+| `jitsql-calcite` | Apache Calcite 1.36 | Plans SQL with Calcite and runs every largest subtree jitSQL can run on jitSQL; Calcite runs the rest. Also the translator the other three use. |
+| `jitsql-flink` | Apache Flink 2.3 (batch Table API) | Runs a query on jitSQL when jitSQL runs its whole plan, otherwise hands it to Flink. |
+| `jitsql-spark` | Apache Spark 4.2 (Spark SQL) | A planner strategy: every largest subtree of a query's plan that aggregates or ends in a limit, and that jitSQL runs, becomes one jitSQL node; Spark plans the rest. |
+| `jitsql-kylin` | Apache Kylin 5 cubes | Answers aggregate SQL over a Kylin model from the model's Parquet cuboid layouts, as Kylin answers it from its index. |
+
+None of them needs a modified host: they build against the released Apache artifacts. Calcite is pinned to
+1.36 because Flink 2.3 bundles that release.
+
+TPC-H at SF1 on an Apple M-series laptop, from SQL text, `CPU_RESIDENT`, every answer checked against
+DuckDB's:
+
+| Integration | Answers match | Run whole on jitSQL | Run partly on jitSQL | Run by the host |
+|---|---|---|---|---|
+| Calcite | 22 of 22 | 13 (Q1, Q3–Q9, Q11, Q12, Q14, Q15, Q19) | 3 (Q16, Q17, Q20) | 6 |
+| Flink | 20 of 22 | 11 (Q1, Q3–Q9, Q12, Q14, Q19) | — | 9 |
+| Spark | 22 of 22 | 11 (Q1, Q3–Q9, Q12, Q14, Q19) | 4 (Q11, Q17, Q18, Q20) | 7 |
+
+Flink's own parser and validator reject the text of Q11 (`value` is reserved in its dialect) and Q15 (it
+reads a view), before jitSQL sees them. In Spark, Q15 is planned on jitSQL, fails when it runs, and runs on
+Spark. The Kylin module answers TPC-H Q1 and three other aggregate queries from cuboid layouts built from
+TPC-H, with the same answers as DuckDB on the source tables.
+
+### Calcite
+
+```java
+try (Engine engine = new Engine(catalog, data, Options.defaults());
+     JitsqlCalcite sql = new JitsqlCalcite(engine, data, Engine.Mode.CPU_RESIDENT)) {
+    Result r = sql.query("SELECT l_returnflag, sum(l_quantity) FROM lineitem GROUP BY l_returnflag");
+    JitsqlCalcite.Report where = sql.report();   // the subtrees jitSQL ran, and why it refused the rest
+}
+```
+
+Calcite parses and validates the query. `JitsqlCalcite.normalize` then makes the plan one jitSQL can
+translate:
+
+- sub-queries are removed by Calcite's rules and decorrelated, without value generators;
+- the outer join with a set of distinct keys and a `TRUE` marker that a decorrelated `EXISTS`, `NOT EXISTS`
+  or `IN` leaves becomes a semi or an anti join;
+- conditions shared by every branch of an `OR` are pulled out, so a shared equality becomes a join key;
+- filters move into joins, and each `FROM` list's joins are ordered by row counts.
+
+`PlanTranslator` turns the plan into a `PlanNode` tree. A table read twice is aliased, an `INNER` join
+builds on the smaller side, and a build key that turns out to repeat at run time makes the next run
+build on the other side. Every largest subtree that translates and that jitSQL prepares runs on jitSQL;
+its result becomes a table Calcite scans. Calcite runs the rest, reading the Parquet files row by row, so
+a query jitSQL refuses still runs, slowly.
+
+### Flink
+
+```java
+TableEnvironment env = TableEnvironment.create(EnvironmentSettings.inBatchMode());
+JitsqlFlink jit = new JitsqlFlink(env, engine, data, Engine.Mode.CPU_RESIDENT);
+jit.sqlQuery("SELECT ...").execute().print();
+```
+
+The engine's tables are declared in the table environment with the `jitsql` connector, which reads them
+row by row for Flink's own operators. `sqlQuery` parses the query with Flink's planner and passes Flink's
+Calcite plan through the same normalization and translator, with jitSQL's row counts in place of the
+statistics Flink's tables lack. When jitSQL runs the whole plan, the result comes back as a table of
+values; otherwise Flink runs the query. Flink 2.3 bundles Calcite 1.36, which is why `jitsql-calcite` is
+built against that release.
+
+### Spark
+
+```java
+JitsqlSpark.install(spark, engine, data, Engine.Mode.CPU_RESIDENT);
+spark.sql("SELECT ...").show();
+```
+
+`install` declares each table as a temporary view of its Parquet files, with decimal columns at the
+scale jitSQL keeps, and adds a planner strategy (`JitsqlExtensions` adds it through
+`spark.sql.extensions`). The strategy converts a subtree of Spark's optimized logical plan to Calcite's
+algebra, normalizes and translates it, and plans it as a `JitsqlExec` leaf when jitSQL prepares it. Only
+subtrees that aggregate or end in a limit are tried, so a result handed back to Spark stays small. The
+query runs when Spark executes the node; if jitSQL fails then, Spark runs the subtree itself and plans it
+so from then on.
+
+### Kylin
+
+```java
+KylinModel model = KylinModel.read(Path.of("model.json"), Path.of("index_plan.json"));
+try (KylinCube cube = new KylinCube(model, sourceCatalog, segmentDir, Engine.Mode.CPU_RESIDENT)) {
+    Result r = cube.query("SELECT l_returnflag, sum(l_quantity) FROM lineitem GROUP BY l_returnflag");
+}
+```
+
+`KylinModel` reads a Kylin 5 model and index plan JSON: the fact table and its joins, the dimensions,
+computed columns and measures by id, and the layouts. A segment directory holds one directory of Parquet
+files per layout, with columns named by id, as Kylin stores them. `KylinCube` plans the query over the
+model's source tables with Calcite and checks that its joins are the model's, that every column it groups
+or filters by is a dimension, and that every aggregate is a measure: `COUNT(*)` becomes the sum of the
+count measure, `SUM` the sum of a sum measure (of a column or of a computed column), `AVG` a sum over the
+count, `MIN` and `MAX` of theirs. The query is rewritten to aggregate the smallest layout with all of them,
+and jitSQL runs it on that layout's files. A query no layout answers throws
+`UnsupportedOperationException`, where Kylin would push it down to its query engine.
+
+### The plan contract
+
+A host engine with its own planner can also build `PlanNode` trees directly:
+
+1. **Schema.** Declare each table in a `Catalog`, with its columns as `INTEGER`, `DATE`, `DECIMAL(s)` or
+   `STRING`. Point the `Engine` at a directory with one folder of Parquet files per table. jitSQL reads
+   the footers, statistics and dictionaries at prepare, and sizes every column from them.
+2. **Plan.** Scans with pushed-down filters become `scan(...).filter(...)`; hash joins `join`,
+   `semiJoin`, `antiJoin`, `leftJoin` or `fullJoin`, with the smaller side as the build; aggregations
+   `aggregate`; window functions `window`; `UNION ALL` `unionAll`; sorts with limits
+   `orderBy(...).limit(...)`. `Tpch.java` and `Tpcds.java` show each on real queries.
+3. **Refusal and fallback.** jitSQL runs a plan exactly or not at all. `prepare` throws an unchecked
+   exception (`UnsupportedOperationException`, `IllegalArgumentException`, `IllegalStateException` or
+   `ArithmeticException`) for a shape it cannot run or a sum that could overflow. `execute` throws when
+   the data breaks an assumption, such as repeated keys in an inner join's build or a value outside its
+   column's range. The calling engine runs that query, or that subtree, itself.
+4. **Mode.** `RESIDENT` or `CPU_RESIDENT` for dashboards and repeated queries over the same tables;
+   `DEVICE` or `STREAMED` for one-off scans of cold files on a GPU machine; `CPU` where there is no GPU.
+5. **Result.** A list of column names and rows of `Object[]`: numbers as `Long`, `BigInteger` or
+   `BigDecimal`, averages as `Double`, dates as `LocalDate`, strings as `String`, NULL as `null`.
+
+### What integration still needs
+
+- **More plan shapes from SQL.** The hand-written TPC-H plans run all 22 queries; from SQL, jitSQL runs
+  the shapes the translator knows. The rest are refused and run by the host: a join whose result is not
+  aggregated, a `GROUP BY` of a key and the columns it determines (Q10, Q18), a left join whose build
+  side is not an aggregate on its key (Q13), an `AVG` in an aggregate used as a join's build (Q17), and
+  semi and anti joins with a non-equality condition (Q16, Q21).
+- **Partial plans in Flink.** Flink runs a query whole on jitSQL or not at all; Calcite and Spark run
+  subtrees.
+- **Input other than Parquet directories.** Taking Arrow vectors or a host engine's in-memory batches
+  would let it pass data it already holds.
+- **Columnar results.** Results are rows. An Arrow or column-batch result would avoid boxing large outputs.
+- **Statistics.** jitSQL sizes each column from the files' statistics, and a value outside that range
+  fails the query rather than widen the column.
 
 ## Supported operators
 
@@ -303,6 +497,22 @@ about 2× faster) and in the keyed aggregates (Q13 3×, Q22 4.6×, Q18 1.35×). 
 bound by memory, not by instructions. Vector code also needs more warm-up runs than scalar code before the
 JIT compiler has compiled it.
 
+## Reading Parquet
+
+jitSQL reads Parquet with its own decoder (`jitsql-parquet`), or with libcudf on the GPU in `DEVICE` mode.
+The decoder reads footers, statistics and dictionaries at prepare, then decodes each column chunk:
+Snappy-compressed or uncompressed pages, `PLAIN` and dictionary encodings, and optional columns with their
+definition levels. Each value is checked and narrowed to its column's width as it is decoded, so a value that does not
+fit fails the query rather than be cut.
+
+- **Dictionary pages are converted once.** For a column with no NULLs and every row wanted, each dictionary
+  entry is checked, scaled and narrowed once per page, and the page's values are written straight into the
+  column's memory, with no temporary array of decoded values.
+- **No string per row for lookups.** Where a result reads strings from a scan by row (names, addresses),
+  pages without a wanted row are skipped and rows not asked for get no `String`.
+- **NULL-free pages stay cheap.** An optional column whose page has no NULLs does not expand its
+  definition levels.
+
 ### Reading less in `CPU` mode
 
 In `CPU` mode, a table read by one pipeline with a filter is read filter first:
@@ -376,68 +586,6 @@ What the numbers say:
 The raw tables for both scale factors are in `spike/results/all22-summary.md` (baselines) and come from the
 runners in `scripts/` and `spike/scripts/`.
 
-## Integrating jitSQL with other systems
-
-jitSQL has no SQL parser and no adapters for other engines yet. It is built to be the execution layer
-under a system that already parses, plans and optimises queries. The interface is small: a `Catalog`, a
-directory of Parquet files per table, a `PlanNode` tree in, and a `Result` out. Being plain Java, it runs
-in the same JVM as the engine that calls it, with no native bridge and no copy of the plan across a
-process boundary.
-
-### The contract
-
-1. **Schema.** Declare each table in a `Catalog`, with its columns as `INTEGER`, `DATE`, `DECIMAL(s)` or
-   `STRING`. Point the `Engine` at a directory with one folder of Parquet files per table. jitSQL reads
-   the footers, statistics and dictionaries at prepare, and sizes every column from them.
-2. **Plan.** Build the `PlanNode` tree from the engine's physical plan:
-   - scans with pushed-down filters become `scan(...).filter(...)`;
-   - hash joins become `join`, `semiJoin`, `antiJoin`, `leftJoin` or `fullJoin`, with the smaller side as
-     the build;
-   - aggregations become `aggregate`; window functions become `window`; `UNION ALL` becomes `unionAll`;
-   - sorts with limits become `orderBy(...).limit(...)`.
-
-   Correlated subqueries become joins against aggregates, `EXISTS` a semi join, `INTERSECT` and `EXCEPT`
-   semi and anti joins of distinct results, and `ROLLUP` a union of aggregates. `Tpch.java` and
-   `Tpcds.java` show each of these on real queries.
-3. **Refusal and fallback.** jitSQL runs a plan exactly or not at all. `prepare` throws an unchecked
-   exception (`UnsupportedOperationException`, `IllegalArgumentException`, `IllegalStateException` or
-   `ArithmeticException`) for a shape it cannot run or a sum that could overflow. `execute` throws when the data breaks an assumption, such as
-   repeated keys in an inner join's build or a value outside its column's range. The calling engine
-   catches the exception and runs that query, or that subtree, itself.
-4. **Mode.** `RESIDENT` or `CPU_RESIDENT` for dashboards and repeated queries over the same tables;
-   `DEVICE` or `STREAMED` for one-off scans of cold files on a GPU machine; `CPU` where there is no GPU.
-   One `Engine` can prepare many queries, and in the resident modes they share one copy of each column:
-   eight TPC-H queries at SF100 hold 18.6 GB of GPU memory together instead of 55.3 GB.
-5. **Result.** A `Result` is a list of column names and rows of `Object[]`: numbers as `Long`,
-   `BigInteger` or `BigDecimal`, averages as `Double`, dates as `LocalDate`, strings as `String`, NULL as
-   `null`.
-
-### Where it fits
-
-- **Calcite-based systems** (and anything that emits Calcite relational algebra) are the most direct fit:
-  a rule set that matches the supported operators and converts them to `PlanNode`s, with Calcite's own
-  enumerable operators as the fallback for the rest.
-- **Substrait** gives one translation for every system that can export Substrait plans (DataFusion and
-  DuckDB's Substrait extension among them): a reader producing `PlanNode` trees, refusing the relations
-  jitSQL lacks.
-- **Spark** can offload whole stages in the way Gluten offloads to Velox: a physical-plan rule replaces a
-  supported subtree with a node that calls jitSQL in the executor's JVM. Since jitSQL is Java, the
-  results return as rows without a JNI or Arrow boundary, although a columnar return would serve Spark's
-  vectorized readers better.
-- **Trino, Presto and Flink** can do the same from their own plan rewrites, for aggregation-heavy
-  fragments over Parquet.
-
-### What integration still needs
-
-- **Input other than Parquet directories.** Columns are read from Parquet files only. Taking Arrow
-  vectors or an engine's in-memory batches would let a host engine pass data it already holds.
-- **Columnar results.** Results are rows. An Arrow or column-batch result would avoid boxing large outputs.
-- **Partial plans.** A plan is run whole. Running a subtree and returning its rows to the host engine's
-  operators works through the exceptions above, but there is no streaming interface for it yet.
-- **Statistics.** jitSQL sizes each column from the files' statistics, and a value outside that range
-  fails the query rather than widen the column. Sources without trustworthy statistics need a first pass
-  to compute them.
-
 ## Design choices
 
 - **Generated, fused kernels rather than a library of operators.** One kernel per pipeline avoids
@@ -467,7 +615,8 @@ process boundary.
 ## Limits
 
 - **Joins on the device** (before the plan aggregates; joins of results have no such limits):
-  - Inner joins need a unique build side.
+  - Inner joins need a unique build side. The first run of a prepared query counts the build's rows and
+    keys, and fails if a key repeats; later runs skip the count.
   - Key-indexed builds allocate the key's whole range.
   - A multi-key build must be a scan with filters.
   - Left joins work only with an aggregate as the build.
@@ -524,13 +673,22 @@ java --add-modules jdk.incubator.vector -cp "jitsql-bench/target/lib/*" ai.beest
 TPC-DS runs the same way with `--suite tpcds`. `spike/scripts/gen_tpcds.py` writes its Parquet tables
 with DuckDB's `dsdgen`, and with `--answers` DuckDB's answers to all 99 queries.
 
+The integrations run SQL files and write each answer as CSV, from their test classes:
+`ai.beestream.jitsql.calcite.SqlBench`, `ai.beestream.jitsql.flink.FlinkBench` and
+`ai.beestream.jitsql.spark.SparkBench` take `--suite tpch --data DIR --sql DIR --out DIR --mode cpu_resident
+q1 q2 ...`; `ai.beestream.jitsql.kylin.KylinBench` takes `--model JSON --index JSON --segment DIR --sql DIR
+--out DIR`. Put the module's `target/classes`, `target/test-classes` and `target/lib/*` on the class path.
+Flink and Spark also need `java.base` opened to them (`--add-opens java.base/java.lang=ALL-UNNAMED` and the
+other packages they name).
+
 On a CUDA machine, `scripts/jitsql.sh` runs the bench under a TornadoVM SDK, and `scripts/core-check.sh`
 runs every query in every mode against DuckDB's answers. Both scripts describe their environment
 variables at the top. `--mode` takes `resident`, `streamed`, `device`, `cpu` or `cpu_resident`.
 
 ## Repository layout
 
-- `jitsql-*`: the engine library.
+- `jitsql-*`: the engine library and its integrations (see [Modules](#modules)).
+- `docs/`: figures for this README.
 - `scripts/`: run and check scripts for the library.
 - `index.html`, `jitsql.pdf`: the original architecture write-up.
 - `plan/`, `jitsql-plan.pdf`: the implementation plan.
@@ -538,8 +696,8 @@ variables at the top. `--mode` takes `resident`, `streamed`, `device`, `cpu` or 
   - `results/all22-summary.md`: DuckDB, Spark and earlier baselines on all 22 TPC-H queries at SF10 and
     SF100.
   - `harness/src/vxspike/`: hand-written TPC-H Q1, Q3, Q6 and Q12 on TornadoVM 8.2.0.
-  - `scripts/`: build, run and campaign scripts, including the DuckDB, Velox, Velox cuDF and Spark
-    baselines (`all22.sh` runs those on all 22 queries).
+  - `scripts/`: build, run and campaign scripts, including the baselines (`all22.sh` runs them on all 22
+    queries).
   - `results/`: logs, trace summaries, raw JSON lines and reference answers.
   - `REPORT-week1.md` … `REPORT-week4.md`, `report-week4.html`: the measurement reports.
 

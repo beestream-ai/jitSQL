@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 700" width="1020" height="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>jitSQL integration architecture</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#4b5563"/>
+    </marker>
+    <marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#b45309"/>
+    </marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#047857"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1020" height="700" rx="14" fill="#ffffff"/>
+
+  <!-- layer labels -->
+  <g font-size="11" fill="#6b7280" font-weight="600" letter-spacing="0.6">
+    <text x="60" y="30">HOST ENGINES</text>
+    <text x="172" y="150">INTEGRATION MODULES</text>
+    <text x="172" y="288">SHARED TRANSLATOR</text>
+    <text x="290" y="418">JITSQL ENGINE</text>
+    <text x="60" y="590">DATA</text>
+  </g>
+
+  <!-- row 1: hosts -->
+  <g>
+    <rect x="60" y="40" width="205" height="70" rx="10" fill="#eef2ff" stroke="#6366f1" stroke-width="1.4"/>
+    <text x="162.5" y="68" text-anchor="middle" font-size="15" font-weight="700" fill="#1f2937">Apache Spark 4.2</text>
+    <text x="162.5" y="89" text-anchor="middle" font-size="12.5" fill="#374151">Spark SQL, Catalyst plans</text>
+
+    <rect x="290" y="40" width="205" height="70" rx="10" fill="#eef2ff" stroke="#6366f1" stroke-width="1.4"/>
+    <text x="392.5" y="68" text-anchor="middle" font-size="15" font-weight="700" fill="#1f2937">Apache Flink 2.3</text>
+    <text x="392.5" y="89" text-anchor="middle" font-size="12.5" fill="#374151">batch Table API</text>
+
+    <rect x="520" y="40" width="205" height="70" rx="10" fill="#eef2ff" stroke="#6366f1" stroke-width="1.4"/>
+    <text x="622.5" y="68" text-anchor="middle" font-size="15" font-weight="700" fill="#1f2937">Apache Kylin 5</text>
+    <text x="622.5" y="89" text-anchor="middle" font-size="12.5" fill="#374151">model and index plan JSON</text>
+
+    <rect x="750" y="40" width="205" height="70" rx="10" fill="#eef2ff" stroke="#6366f1" stroke-width="1.4"/>
+    <text x="852.5" y="68" text-anchor="middle" font-size="15" font-weight="700" fill="#1f2937">Apache Calcite 1.36</text>
+    <text x="852.5" y="89" text-anchor="middle" font-size="12.5" fill="#374151">SQL text, embedded</text>
+  </g>
+
+  <!-- row 2: adapters -->
+  <g>
+    <rect x="60" y="160" width="205" height="96" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="1.4"/>
+    <text x="162.5" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2937" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">jitsql-spark</text>
+    <text x="162.5" y="205" text-anchor="middle" font-size="12.5" fill="#374151">planner strategy: subtrees that</text>
+    <text x="162.5" y="222" text-anchor="middle" font-size="12.5" fill="#374151">aggregate or end in a limit</text>
+    <text x="162.5" y="239" text-anchor="middle" font-size="12.5" fill="#374151">Catalyst plan → Calcite plan</text>
+
+    <rect x="290" y="160" width="205" height="96" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="1.4"/>
+    <text x="392.5" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2937" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">jitsql-flink</text>
+    <text x="392.5" y="205" text-anchor="middle" font-size="12.5" fill="#374151">Flink's own Calcite plan</text>
+    <text x="392.5" y="222" text-anchor="middle" font-size="12.5" fill="#374151">jitSQL row counts for join order</text>
+    <text x="392.5" y="239" text-anchor="middle" font-size="12.5" fill="#374151">whole query or none</text>
+
+    <rect x="520" y="160" width="205" height="96" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="1.4"/>
+    <text x="622.5" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2937" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">jitsql-kylin</text>
+    <text x="622.5" y="205" text-anchor="middle" font-size="12.5" fill="#374151">joins, dimensions, measures</text>
+    <text x="622.5" y="222" text-anchor="middle" font-size="12.5" fill="#374151">checked against the model</text>
+    <text x="622.5" y="239" text-anchor="middle" font-size="12.5" fill="#374151">aggregate the smallest layout</text>
+
+    <rect x="750" y="160" width="205" height="96" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="1.4"/>
+    <text x="852.5" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2937" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">JitsqlCalcite</text>
+    <text x="852.5" y="205" text-anchor="middle" font-size="12.5" fill="#374151">largest subtrees on jitSQL,</text>
+    <text x="852.5" y="222" text-anchor="middle" font-size="12.5" fill="#374151">their results scanned by Calcite;</text>
+    <text x="852.5" y="239" text-anchor="middle" font-size="12.5" fill="#374151">Calcite runs the rest</text>
+  </g>
+
+  <!-- row 3: shared translator -->
+  <g>
+    <rect x="60" y="298" width="895" height="86" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+    <text x="507.5" y="322" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2937"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, monospace">jitsql-calcite</tspan>: Calcite plan → jitSQL plan</text>
+    <text x="507.5" y="345" text-anchor="middle" font-size="12.5" fill="#374151"><tspan font-weight="700">normalize</tspan>: decorrelate sub-queries · EXISTS and IN markers → semi and anti joins · pull out shared OR terms · order joins by row counts</text>
+    <text x="507.5" y="366" text-anchor="middle" font-size="12.5" fill="#374151"><tspan font-weight="700">PlanTranslator</tspan>: RelNode → PlanNode · alias tables read twice · build on the smaller side, on the other if its keys repeat</text>
+  </g>
+
+  <!-- row 4: engine -->
+  <g>
+    <rect x="60" y="428" width="895" height="132" rx="10" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.4"/>
+    <rect x="80" y="448" width="240" height="92" rx="8" fill="#ffffff" stroke="#a78bfa"/>
+    <text x="200" y="476" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2937" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Engine.prepare</text>
+    <text x="200" y="497" text-anchor="middle" font-size="12.5" fill="#374151">NULL rewrites, pipelines,</text>
+    <text x="200" y="514" text-anchor="middle" font-size="12.5" fill="#374151">builds, sinks; refuses what</text>
+    <text x="200" y="531" text-anchor="middle" font-size="12.5" fill="#374151">it cannot run exactly</text>
+
+    <rect x="350" y="448" width="240" height="92" rx="8" fill="#ffffff" stroke="#a78bfa"/>
+    <text x="470" y="476" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2937">Fused kernels</text>
+    <text x="470" y="497" text-anchor="middle" font-size="12.5" fill="#374151">generated Java per pipeline,</text>
+    <text x="470" y="514" text-anchor="middle" font-size="12.5" fill="#374151">compiled in memory, cached</text>
+    <text x="470" y="531" text-anchor="middle" font-size="12.5" fill="#374151">on disk</text>
+
+    <rect x="620" y="448" width="315" height="42" rx="8" fill="#ffffff" stroke="#a78bfa"/>
+    <text x="777.5" y="466" text-anchor="middle" font-size="13" font-weight="700" fill="#1f2937">GPU: TornadoVM task graphs</text>
+    <text x="777.5" y="483" text-anchor="middle" font-size="12" fill="#374151">resident · streamed · device</text>
+    <rect x="620" y="498" width="315" height="42" rx="8" fill="#ffffff" stroke="#a78bfa"/>
+    <text x="777.5" y="516" text-anchor="middle" font-size="13" font-weight="700" fill="#1f2937">CPU: same kernels on every core</text>
+    <text x="777.5" y="533" text-anchor="middle" font-size="12" fill="#374151">Vector API row tests · cpu · cpu_resident</text>
+  </g>
+
+  <!-- row 5: data -->
+  <g>
+    <rect x="60" y="600" width="895" height="66" rx="10" fill="#f9fafb" stroke="#9ca3af" stroke-width="1.4"/>
+    <text x="507.5" y="626" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2937">Parquet files</text>
+    <text x="507.5" y="648" text-anchor="middle" font-size="12.5" fill="#374151" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">&lt;data&gt;/&lt;table&gt;/*.parquet · Kylin: &lt;segment&gt;/&lt;layout id&gt;/*.parquet</text>
+  </g>
+
+  <!-- arrows: hosts to adapters -->
+  <g stroke="#4b5563" stroke-width="1.6" fill="none" marker-end="url(#a)">
+    <line x1="162.5" y1="110" x2="162.5" y2="157"/>
+    <line x1="392.5" y1="110" x2="392.5" y2="157"/>
+    <line x1="622.5" y1="110" x2="622.5" y2="157"/>
+    <line x1="852.5" y1="110" x2="852.5" y2="157"/>
+    <line x1="162.5" y1="256" x2="162.5" y2="295"/>
+    <line x1="392.5" y1="256" x2="392.5" y2="295"/>
+    <line x1="622.5" y1="256" x2="622.5" y2="295"/>
+    <line x1="852.5" y1="256" x2="852.5" y2="295"/>
+    <line x1="200" y1="384" x2="200" y2="445"/>
+    <line x1="320" y1="494" x2="347" y2="494"/>
+    <line x1="590" y1="476" x2="617" y2="469"/>
+    <line x1="590" y1="512" x2="617" y2="519"/>
+    <line x1="777.5" y1="600" x2="777.5" y2="543"/>
+  </g>
+  <text x="211" y="418" font-size="12" fill="#4b5563" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">PlanNode</text>
+  <text x="787" y="580" font-size="12" fill="#4b5563">decoded to narrow exact integers</text>
+
+  <!-- results back to the hosts (left lane) -->
+  <path d="M60,530 L32,530 L32,75 L57,75" stroke="#047857" stroke-width="1.8" fill="none" marker-end="url(#g)"/>
+  <text transform="translate(24,305) rotate(-90)" text-anchor="middle" font-size="12" fill="#047857" font-weight="600">Result rows back to the host</text>
+
+  <!-- refusal / fallback (right lane) -->
+  <path d="M955,470 L988,470 L988,75 L958,75" stroke="#b45309" stroke-width="1.8" stroke-dasharray="6 4" fill="none" marker-end="url(#r)"/>
+  <text transform="translate(1000,272) rotate(90)" text-anchor="middle" font-size="12" fill="#b45309" font-weight="600">refused or failed: the host runs that part itself</text>
+</svg>

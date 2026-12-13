@@ -1,0 +1,73 @@
+package ai.beestream.jitsql.calcite;
+
+import java.io.PrintWriter;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
+
+import ai.beestream.jitsql.bench.Tpcds;
+import ai.beestream.jitsql.bench.Tpch;
+import ai.beestream.jitsql.runtime.Engine;
+import ai.beestream.jitsql.runtime.Options;
+import ai.beestream.jitsql.runtime.Result;
+
+/**
+ * Runs SQL files through {@link JitsqlCalcite} and writes each result as CSV, for checking against another
+ * engine's answers: {@code --suite tpch|tpcds --data DIR --sql DIR --out DIR --mode cpu_resident --runs N q1 q2 ...}.
+ */
+public final class SqlBench {
+    public static void main(String[] args) throws Exception {
+        Map<String, String> a = new HashMap<>();
+        java.util.List<String> queries = new java.util.ArrayList<>();
+        for (int i = 0; i < args.length; i++) {
+            if (args[i].startsWith("--")) {
+                a.put(args[i].substring(2), args[++i]);
+            } else {
+                queries.add(args[i]);
+            }
+        }
+        Path data = Path.of(a.get("data"));
+        boolean ds = "tpcds".equals(a.get("suite"));
+        Engine.Mode mode = Engine.Mode.valueOf(a.getOrDefault("mode", "cpu_resident").toUpperCase(java.util.Locale.ROOT));
+        int runs = Integer.parseInt(a.getOrDefault("runs", "1"));
+        Path out = Path.of(a.get("out"));
+        Files.createDirectories(out);
+        try (Engine engine = new Engine(ds ? Tpcds.catalog() : Tpch.catalog(), data, Options.defaults());
+             JitsqlCalcite sql = new JitsqlCalcite(engine, data, mode)) {
+            for (String q : queries) {
+                String text = Files.readString(Path.of(a.get("sql"), q + ".sql"));
+                try {
+                    Result r = null;
+                    double best = Double.MAX_VALUE;
+                    for (int i = 0; i < runs; i++) {
+                        long t0 = System.nanoTime();
+                        r = sql.query(text);
+                        best = Math.min(best, (System.nanoTime() - t0) / 1e6);
+                    }
+                    try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(out.resolve(q + ".csv")))) {
+                        w.println(String.join(",", r.columns()));
+                        for (Object[] row : r.rows()) {
+                            StringBuilder b = new StringBuilder();
+                            for (int i = 0; i < row.length; i++) {
+                                String v = row[i] == null ? "" : row[i].toString();
+                                if (v.contains(",") || v.contains("\"")) {
+                                    v = "\"" + v.replace("\"", "\"\"") + "\"";
+                                }
+                                b.append(i == 0 ? "" : ",").append(v);
+                            }
+                            w.println(b);
+                        }
+                    }
+                    JitsqlCalcite.Report rep = sql.report();
+                    System.out.printf("{\"query\":\"%s\",\"ms\":%.1f,\"rows\":%d,\"whole\":%s,\"offloaded\":%d,\"refused\":\"%s\"}%n", q, best,
+                            r.rows().size(), rep.whole(), rep.offloaded().size(),
+                            rep.refused().isEmpty() ? "" : rep.refused().get(0).replace('"', '\'').replace('\n', ' '));
+                } catch (Exception | Error e) {
+                    System.out.printf("{\"query\":\"%s\",\"error\":\"%s\"}%n", q, String.valueOf(e).replace('"', '\'').replace('\n', ' '));
+                    e.printStackTrace();
+                }
+            }
+        }
+    }
+}

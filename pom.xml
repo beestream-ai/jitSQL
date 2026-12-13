@@ -17,6 +17,10 @@
         <module>jitsql-parquet</module>
         <module>jitsql-runtime</module>
         <module>jitsql-bench</module>
+        <module>jitsql-calcite</module>
+        <module>jitsql-flink</module>
+        <module>jitsql-spark</module>
+        <module>jitsql-kylin</module>
     </modules>
 
     <properties>
@@ -27,6 +31,10 @@
         <hadoop.version>3.5.0</hadoop.version>
         <snappy.version>1.1.10.8</snappy.version>
         <junit.version>5.11.4</junit.version>
+        <!-- The release Apache Flink 2.3 bundles: one jitsql-calcite runs under Calcite and under Flink. -->
+        <calcite.version>1.36.0</calcite.version>
+        <flink.version>2.3.1</flink.version>
+        <spark.version>4.2.1</spark.version>
     </properties>
 
     <dependencyManagement>

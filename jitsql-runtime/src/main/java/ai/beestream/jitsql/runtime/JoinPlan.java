@@ -86,6 +86,8 @@ final class JoinPlan {
         /** Hash stage: the build table's key columns and the payload, read at the row id. */
         List<Column> hashColumns;
         private IntArray hashFlags;
+        /** True once the first run has checked an inner join's build keys for repeats. */
+        private boolean uniqueChecked;
         /** The probe side's key column name. */
         String probeKey;
         /** Marks missing keys: a payload column, or a byte column of its own. */
@@ -204,8 +206,21 @@ final class JoinPlan {
                 t.fill(task + "fill", arrays.get(presence.name()), presence.wire(), keys(), kernel.absent());
                 List<Object> args = new ArrayList<>(Arrays.asList(inputs));
                 outputs().forEach(c -> args.add(arrays.get(c.name())));
+                if (kernel.count != null) {
+                    // flags[2] stays set once the first run has checked the keys; only the counts are reset.
+                    hashFlags = new IntArray(3);
+                    hashFlags.init(0);
+                    t.toDevice(hashFlags);
+                    t.fill(task + "f", hashFlags, WireType.I32, 2, 0);
+                    args.add(hashFlags);
+                }
                 args.add(t.params(rows));
                 t.kernel(task, kernel.kernel, args.toArray());
+                if (kernel.count != null) {
+                    t.kernel(task + "k", kernel.count, arrays.get(presence.name()), hashFlags, t.params(keys()));
+                    t.kernel(task + "s", kernel.seal, hashFlags, t.params(1));
+                    t.toHost(hashFlags);
+                }
                 return;
             }
             IntArray table = (IntArray) arrays.get(presence.name());
@@ -247,6 +262,14 @@ final class JoinPlan {
                         + aggColumns.get(0).name() + " takes at most that many");
             }
             if (hash == null) {
+                if (kernel != null && kernel.count != null && !uniqueChecked) {
+                    uniqueChecked = true;
+                    if (hashFlags.get(0) == hashFlags.get(1)) {
+                        return;
+                    }
+                    throw new IllegalStateException(pipe.table.def().name() + ": the join key " + kernel.key + " repeats ("
+                            + hashFlags.get(0) + " rows for " + hashFlags.get(1) + " keys); an inner join needs it unique");
+                }
                 return;
             }
             if (hashFlags.get(0) != 0) {
@@ -645,7 +668,7 @@ final class JoinPlan {
                 provided.addAll(payload);
                 continue;
             }
-            Stage s = build(j.build(), j.buildKey(), payload);
+            Stage s = build(j.build(), j.buildKey(), payload, j.type() == PlanNode.JoinType.INNER);
             s.probeKey = j.probeKey();
             p.joins.add(s);
             in.probe(j.probeKey(), s.kernel.lo, s.kernel.hi, s.presence, s.kernel.absent(), s.kernel.payload, j.type() == PlanNode.JoinType.ANTI);
@@ -698,7 +721,7 @@ final class JoinPlan {
         }
     }
 
-    private Stage build(PlanNode node, String key, Set<String> payload) {
+    private Stage build(PlanNode node, String key, Set<String> payload, boolean unique) {
         Set<String> needed = new LinkedHashSet<>(payload);
         needed.add(key);
         Pipeline inner = pipeline(node, needed);
@@ -708,7 +731,7 @@ final class JoinPlan {
         Stage s = new Stage();
         s.keyColumn = k;
         s.pipe = inner;
-        s.kernel = new BuildKernel(inner.inputs, inner.predicate, key, k.lo(), k.hi(), pay);
+        s.kernel = new BuildKernel(inner.inputs, inner.predicate, key, k.lo(), k.hi(), pay, unique);
         if (s.kernel.sentinelColumn >= 0) {
             s.presence = pay.get(s.kernel.sentinelColumn);
         } else {
