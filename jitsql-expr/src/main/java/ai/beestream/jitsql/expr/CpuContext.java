@@ -15,7 +15,8 @@ import uk.ac.manchester.tornado.api.types.arrays.LongArray;
  * to may be registered with the worker's own partial copy ({@link #partial}): its adds are then plain, and
  * the caller merges the copies after the kernel. Or it may be registered to combine runs ({@link #combine}):
  * adds to the index the worker added to last are summed, and one atomic add is made when the index changes
- * or at {@link #flush}. Any other array is added to atomically at once.
+ * or at {@link #flush}; when few adds repeat the last index, the array goes back to atomic adds. Any other
+ * array is added to atomically at once. {@link #adds} counts every add, for the caller to size the next run.
  */
 public final class CpuContext {
     private static final VarHandle INT = ValueLayout.JAVA_INT.arrayElementVarHandle();
@@ -25,6 +26,8 @@ public final class CpuContext {
     public int globalIdx;
     public final int localIdx = 0;
     public final int threads;
+    /** Adds made through this context, to every array. */
+    public long adds;
 
     public CpuContext(int threads) {
         this.threads = threads;
@@ -51,6 +54,8 @@ public final class CpuContext {
     private int[][] intParts = new int[4][];
     private int[] runIndex = new int[4];
     private long[] runSum = new long[4];
+    private int[] runAdds = new int[4];
+    private int[] runHits = new int[4];
     private int count;
 
     private int register(Object a, int mode) {
@@ -62,6 +67,8 @@ public final class CpuContext {
             intParts = java.util.Arrays.copyOf(intParts, n);
             runIndex = java.util.Arrays.copyOf(runIndex, n);
             runSum = java.util.Arrays.copyOf(runSum, n);
+            runAdds = java.util.Arrays.copyOf(runAdds, n);
+            runHits = java.util.Arrays.copyOf(runHits, n);
         }
         targets[count] = a;
         modes[count] = mode;
@@ -94,6 +101,7 @@ public final class CpuContext {
     }
 
     public void atomicAdd(IntArray a, int i, int v) {
+        adds++;
         int s = target(a);
         switch (modes[s]) {
             case PARTIAL -> intParts[s][i] += v;
@@ -103,6 +111,7 @@ public final class CpuContext {
     }
 
     public void atomicAdd(LongArray a, int i, long v) {
+        adds++;
         int s = target(a);
         switch (modes[s]) {
             case PARTIAL -> longParts[s][i] += v;
@@ -111,12 +120,21 @@ public final class CpuContext {
         }
     }
 
+    /** Adds a run sees before it is judged: fewer than a quarter repeating the last index means atomics. */
+    private static final int RUN_SAMPLE = 4096;
+
     private void run(int s, int i, long v) {
         if (runIndex[s] == i) {
             runSum[s] += v;
+            runHits[s]++;
             return;
         }
         flush(s);
+        if (++runAdds[s] == RUN_SAMPLE && runHits[s] < RUN_SAMPLE / 4) {
+            modes[s] = ATOMIC;
+            atomicAdd(targets[s], i, v);
+            return;
+        }
         runIndex[s] = i;
         runSum[s] = v;
     }
@@ -130,6 +148,14 @@ public final class CpuContext {
                 INT.getAndAdd(((IntArray) targets[s]).getSegment(), 0L, (long) i, (int) runSum[s]);
             }
             runIndex[s] = -1;
+        }
+    }
+
+    private static void atomicAdd(Object a, int i, long v) {
+        if (a instanceof LongArray l) {
+            LONG.getAndAdd(l.getSegment(), 0L, (long) i, v);
+        } else {
+            INT.getAndAdd(((IntArray) a).getSegment(), 0L, (long) i, (int) v);
         }
     }
 

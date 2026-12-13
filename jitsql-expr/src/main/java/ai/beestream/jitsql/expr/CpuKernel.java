@@ -25,22 +25,31 @@ import uk.ac.manchester.tornado.api.types.arrays.LongArray;
  *
  * <p>An array the kernel only adds to atomically ({@code ctx.atomicAdd}) is not added to atomically on the
  * host: each worker sums into its own copy of it, merged into the array after the kernel, when merging costs
- * less than the atomics would (at most {@link #MAX_COPIES_PER_ROW} copied elements per row, and at most
- * {@link #MAX_COPY_BYTES} of copies in all); otherwise each worker combines its adds to one index and makes one atomic add per run of them.
+ * less than the atomics would (at most {@link #MAX_COPIES_PER_ADD} copied elements per add the kernel made in
+ * its previous run, and at most {@link #MAX_COPY_BYTES} of copies in all); otherwise each worker combines its
+ * adds to one index and makes one atomic add per run of them, or adds atomically when its adds seldom repeat
+ * an index.
  */
 public final class CpuKernel {
     private static final Pattern GRID_LOOP = Pattern.compile("for \\(int (\\w+) = \\w+; \\1 < (\\w+); \\1 \\+= threads\\)");
     private static final Pattern ADD = Pattern.compile("\\n    public static void add\\(TaskGraph.*?\\n    }\\n", Pattern.DOTALL);
 
     private final MethodHandle kernel;
-    /** Elements of the workers' copies, all arrays together, per row of the kernel's input, at most. */
-    static final long MAX_COPIES_PER_ROW = 8;
+    /**
+     * Elements of the workers' copies, all arrays together, per add the kernel made in its previous run, at
+     * most. Adds, not input rows: a selective kernel (Q17's build adds for 1% of the parts) makes few adds
+     * into large arrays, and merging the copies would cost more than the atomics.
+     */
+    static final long MAX_COPIES_PER_ADD = 8;
+    /** Adds the kernel made in its last run, all workers together; -1 before its first run. */
+    private volatile long lastAdds = -1;
     /**
      * Bytes of the workers' copies, all arrays together, at most. Each run zeroes and merges every copy, so with
      * many workers and many keys (Q10's 15M customers, 128 workers: 15 GB) the merge streams more memory than the
      * atomics it saves; and copies this large no longer stay in cache while the kernel adds into them.
      */
     static final long MAX_COPY_BYTES = 256L << 20;
+    static final String SUMS = System.getProperty("jitsql.cpuSums", "auto");
     /** Kernel arguments (after the context) that the kernel only adds to atomically. */
     private final int[] summed;
     private final java.util.concurrent.ConcurrentLinkedQueue<Object[][]> spare = new java.util.concurrent.ConcurrentLinkedQueue<>();
@@ -191,6 +200,7 @@ public final class CpuKernel {
         int w = Math.max(1, Math.min(workers, virtualThreads));
         Object[][] parts = parts(w, args);
         List<Future<?>> fs = new ArrayList<>(w);
+        java.util.concurrent.atomic.LongAdder adds = new java.util.concurrent.atomic.LongAdder();
         for (int i = 0; i < w; i++) {
             int from = (int) ((long) virtualThreads * i / w);
             int to = (int) ((long) virtualThreads * (i + 1) / w);
@@ -200,8 +210,12 @@ public final class CpuKernel {
                 for (int s = 0; s < summed.length; s++) {
                     Object a = args[summed[s]];
                     if (parts == null) {
-                        ctx.combine(a);
-                    } else if (a instanceof LongArray l) {
+                        if (!SUMS.equals("atomic")) {
+                            ctx.combine(a);
+                        }
+                        continue;
+                    }
+                    if (a instanceof LongArray l) {
                         ctx.partial(l, (long[]) parts[s][worker]);
                     } else {
                         ctx.partial((IntArray) a, (int[]) parts[s][worker]);
@@ -221,6 +235,7 @@ public final class CpuKernel {
                     }
                 }
                 ctx.flush();
+                adds.add(ctx.adds);
                 return null;
             }));
         }
@@ -238,14 +253,16 @@ public final class CpuKernel {
             merge(pool, w, parts, args);
             spare.add(parts);
         }
+        lastAdds = adds.sum();
     }
 
     /**
      * Per summed array, per worker, a zeroed copy of it; or null where the copies would cost more than the
-     * atomics: more elements than {@link #MAX_COPIES_PER_ROW} per row, or more than {@link #MAX_COPY_BYTES}.
+     * atomics: more elements than {@link #MAX_COPIES_PER_ADD} per add of its last run (before
+     * its first, per input row), or more than {@link #MAX_COPY_BYTES}.
      */
     private Object[][] parts(int w, Object[] args) {
-        if (summed.length == 0) {
+        if (summed.length == 0 || !SUMS.equals("auto") && !SUMS.equals("copies")) {
             return null;
         }
         long elements = 0;
@@ -255,8 +272,11 @@ public final class CpuKernel {
             elements += n;
             bytes += (long) n * (args[i] instanceof LongArray ? Long.BYTES : Integer.BYTES);
         }
-        long rows = args[args.length - 1] instanceof IntArray p ? p.get(ai.beestream.jitsql.kernels.Params.ROWS) : 0;
-        if ((long) w * elements > MAX_COPIES_PER_ROW * rows || (long) w * bytes > Math.min(MAX_COPY_BYTES, Runtime.getRuntime().maxMemory() / 8)) {
+        // Before the first run, every input row is taken to add: starting without copies where the later runs
+        // use them leaves the JIT's code tuned for the other path (Q13 1.5× slower).
+        long adds = lastAdds >= 0 ? lastAdds
+                : args[args.length - 1] instanceof IntArray p ? p.get(ai.beestream.jitsql.kernels.Params.ROWS) : 0;
+        if (SUMS.equals("auto") && (long) w * elements > MAX_COPIES_PER_ADD * adds || (long) w * bytes > Math.min(MAX_COPY_BYTES, Runtime.getRuntime().maxMemory() / 8)) {
             return null;
         }
         Object[][] parts = spare.poll();

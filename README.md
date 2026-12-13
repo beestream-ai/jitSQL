@@ -286,10 +286,13 @@ no second code generator. `CpuKernel` rewrites each kernel's source before compi
   the rows pass; `-Djitsql.cpuVector=false` turns it off.
 - **Sums without atomics.** An array a kernel only adds to (per-key sums, group counts, flags) is not
   added to atomically. Each worker adds into its own copy, and the copies are merged in parallel after the
-  kernel, when the copies hold at most 8 elements per input row and take at most 256 MB together (with
-  many workers and many keys, zeroing and merging the copies would cost more than the atomics). Otherwise
-  each worker sums consecutive adds to the same index and makes one atomic add per run, which removes most
-  atomics where keys are clustered, such as `l_orderkey` in `lineitem`.
+  kernel, when the copies hold at most 8 elements per add the kernel made in its previous run (before its
+  first run, per input row) and take at most 256 MB together. Counting adds rather than rows matters for
+  selective kernels: Q17's per-part build adds for only 1% of the parts, and merging copies of every part
+  would cost more than the atomics it saves. Otherwise each worker sums consecutive adds to the same index
+  and makes one atomic add per run, which removes most atomics where keys are clustered, such as
+  `l_orderkey` in `lineitem`; a worker whose adds seldom repeat an index goes back to plain atomic adds.
+  `-Djitsql.cpuSums=copies|runs|atomic` forces one way, for comparison.
 
 On a 12-core Apple Silicon laptop at SF1, the row tests cut the kernel time of the 22 TPC-H queries from
 149 ms to 135 ms, and the per-worker sums to 117 ms. The gains are in the selective scans (Q6, Q12 and Q14
