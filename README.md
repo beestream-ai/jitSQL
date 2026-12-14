@@ -82,8 +82,8 @@ plan shape jitSQL learns to run is learnt by every integration at once:
 2. **Normalize.** Sub-queries are decorrelated, the markers that decorrelated `EXISTS`, `NOT EXISTS` and
    `IN` leave become semi and anti joins, terms shared by every branch of an `OR` are pulled out so they can
    become join keys, and joins are ordered by row counts.
-3. **Translate.** `PlanTranslator` turns the Calcite plan into a `PlanNode` tree: tables read twice are
-   aliased, and each inner join builds on its smaller side, or on the other side once a run has shown that
+3. **Translate.** `PlanTranslator` turns the Calcite plan into a `PlanNode` tree: tables read twice, and
+   columns whose name another table also has, are aliased, and each inner join builds on its smaller side, or on the other side once a run has shown that
    the build's keys repeat.
 4. **Run or refuse.** `Engine.prepare` either compiles the plan or refuses it with an exception; `execute`
    may also fail when the data breaks an assumption. Calcite, Flink and Spark then run that part
@@ -296,7 +296,8 @@ translate:
 - conditions shared by every branch of an `OR` are pulled out, so a shared equality becomes a join key;
 - filters move into joins, and each `FROM` list's joins are ordered by row counts.
 
-`PlanTranslator` turns the plan into a `PlanNode` tree. A table read twice is aliased, an `INNER` join
+`PlanTranslator` turns the plan into a `PlanNode` tree. A table read twice is aliased, and so is a
+column whose name another table also has, so `a.x` and `b.x` stay apart. An `INNER` join
 builds on the smaller side, and a build key that turns out to repeat at run time makes the next run
 build on the other side. Every largest subtree that translates and that jitSQL prepares runs on jitSQL;
 its result becomes a table Calcite scans. Calcite runs the rest, reading the Parquet files row by row, so
@@ -744,7 +745,9 @@ runners in `scripts/` and `spike/scripts/`.
 
 - **Joins on the device** (before the plan aggregates; joins of results have no such limits):
   - Inner joins need a unique build side. The first run of a prepared query counts the build's rows and
-    keys, and fails if a key repeats; later runs skip the count.
+    keys, and fails if a key repeats; later runs skip the count, and fail with the same error if the first
+    run found a repeat. In the modes that read the files on every run, a file changed between runs is not
+    checked again.
   - Key-indexed builds allocate the key's whole range.
   - A multi-key build must be a scan with filters.
   - Left joins work only with an aggregate as the build.
@@ -818,12 +821,13 @@ q1 q2 ...`; `ai.beestream.jitsql.kylin.KylinBench` takes `--model JSON --index J
 Flink and Spark also need `java.base` opened to them (`--add-opens java.base/java.lang=ALL-UNNAMED` and the
 other packages they name).
 
-On a Mac, the GPU modes run under TornadoVM's Metal SDK; turn off CUDA graphs, which are CUDA only:
+On a Mac, the GPU modes run under TornadoVM's Metal SDK. Resident mode replays its plans as CUDA graphs
+only on CUDA devices, so no flag is needed:
 
 ```bash
 java @$TORNADOVM_HOME/tornado-argfile -Xmx16g -Dtornado.device.memory=8GB --add-modules jdk.incubator.vector \
     -cp "jitsql-bench/target/jitsql-bench-0.1.0-SNAPSHOT.jar:jitsql-bench/target/lib/*" ai.beestream.jitsql.bench.Bench \
-    --query 1 --sf 1 --data /data/tpch/sf1 --answers /data/answers/sf1 --mode resident --cuda-graph false
+    --query 1 --sf 1 --data /data/tpch/sf1 --answers /data/answers/sf1 --mode resident
 ```
 
 On a CUDA machine, `scripts/jitsql.sh` runs the bench under a TornadoVM SDK, and `scripts/core-check.sh`
