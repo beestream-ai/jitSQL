@@ -71,6 +71,11 @@ public final class Extreme {
         return nul == null ? update : "if (!" + nul + ") { " + update + " }";
     }
 
+    /** Sets the row's encoding as {@code m} and runs {@code store} if it is above {@code current}: no {@code Math.max}, for every backend. */
+    String raise(String current, String store) {
+        return "{ long m = " + value + "; if (m > " + current + ") { " + store + " } }";
+    }
+
     /** The value a non-zero slot encodes. */
     public long decode(long e) {
         return max ? e + lo - 1 : hi + 1 - e;

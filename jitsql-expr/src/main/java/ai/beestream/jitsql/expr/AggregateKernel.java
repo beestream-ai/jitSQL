@@ -288,7 +288,7 @@ public final class AggregateKernel {
                     for (int s = sumWidth; s < width; s++) {
                         Extreme x = extremes.get(s - sumWidth);
                         String a = "a" + (o + s);
-                        b.append(ind).append(x.guarded(a + " = Math.max(" + a + ", " + x.value + ");")).append("\n");
+                        b.append(ind).append(x.guarded(x.raise(a, a + " = m;"))).append("\n");
                     }
                 }
                 if (groups > 1) {
@@ -321,7 +321,7 @@ public final class AggregateKernel {
                 for (int s = sumWidth; s < width; s++) {
                     Extreme x = extremes.get(s - sumWidth);
                     String a = "acc[b + " + s * l + "]";
-                    b.append("                    ").append(x.guarded(a + " = Math.max(" + a + ", " + x.value + ");")).append("\n");
+                    b.append("                    ").append(x.guarded(x.raise(a, a + " = m;"))).append("\n");
                 }
                 b.append(close).append("            }\n");
                 b.append("            for (int s = 0; s < ").append(slots).append("; s++) {\n");
@@ -347,7 +347,7 @@ public final class AggregateKernel {
                 for (int s = sumWidth; s < width; s++) {
                     Extreme x = extremes.get(s - sumWidth);
                     String i = "b + " + s + " * threads";
-                    b.append("                    ").append(x.guarded("lp.set(" + i + ", Math.max(lp.get(" + i + "), " + x.value + "));")).append("\n");
+                    b.append("                    ").append(x.guarded(x.raise("lp.get(" + i + ")", "lp.set(" + i + ", m);"))).append("\n");
                 }
                 b.append(close).append("            }\n");
                 b.append("        }\n");

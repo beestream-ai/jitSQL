@@ -102,7 +102,7 @@ final class StreamedAggregate implements Query {
             l.grids(pg, rg, p.kernel);
             TornadoExecutionResult r = plan.execute();
             synchronized (sums) {
-                AggregatePlan.addChunks(totals, out, l.chunks());
+                AggregatePlan.addChunks(totals, out, l.chunks(), p.kernel);
                 if (o.profile()) {
                     var pr = r.getProfilerResult();
                     h2d += pr.getDeviceWriteTime();

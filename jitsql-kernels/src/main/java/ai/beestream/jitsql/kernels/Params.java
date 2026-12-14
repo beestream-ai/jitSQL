@@ -36,7 +36,11 @@ public final class Params {
     public static final int FILL_N = 6;
     /** Value a fill kernel sets them to. */
     public static final int FILL_VALUE = 7;
-    public static final int SIZE = 8;
+    /** Long slots per group of a partial-aggregation kernel (0: every slot is a sum). */
+    public static final int WIDTH = 8;
+    /** Slots per group that are sums; the rest, up to {@link #WIDTH}, keep their largest value. */
+    public static final int SUM_WIDTH = 9;
+    public static final int SIZE = 10;
 
     private Params() {
     }

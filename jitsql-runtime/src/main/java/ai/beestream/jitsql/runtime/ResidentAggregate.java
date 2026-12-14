@@ -94,7 +94,7 @@ final class ResidentAggregate implements Query {
         long gpu = System.nanoTime() - t0;
         BigInteger[] totals = new BigInteger[p.kernel.slots];
         Arrays.fill(totals, BigInteger.ZERO);
-        AggregatePlan.addChunks(totals, out, launch.chunks());
+        AggregatePlan.addChunks(totals, out, launch.chunks(), p.kernel);
         Result res = p.finish(totals);
         long h2d = 0, kernel = 0, d2h = 0;
         if (o.profile()) {

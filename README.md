@@ -462,7 +462,7 @@ would overflow.
 | Function | Where |
 |---|---|
 | `sum`, `count`, `avg` | Everywhere: per thread for few groups, per key for wide keys (atomics on the GPU, per-worker sums on the CPU) |
-| `min`, `max` | In a group-by beside sums and counts, in the CPU modes: integers, decimals, dates and strings, NULLs skipped. Per thread for few groups; per key or per hash slot for many, by compare-and-swap. `min` also as a join build over 32-bit values, in every mode (TPC-H Q2: a part's lowest supply cost) |
+| `min`, `max` | In a group-by beside sums and counts: integers, decimals, dates and strings, NULLs skipped. With few groups, in every mode, kept per thread and reduced by maximum; with many (per key or per hash slot), in the CPU modes, by compare-and-swap. `min` also as a join build over 32-bit values, in every mode (TPC-H Q2: a part's lowest supply cost) |
 | `mixed` | As a join build: 1 where a key's values differ (Q21: orders with several suppliers) |
 | `countDistinct` | Alone in its aggregate, up to 16M groups, through a hash set on the device (Q16) |
 | `single` | A value every row of a group shares, checked (Q2's supplier at the lowest cost) |
@@ -772,8 +772,8 @@ runners in `scripts/` and `spike/scripts/`.
     group-by and as a join build. A sum or average over such a value moves the aggregate's `HAVING`, sort and limit to the
     host.
   - No division on the device.
-  - `MIN` and `MAX` in a group-by run in the CPU modes only: the GPU modes refuse such a plan, as TornadoVM
-    has no 64-bit atomic minimum or maximum. A `HAVING`, or an `ORDER BY ... LIMIT` on one of them, with many
+  - `MIN` and `MAX` over many groups (keyed or hashed) run in the CPU modes only: the GPU modes refuse
+    such a plan, as TornadoVM has no 64-bit atomic minimum or maximum. With few groups they run in every mode. A `HAVING`, or an `ORDER BY ... LIMIT` on one of them, with many
     groups on one integer key uses the hash group-by.
   - No `MAX` as a build; `MIN` and `MIXED` as join builds over 32-bit values only.
 - **Collecting every group** (no limit) keeps at most 2M groups, and fails rather than drop any.

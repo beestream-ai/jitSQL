@@ -278,7 +278,7 @@ final class StreamedJoin implements Query {
             }
             synchronized (sums) {
                 if (l != null) {
-                    AggregatePlan.addChunks(totals, out, l.chunks());
+                    AggregatePlan.addChunks(totals, out, l.chunks(), p.denseKernel);
                 }
                 account(r);
             }

@@ -42,7 +42,8 @@ import ai.beestream.jitsql.parquet.MemorySource;
 /**
  * {@code MIN} and {@code MAX} beside {@code SUM} and {@code COUNT} in one group-by, over integers with
  * negatives, decimals, dates, strings and NULLs, with few groups, many groups on one integer key, and many groups
- * on two keys (hashed); checked against the same aggregates computed in Java.
+ * on two keys (hashed); checked against the same aggregates computed in Java. The GPU cases run with
+ * {@code -Djitsql.gpuTests=true} on a JVM set up for TornadoVM.
  */
 class MinMaxTest {
     static final int ROWS = 200_000;
@@ -157,11 +158,18 @@ class MinMaxTest {
         }
     }
 
+    /** On the GPU, few groups use per-thread slots; many groups need a 64-bit atomic maximum and are refused. */
     @ParameterizedTest
-    @EnumSource(value = Engine.Mode.class, names = {"RESIDENT", "STREAMED", "DEVICE"})
-    void refusedOnTheGpu(Engine.Mode mode) {
+    @EnumSource(value = Engine.Mode.class, names = {"RESIDENT", "STREAMED"})
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "jitsql.gpuTests", matches = "true")
+    void gpu(Engine.Mode mode) {
+        Rows r = rows();
         try (Engine engine = new Engine(new Catalog().add(T), null, Options.defaults())) {
-            assertThrows(UnsupportedOperationException.class, () -> engine.prepare(PlanNode.scan("m").aggregate(List.of("small"), aggs()), mode));
+            engine.register(new MemorySource(T, 1 << 15).longs("small", r.small, null).longs("wide", r.wide, null).longs("other", r.other, null)
+                    .longs("v", r.v, r.vNull).longs("amt", r.amt, null).longs("day", r.day, null).strings("name", r.name));
+            check(expected(r, i -> List.of(r.small[i])), engine.prepare(PlanNode.scan("m").aggregate(List.of("small"), aggs()), mode).execute(), 1);
+            check(expected(r, i -> List.of()), engine.prepare(PlanNode.scan("m").aggregate(List.of(), aggs()), mode).execute(), 0);
+            assertThrows(UnsupportedOperationException.class, () -> engine.prepare(PlanNode.scan("m").aggregate(List.of("wide", "other"), aggs()), mode));
         }
     }
 }

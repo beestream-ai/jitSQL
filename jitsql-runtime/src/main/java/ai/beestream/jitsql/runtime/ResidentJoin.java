@@ -256,7 +256,7 @@ final class ResidentJoin implements Query {
         if (p.sink == JoinPlan.Sink.DENSE) {
             BigInteger[] totals = new BigInteger[p.denseKernel.slots];
             Arrays.fill(totals, BigInteger.ZERO);
-            AggregatePlan.addChunks(totals, out, launch.chunks());
+            AggregatePlan.addChunks(totals, out, launch.chunks(), p.denseKernel);
             res = p.dense.finish(totals);
         } else if (p.sink == JoinPlan.Sink.DISTINCT) {
             p.checkDistinct(dflags);

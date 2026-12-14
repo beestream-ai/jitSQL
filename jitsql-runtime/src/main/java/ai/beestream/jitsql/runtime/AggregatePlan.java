@@ -531,12 +531,19 @@ final class AggregatePlan {
     }
 
     /** Adds {@code out[slot * chunks + c]} over the chunks into {@code totals}. */
-    static void addChunks(BigInteger[] totals, uk.ac.manchester.tornado.api.types.arrays.LongArray out, int chunks) {
+    /** Adds the reduced chunks to {@code totals}; a minimum or maximum's slots keep their largest value instead. */
+    static void addChunks(BigInteger[] totals, uk.ac.manchester.tornado.api.types.arrays.LongArray out, int chunks, AggregateKernel k) {
         long[] o = out.getSegment().toArray(java.lang.foreign.ValueLayout.JAVA_LONG);
         for (int s = 0; s < totals.length; s++) {
             BigInteger acc = totals[s];
-            for (int c = 0; c < chunks; c++) {
-                acc = acc.add(BigInteger.valueOf(o[s * chunks + c]));
+            if (s % k.width >= k.sumWidth) {
+                for (int c = 0; c < chunks; c++) {
+                    acc = acc.max(BigInteger.valueOf(o[s * chunks + c]));
+                }
+            } else {
+                for (int c = 0; c < chunks; c++) {
+                    acc = acc.add(BigInteger.valueOf(o[s * chunks + c]));
+                }
             }
             totals[s] = acc;
         }

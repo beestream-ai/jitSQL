@@ -22,7 +22,9 @@ import uk.ac.manchester.tornado.api.types.arrays.LongArray;
 /**
  * Reduction of per-thread partial sums. Partial kernels leave slot {@code s} of thread {@code t} at
  * {@code partials[s * threads + t]}; this sums them in chunks of threads, so that each 64-bit sum covers a
- * bounded number of rows and cannot overflow. The host adds the chunks exactly.
+ * bounded number of rows and cannot overflow. The host adds the chunks exactly. A slot whose place in its
+ * group ({@code slot % WIDTH}) is at or past {@code SUM_WIDTH} holds the encoding of a minimum or maximum, and
+ * keeps its largest value (all are at least 0) rather than the sum.
  */
 public final class Reduce {
     /** Work-group size of {@link #chunks}. */
@@ -42,22 +44,42 @@ public final class Reduce {
         int slots = p.get(Params.SLOTS);
         int perChunk = p.get(Params.CHUNK_THREADS);
         int chunks = p.get(Params.CHUNKS);
+        int width = p.get(Params.WIDTH);
+        int sumWidth = p.get(Params.SUM_WIDTH);
         long[] scratch = ctx.allocateLongLocalArray(256);
         int slot = g / chunks;
         int chunk = g - slot * chunks;
+        int highest = 0;
+        if (width > 0 && slot - (slot / width) * width >= sumWidth) {
+            highest = 1;
+        }
         long acc = 0L;
         if (slot < slots) {
             int from = chunk * perChunk;
             int to = Math.min(from + perChunk, threads);
             for (int t = from + lid; t < to; t += 256) {
-                acc += partials.get(slot * threads + t);
+                long v = partials.get(slot * threads + t);
+                if (highest == 1) {
+                    if (v > acc) {
+                        acc = v;
+                    }
+                } else {
+                    acc += v;
+                }
             }
         }
         scratch[lid] = acc;
         ctx.localBarrier();
         for (int stride = 128; stride > 0; stride >>= 1) {
             if (lid < stride) {
-                scratch[lid] += scratch[lid + stride];
+                long o = scratch[lid + stride];
+                if (highest == 1) {
+                    if (o > scratch[lid]) {
+                        scratch[lid] = o;
+                    }
+                } else {
+                    scratch[lid] += o;
+                }
             }
             ctx.localBarrier();
         }

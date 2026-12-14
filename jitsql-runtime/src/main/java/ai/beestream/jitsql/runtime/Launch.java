@@ -61,6 +61,8 @@ record Launch(int rows, int threads, int perChunk, int chunks) {
         p.set(Params.SLOTS, k.slots);
         p.set(Params.CHUNK_THREADS, perChunk);
         p.set(Params.CHUNKS, chunks);
+        p.set(Params.WIDTH, k.width);
+        p.set(Params.SUM_WIDTH, k.sumWidth);
     }
 
     void grids(WorkerGrid1D partial, WorkerGrid1D reduce, AggregateKernel k) {

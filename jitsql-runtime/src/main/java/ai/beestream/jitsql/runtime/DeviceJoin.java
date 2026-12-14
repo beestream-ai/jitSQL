@@ -215,7 +215,7 @@ final class DeviceJoin implements Query {
             reader.check();
             if (l != null) {
                 synchronized (sums) {
-                    AggregatePlan.addChunks(totals, out, l.chunks());
+                    AggregatePlan.addChunks(totals, out, l.chunks(), p.denseKernel);
                 }
             }
         }
