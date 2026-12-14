@@ -21,9 +21,10 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * The codes of one string column. Codes are dense, from 0, in order of first sight. A dictionary is filled
- * before a query is planned (from the files' dictionary pages) and then frozen, so plans can use its codes
- * as constants and its size as the number of groups.
+ * The codes of one string column. Codes are dense, from 0. A dictionary is filled before a query is planned
+ * (from the files' dictionary pages) and then frozen, so plans can use its codes as constants and its size as
+ * the number of groups. Freezing renumbers the values in string order (by Unicode code point, as SQL compares
+ * strings byte by byte in UTF-8), so codes compare as their strings do.
  */
 public final class Dictionary {
     private final Map<String, Integer> codes = new ConcurrentHashMap<>();
@@ -73,8 +74,52 @@ public final class Dictionary {
         return values.size();
     }
 
-    public void freeze() {
+    /** Stops adding values and renumbers them in string order; codes handed out before this change. */
+    public synchronized void freeze() {
+        if (frozen) {
+            return;
+        }
+        values.sort(Dictionary::compare);
+        codes.clear();
+        for (int i = 0; i < values.size(); i++) {
+            codes.put(values.get(i), i);
+        }
         frozen = true;
+    }
+
+    /**
+     * The number of values that sort before {@code s}, or with {@code inclusive} at or before it: the code
+     * bound for comparing a frozen column with a string that need not be one of its values.
+     */
+    public synchronized int rank(String s, boolean inclusive) {
+        int lo = 0;
+        int hi = values.size();
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            int c = compare(values.get(mid), s);
+            if (c < 0 || (inclusive && c == 0)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    /** Compares strings by Unicode code point, the order of their UTF-8 bytes. */
+    public static int compare(String a, String b) {
+        int n = Math.min(a.length(), b.length());
+        for (int i = 0; i < n; i++) {
+            char x = a.charAt(i);
+            char y = b.charAt(i);
+            if (x != y) {
+                if (Character.isSurrogate(x) || Character.isSurrogate(y)) {
+                    return Integer.compare(a.codePointAt(i), b.codePointAt(i));
+                }
+                return Character.compare(x, y);
+            }
+        }
+        return Integer.compare(a.length(), b.length());
     }
 
     public boolean frozen() {

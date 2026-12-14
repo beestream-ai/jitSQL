@@ -478,7 +478,9 @@ device: the group columns pack into one 64-bit key, and each group's count and s
   whole days is a date. `div` only on the host, in `project`.
 - **Comparisons:** `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `between`, `in`.
 - **Logic:** `and`, `or`, `not`, and `when(cond, then, otherwise)` for `CASE`.
-- **Strings:** `like` with `%` and `_`. Equality and `IN` work on any string column.
+- **Strings:** `like` with `%` and `_`. Equality and `IN` work on any string column, and `lt`, `le`, `gt`
+  and `ge` compare a string column with a literal in string order (by Unicode code point, the order of the
+  UTF-8 bytes): a column's dictionary codes are numbered in that order, so each test is one code bound.
 - **NULL:** `isNull`, `isNotNull`, `coalesce`, and `nullValue()` for a NULL literal.
 - **On the host only:** `substr`, `lower`, `upper`, `concat`, `abs`, `round`, `sqrt`.
 - **Over the whole result, on the host:** `sumOver`, `maxOver`, for Q11's share of the total and Q15's top
@@ -753,7 +755,9 @@ runners in `scripts/` and `spike/scripts/`.
   - Left joins work only with an aggregate as the build.
   - String keys must be the same column on both sides, so that their dictionary codes compare.
 - **Strings:**
-  - Strings are dictionary codes, so every distinct value is read at prepare.
+  - Strings are dictionary codes, so every distinct value is read at prepare. Codes are in string order,
+    so a string column can be ordered against a literal. A test between two different string columns
+    (`a.x < b.y`, or `a.x = b.y` outside a join key) is refused.
   - Device mode matches at most 256 distinct values per column.
   - Wide strings (names, comments: string columns without a dictionary in tables of more than 65,536 rows)
     can be tested, or joined after the aggregate. They can be grouped by or carried through a join only in

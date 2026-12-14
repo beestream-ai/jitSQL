@@ -56,7 +56,8 @@ class LikeTest {
     void likeBecomesTheMatchingCodes() {
         Column type = AggregateKernelTest.strCol("p_type", "STANDARD BRASS", "PROMO TIN", "ECONOMY TIN", "PROMO COPPER");
         Codegen cg = new Codegen(List.of(type), null);
-        assertEquals("((c0.get(row) == 1) || (c0.get(row) == 3))", cg.condition(like(col("p_type"), "PROMO%")).src());
+        // Codes are in string order: ECONOMY TIN 0, PROMO COPPER 1, PROMO TIN 2, STANDARD BRASS 3.
+        assertEquals("((c0.get(row) == 1) || (c0.get(row) == 2))", cg.condition(like(col("p_type"), "PROMO%")).src());
         assertEquals("false", cg.condition(like(col("p_type"), "LARGE%")).src());
     }
 

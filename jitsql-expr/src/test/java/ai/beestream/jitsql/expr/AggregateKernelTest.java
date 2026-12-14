@@ -109,7 +109,8 @@ class AggregateKernelTest {
     void stringsCompareThroughCodes() {
         Column mode = strCol("l_shipmode", "MAIL", "SHIP", "AIR");
         Codegen cg = new Codegen(List.of(mode));
-        assertEquals("((c0.get(row) == 0) || (c0.get(row) == 1))", cg.condition(in(col("l_shipmode"), str("MAIL"), str("SHIP"), str("TRUCK"))).src());
+        // Codes are in string order: AIR 0, MAIL 1, SHIP 2.
+        assertEquals("((c0.get(row) == 1) || (c0.get(row) == 2))", cg.condition(in(col("l_shipmode"), str("MAIL"), str("SHIP"), str("TRUCK"))).src());
         assertEquals("(c0.get(row) == -1)", cg.condition(eq(col("l_shipmode"), str("RAIL"))).src());
     }
 

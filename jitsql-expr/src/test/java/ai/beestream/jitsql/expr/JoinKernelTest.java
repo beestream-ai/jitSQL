@@ -100,7 +100,8 @@ class JoinKernelTest {
         // The IN list leaves two of the four modes: two groups of three slots, kept in registers.
         assertEquals(AggregateKernel.Variant.REGISTERS, k.variant);
         assertEquals(2, k.groups);
-        assertEquals(1, k.keyValues(1)[0]);
+        // Codes are in string order (AIR, MAIL, RAIL, SHIP), so SHIP is 3.
+        assertEquals(3, k.keyValues(1)[0]);
         assertNotNull(KernelCompiler.compile(AggregateKernel.PACKAGE + "." + k.className, k.source), k.source);
     }
 }

@@ -516,7 +516,8 @@ final class VectorCodegen {
             if (ka == Codegen.Kind.CODE) {
                 if (kb == Codegen.Kind.TEXT) {
                     if (!op.equals("==") && !op.equals("!=")) {
-                        throw new UnsupportedOperationException("only = and <> compare a string column with a literal");
+                        int[] bound = Codegen.stringBound(op, a.code().dict(), b.code().text());
+                        return known(a.src() + ".compare(" + op(bound[0] == 0 ? "<" : ">=") + ", " + lit(BigInteger.valueOf(bound[1])) + ")", nul);
                     }
                     return known(a.src() + ".compare(" + op(op) + ", " + lit(BigInteger.valueOf(a.code().dict().codeOf(b.code().text()))) + ")", nul);
                 }

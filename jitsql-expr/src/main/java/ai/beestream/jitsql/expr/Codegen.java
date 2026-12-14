@@ -384,7 +384,9 @@ public final class Codegen {
         if (a.kind() == Kind.CODE) {
             if (b.kind() == Kind.TEXT) {
                 if (!op.equals("==") && !op.equals("!=")) {
-                    throw new UnsupportedOperationException("only = and <> compare a string column with a literal");
+                    // Codes are in string order, so an ordering with a literal is one with a code bound.
+                    int[] bound = stringBound(op, a.dict(), b.text());
+                    return known("(" + a.src() + (bound[0] == 0 ? " < " : " >= ") + bound[1] + ")", a.nul());
                 }
                 // A literal missing from the dictionary gets code -1, which no row has.
                 return known("(" + a.src() + " " + op + " " + a.dict().codeOf(b.text()) + ")", a.nul());
@@ -402,6 +404,20 @@ public final class Codegen {
             return known("(" + (narrow ? x.src() : x.asLong()) + " " + op + " " + (narrow ? y.src() : y.asLong()) + ")", either(a.nul(), b.nul()));
         }
         throw new IllegalArgumentException("cannot compare " + a.kind() + " with " + b.kind());
+    }
+
+    /**
+     * {@code code op text} on a column whose codes are in string order, as {@code code < bound} ({0, bound})
+     * or {@code code >= bound} ({1, bound}).
+     */
+    static int[] stringBound(String op, ai.beestream.jitsql.columnar.Dictionary dict, String text) {
+        return switch (op) {
+            case "<" -> new int[] {0, dict.rank(text, false)};
+            case "<=" -> new int[] {0, dict.rank(text, true)};
+            case ">" -> new int[] {1, dict.rank(text, true)};
+            case ">=" -> new int[] {1, dict.rank(text, false)};
+            default -> throw new IllegalArgumentException(op);
+        };
     }
 
     private static String flip(String op) {
