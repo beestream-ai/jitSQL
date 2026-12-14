@@ -104,6 +104,8 @@ final class JoinPlan {
         private IntArray hashFlags;
         /** True once the first run has checked an inner join's build keys for repeats. */
         private boolean uniqueChecked;
+        /** What the first run found wrong with an inner join's build keys, or null: every later run fails with it too. */
+        private String repeats;
         /** The probe side's key column name. */
         String probeKey;
         /** Marks missing keys: a payload column, or a byte column of its own. */
@@ -280,11 +282,13 @@ final class JoinPlan {
             if (hash == null) {
                 if (kernel != null && kernel.count != null && !uniqueChecked) {
                     uniqueChecked = true;
-                    if (hashFlags.get(0) == hashFlags.get(1)) {
-                        return;
+                    if (hashFlags.get(0) != hashFlags.get(1)) {
+                        repeats = pipe.table.def().name() + ": the join key " + kernel.key + " repeats (" + hashFlags.get(0) + " rows for "
+                                + hashFlags.get(1) + " keys); an inner join needs it unique";
                     }
-                    throw new IllegalStateException(pipe.table.def().name() + ": the join key " + kernel.key + " repeats ("
-                            + hashFlags.get(0) + " rows for " + hashFlags.get(1) + " keys); an inner join needs it unique");
+                }
+                if (repeats != null) {
+                    throw new IllegalStateException(repeats);
                 }
                 return;
             }
