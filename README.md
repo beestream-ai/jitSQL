@@ -58,6 +58,7 @@ same Parquet files; details in [Performance](#performance)):
 - [Execution modes](#execution-modes)
 - [How the CPU runs GPU kernels](#how-the-cpu-runs-gpu-kernels)
 - [Reading Parquet](#reading-parquet)
+- [Other table sources](#other-table-sources)
 - [Performance](#performance)
 - [Design choices](#design-choices)
 - [Limits](#limits)
@@ -366,8 +367,9 @@ exact sums `DECIMAL(38, s)` at the column's largest scale, averages `FLOAT8`, da
 A host engine with its own planner can also build `PlanNode` trees directly:
 
 1. **Schema.** Declare each table in a `Catalog`, with its columns as `INTEGER`, `DATE`, `DECIMAL(s)` or
-   `STRING`. Point the `Engine` at a directory with one folder of Parquet files per table. jitSQL reads
-   the footers, statistics and dictionaries at prepare, and sizes every column from them.
+   `STRING`. Point the `Engine` at a directory with one folder of Parquet files per table, or register a
+   `TableSource` for a table held elsewhere. jitSQL reads the footers, statistics and dictionaries (or the
+   source's ranges and values) at prepare, and sizes every column from them.
 2. **Plan.** Scans with pushed-down filters become `scan(...).filter(...)`; hash joins `join`,
    `semiJoin`, `antiJoin`, `leftJoin` or `fullJoin`, with the smaller side as the build; aggregations
    `aggregate`; window functions `window`; `UNION ALL` `unionAll`; sorts with limits
@@ -392,8 +394,9 @@ A host engine with its own planner can also build `PlanNode` trees directly:
   An `AVG` in a join's build that the join only compares (Q17, Q22) becomes a sum and a count, with the
   comparison multiplied out by the count, and a scalar sub-query's `SINGLE_VALUE` over one row is that
   row's value.
-- **Input other than Parquet directories.** Taking Arrow vectors or a host engine's in-memory batches
-  would let it pass data it already holds.
+- **Table sources in the integrations.** The engine reads any `TableSource` (see
+  [Other table sources](#other-table-sources)), but the Calcite, Flink, Spark and Kylin modules still
+  point it at Parquet directories; passing the host's own batches through a source is not wired in yet.
 - **Columnar results.** The engine builds results as rows; `jitsql-arrow` converts them to Arrow vectors,
   so a host that takes Arrow gets columns, but large outputs are still boxed once on the way.
 - **Statistics.** jitSQL sizes each column from the files' statistics, and a value outside that range
@@ -574,6 +577,45 @@ fails. On TPC-H's own files, which are ordered by order key, row groups seldom s
 13% on Q6, Q14, Q15 and Q20 at SF10. With `lineitem` ordered by ship date, as time-ordered data usually
 is, the same queries take 34, 30, 24 and 144 ms against 91, 114, 98 and 208 ms (Apple Silicon laptop).
 
+## Other table sources
+
+A table need not be a Parquet directory. `Engine.register(TableSource)` reads a table from anything that can
+hand over its rows a column at a time; the catalog still declares the table, and the source's columns must
+match it.
+
+```java
+Catalog catalog = new Catalog().add(TableDef.table("sales")
+        .col("id", SqlType.INTEGER).col("day", SqlType.DATE).col("amount", SqlType.decimal(2)).col("region", SqlType.STRING).build());
+try (Engine engine = new Engine(catalog, null, Options.defaults())) {
+    engine.register(new MemorySource(catalog.table("sales"), 1 << 20)
+            .longs("id", ids, null)
+            .longs("day", epochDays, null)
+            .longs("amount", cents, amountIsNull)
+            .strings("region", regions));
+    Result r = engine.prepare(PlanNode.scan("sales").aggregate(List.of("region"), Agg.sum("total", col("amount"))), Engine.Mode.CPU_RESIDENT).execute();
+}
+```
+
+- **`TableSource`** is the interface to implement. It splits its rows into consecutive splits, the unit
+  the engine reads, skips and spreads over threads, and reads one column of one split at a time: integers
+  as `long`, dates as days since 1970-01-01, decimals as unscaled `long`s at the declared scale, strings as
+  `String`, with NULLs marked. A source that knows each split's smallest and largest value can report them
+  (`range`); the engine then sizes columns without a first pass and skips splits a filter excludes.
+- **`MemorySource`** (`jitsql-parquet`) reads Java arrays, one per column. `MemorySource.copyOf(table, rows)`
+  copies any table into memory once.
+- **`ArrowSource`** (`jitsql-arrow`) reads Arrow record batches, one split per batch: integer vectors,
+  `DateDayVector`, `DecimalVector` and `VarCharVector`/`LargeVarCharVector`, with Arrow nulls as NULL.
+
+Without ranges from the source, the engine reads each column once at prepare to find its range, its NULLs
+and, for strings, its dictionary. A string column of a table of more than 65,536 rows with more than 65,536
+distinct values counts as wide, as a Parquet column without a dictionary does: it is read through predicates
+on it, not as dictionary codes. Every value is checked against its column's range as it is decoded, as for
+Parquet. The CPU modes, and `RESIDENT` and `STREAMED`, which decode on the host the same way, read sources; `DEVICE` mode, which reads files with
+libcudf, refuses them.
+
+The engine's TPC-H and TPC-DS checks run the same way with every table copied into memory first
+(`Bench --source memory`).
+
 ## Performance
 
 TPC-H at SF100, all times in milliseconds, medians of warm runs, each answer checked against DuckDB's. The
@@ -674,7 +716,8 @@ runners in `scripts/` and `spike/scripts/`.
     `IN`, `LIKE`) is computed while decoding, once per distinct value; as a group key it is refused.
 - **Values and expressions:**
   - NULLs are read in the CPU and GPU modes, but not yet in device mode, which refuses such columns.
-  - Device mode reads decimals stored as `DOUBLE` only; it refuses a Parquet `DECIMAL` column.
+  - Device mode reads decimals stored as `DOUBLE` only; it refuses a Parquet `DECIMAL` column, and any table
+    registered as a `TableSource`.
   - `MIN`, `COUNT(DISTINCT)` and `SINGLE` over a value that may be NULL work only as join builds (`MIN`)
     or not at all. A sum or average over such a value moves the aggregate's `HAVING`, sort and limit to the
     host.

@@ -28,6 +28,11 @@
         <arrow.version>19.0.0</arrow.version>
     </properties>
     <dependencies>
+        <!-- The engine's arrays, for tests that run queries; the TornadoVM SDK supplies it at run time. -->
+        <dependency>
+            <groupId>io.github.beehive-lab</groupId>
+            <artifactId>tornado-api</artifactId>
+        </dependency>
         <dependency>
             <groupId>ai.beestream.jitsql</groupId>
             <artifactId>jitsql-runtime</artifactId>

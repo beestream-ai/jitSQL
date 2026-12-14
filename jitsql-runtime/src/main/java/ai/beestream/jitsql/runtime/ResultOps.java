@@ -27,6 +27,7 @@ import java.util.Set;
 
 import ai.beestream.jitsql.expr.Expr;
 import ai.beestream.jitsql.parquet.ParquetTable;
+import ai.beestream.jitsql.parquet.Table;
 
 /**
  * Operators that run on the host over a query's result rows: {@link PlanNode.Select}, {@link PlanNode.Project},
@@ -778,7 +779,7 @@ final class ResultOps {
         if (!(n instanceof PlanNode.Scan scan)) {
             throw new UnsupportedOperationException(n.getClass().getSimpleName() + " in the build side of a join after an aggregate");
         }
-        ParquetTable t = engine.table(scan.table());
+        Table t = engine.table(scan.table());
         List<String> cols = t.def().columns().stream().map(c -> c.name()).toList();
         long lo = Long.MAX_VALUE;
         long hi = Long.MIN_VALUE;
@@ -787,9 +788,9 @@ final class ResultOps {
             hi = Math.max(hi, x);
         }
         Map<Long, Map<String, Object>> out = new HashMap<>();
-        for (ParquetTable.RowGroup rg : t.rowGroups()) {
-            ParquetTable.Chunk ch = rg.chunks().get(key);
-            if (ch.min() <= ch.max() && (ch.max() < lo || ch.min() > hi)) {
+        for (Table.RowGroup rg : t.rowGroups()) {
+            long[] r = t.range(rg, key);
+            if (r != null && (r[1] < lo || r[0] > hi)) {
                 continue;
             }
             Object[] all = t.values(rg, key, java.util.stream.IntStream.range(0, rg.rows()).toArray());

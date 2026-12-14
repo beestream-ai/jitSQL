@@ -37,6 +37,7 @@ import ai.beestream.jitsql.expr.DistinctKernel;
 import ai.beestream.jitsql.kernels.Params;
 import ai.beestream.jitsql.kernels.Reduce;
 import ai.beestream.jitsql.parquet.ParquetTable;
+import ai.beestream.jitsql.parquet.Table;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.ImmutableTaskGraph;
 import uk.ac.manchester.tornado.api.KernelContext;
@@ -68,7 +69,7 @@ final class StreamedJoin implements Query {
         return t;
     });
     /** Build tables, decoded whole on each execution. */
-    private final Map<ParquetTable, Batch> buildTables = new LinkedHashMap<>();
+    private final Map<Table, Batch> buildTables = new LinkedHashMap<>();
     private final TornadoExecutionPlan buildPlan;
     private final Pipe[] pipes = new Pipe[2];
     private TornadoExecutionPlan topPlan;
@@ -87,12 +88,12 @@ final class StreamedJoin implements Query {
         this.o = engine.options();
         int rpt = o.rowsPerThread() > 0 ? o.rowsPerThread() : 32;
         this.rowsPerThread = p.sink == JoinPlan.Sink.DENSE && o.rowsPerThread() <= 0 ? Launch.rowsPerThread(o.batchRows(), rpt, p.denseKernel) : rpt;
-        for (ParquetTable.RowGroup rg : p.probe.table.rowGroups()) {
+        for (Table.RowGroup rg : p.probe.table.rowGroups()) {
             if (rg.rows() > o.batchRows()) {
                 throw new IllegalArgumentException("a row group of " + rg.rows() + " rows exceeds the batch of " + o.batchRows() + " rows");
             }
         }
-        Map<ParquetTable, Set<Column>> need = new LinkedHashMap<>();
+        Map<Table, Set<Column>> need = new LinkedHashMap<>();
         for (JoinPlan.Stage s : p.stages) {
             // A build may read the probe table too (an aggregate of it): it reads the whole table on its own.
             need.computeIfAbsent(s.pipe.table, t -> new LinkedHashSet<>()).addAll(s.pipe.rowColumns);
@@ -321,7 +322,7 @@ final class StreamedJoin implements Query {
                 }
                 return System.nanoTime() - g0;
             });
-            List<List<ParquetTable.RowGroup>> batches = p.probe.table.batches(o.batchRows());
+            List<List<Table.RowGroup>> batches = p.probe.table.batches(o.batchRows());
             @SuppressWarnings("unchecked")
             Future<Long>[] inFlight = new Future[pipes.length];
             for (int b = 0; b < batches.size(); b++) {

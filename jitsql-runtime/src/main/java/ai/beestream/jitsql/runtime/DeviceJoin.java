@@ -38,6 +38,7 @@ import ai.beestream.jitsql.expr.DistinctKernel;
 import ai.beestream.jitsql.kernels.Params;
 import ai.beestream.jitsql.kernels.Reduce;
 import ai.beestream.jitsql.parquet.ParquetTable;
+import ai.beestream.jitsql.parquet.Table;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.ImmutableTaskGraph;
 import uk.ac.manchester.tornado.api.KernelContext;
@@ -89,7 +90,7 @@ final class DeviceJoin implements Query {
         final ImmutableTaskGraph graph;
         final TornadoExecutionPlan plan;
 
-        Load(ParquetTable t, List<Column> cols) {
+        Load(Table t, List<Column> cols) {
             batches = DeviceReader.batches(t, cols, o.batchFiles());
             reader = new DeviceReader(t, cols, DeviceReader.maxRows(batches));
             table = new Batch(cols, Math.toIntExact(t.rows()));
@@ -226,7 +227,7 @@ final class DeviceJoin implements Query {
         int rpt = o.rowsPerThread() > 0 ? o.rowsPerThread() : 32;
         if (p.sink == JoinPlan.Sink.DENSE && o.rowsPerThread() <= 0) {
             // Roughly the rows of one batch: enough rows per thread that the partial sums fit.
-            int files = Math.max(1, p.probe.table.files().size());
+            int files = Math.max(1, Table.parquet(p.probe.table).files().size());
             rpt = Launch.rowsPerThread(p.probe.table.rows() * Math.min(files, o.batchFiles()) / files, rpt, p.denseKernel);
         }
         this.rowsPerThread = rpt;
@@ -237,12 +238,12 @@ final class DeviceJoin implements Query {
         });
 
         // Whole build tables, read on the device.
-        Map<ParquetTable, Set<Column>> need = new LinkedHashMap<>();
+        Map<Table, Set<Column>> need = new LinkedHashMap<>();
         for (JoinPlan.Stage s : p.stages) {
             // A build may read the probe table too (an aggregate of it): it reads the whole table on its own.
             need.computeIfAbsent(s.pipe.table, t -> new LinkedHashSet<>()).addAll(s.pipe.rowColumns);
         }
-        Map<ParquetTable, Load> byTable = new HashMap<>();
+        Map<Table, Load> byTable = new HashMap<>();
         need.forEach((t, cols) -> {
             Load l = new Load(t, new ArrayList<>(cols));
             loads.add(l);

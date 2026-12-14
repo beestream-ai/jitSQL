@@ -28,6 +28,7 @@ import ai.beestream.jitsql.expr.Generated;
 import ai.beestream.jitsql.expr.Codegen;
 import ai.beestream.jitsql.expr.Expr;
 import ai.beestream.jitsql.parquet.ParquetTable;
+import ai.beestream.jitsql.parquet.Table;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
@@ -72,7 +73,8 @@ final class DeviceReader {
     final IntArray rp = new IntArray(RP_SIZE);
     final IntArray bad = new IntArray(1);
 
-    DeviceReader(ParquetTable table, List<Column> columns, int stride) {
+    DeviceReader(Table source, List<Column> columns, int stride) {
+        ParquetTable table = Table.parquet(source);
         this.table = table;
         this.columns = List.copyOf(columns);
         this.stride = stride;
@@ -90,7 +92,8 @@ final class DeviceReader {
      * The batches of at most {@code batchFiles} files of {@code table}, fewer where the string staging of
      * {@code columns} would pass {@link #STRING_STAGING}.
      */
-    static List<List<ParquetTable.FileRows>> batches(ParquetTable table, List<Column> columns, int batchFiles) {
+    static List<List<ParquetTable.FileRows>> batches(Table source, List<Column> columns, int batchFiles) {
+        ParquetTable table = Table.parquet(source);
         List<ParquetTable.FileRows> files = table.files();
         // Every string column gets a slot as wide as the longest value of any of them (see addTo).
         long strings = 0;
@@ -120,10 +123,10 @@ final class DeviceReader {
      * group, which bounds a batch's characters; 0 for a column staged as a number.
      */
     static int charsPerRow(ParquetTable table, Column c) {
-        ParquetTable.Derivation d = table.derivation(c.name());
+        Table.Derivation d = table.derivation(c.name());
         if (d != null && d.strings() != null) {
             long w = 1;
-            for (ParquetTable.RowGroup rg : table.rowGroups()) {
+            for (Table.RowGroup rg : table.rowGroups()) {
                 if (rg.chunks().get(d.source()).dictionary()) {
                     throw new UnsupportedOperationException(d.source() + ": device mode tests strings stored plain in every row group, not mixed with a dictionary");
                 }
@@ -164,7 +167,7 @@ final class DeviceReader {
         int maxChars = 1;
         for (int i = 0; i < columns.size(); i++) {
             Column c = columns.get(i);
-            ParquetTable.Derivation d = table.derivation(c.name());
+            Table.Derivation d = table.derivation(c.name());
             String source = d != null ? d.source() : table.sourceOf(c.name());
             PrimitiveTypeName p = table.physical(source);
             if (d != null && d.strings() != null) {
@@ -189,7 +192,7 @@ final class DeviceReader {
             if (seen >= 0) {
                 for (int j = 0; j < i; j++) {
                     Column cj = columns.get(j);
-                    ParquetTable.Derivation dj = table.derivation(cj.name());
+                    Table.Derivation dj = table.derivation(cj.name());
                     boolean numeric = dj != null ? dj.strings() == null : cj.type().kind() != SqlType.Kind.STRING;
                     if (numeric && table.fieldIndex(dj != null ? dj.source() : cj.name()) == field) {
                         slot[i] = slot[j];
@@ -247,7 +250,7 @@ final class DeviceReader {
                 throw new IllegalArgumentException("no target array for " + c.name());
             }
             String task = prefix + "n" + i;
-            ParquetTable.Derivation d = table.derivation(c.name());
+            Table.Derivation d = table.derivation(c.name());
             if (d != null && d.strings() != null) {
                 testString(c, (Expr) d.spec(), slot[i], charsStride).addTo(g, task, ctx, offsets, chars, dst, rp, bad);
             } else if (c.type().kind() == SqlType.Kind.STRING) {

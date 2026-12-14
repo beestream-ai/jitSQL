@@ -29,13 +29,14 @@ import ai.beestream.jitsql.columnar.SqlType;
 import ai.beestream.jitsql.expr.AggregateKernel;
 import ai.beestream.jitsql.expr.Expr;
 import ai.beestream.jitsql.parquet.ParquetTable;
+import ai.beestream.jitsql.parquet.Table;
 
 /**
  * A plan of the shape {@code [Sort] Aggregate [Filter...] Scan}, lowered to one fused aggregate kernel over the
  * scanned table's columns, plus what the host does with the kernel's exact slot totals.
  */
 final class AggregatePlan {
-    final ParquetTable table;
+    final Table table;
     final List<Column> columns;
     final AggregateKernel kernel;
     final List<Agg> aggs;
@@ -47,7 +48,7 @@ final class AggregatePlan {
     /** Rows kept after sorting, or -1 for all. */
     int limit = -1;
 
-    AggregatePlan(ParquetTable table, List<Column> columns, AggregateKernel kernel, List<Agg> aggs, List<String> groupBy, List<String> sortBy,
+    AggregatePlan(Table table, List<Column> columns, AggregateKernel kernel, List<Agg> aggs, List<String> groupBy, List<String> sortBy,
             int[] slotOf) {
         this.table = table;
         this.columns = columns;
@@ -108,7 +109,7 @@ final class AggregatePlan {
         if (!(n instanceof PlanNode.Scan scan)) {
             throw new UnsupportedOperationException("supported plans are [Sort] Aggregate [Filter...] Scan for now; found " + n.getClass().getSimpleName());
         }
-        ParquetTable table = engine.table(scan.table());
+        Table table = engine.table(scan.table());
 
         Sums sm = sums(a.aggs());
         List<Expr> sums = sm.sums();

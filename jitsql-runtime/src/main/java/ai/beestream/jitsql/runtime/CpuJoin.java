@@ -35,6 +35,7 @@ import ai.beestream.jitsql.expr.Inputs;
 import ai.beestream.jitsql.expr.RowSelection;
 import ai.beestream.jitsql.kernels.Params;
 import ai.beestream.jitsql.parquet.ParquetTable;
+import ai.beestream.jitsql.parquet.Table;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 import uk.ac.manchester.tornado.api.types.arrays.LongArray;
 import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
@@ -48,10 +49,10 @@ final class CpuJoin implements Query {
     private final JoinPlan p;
     private final Engine engine;
     private final boolean resident;
-    private final Map<ParquetTable, Batch> batches = new LinkedHashMap<>();
-    private final Map<ParquetTable, List<Column>> need = new LinkedHashMap<>();
+    private final Map<Table, Batch> batches = new LinkedHashMap<>();
+    private final Map<Table, List<Column>> need = new LinkedHashMap<>();
     /** Tables read filter first ({@code CPU} only): their filter's columns, then the others for the rows that may pass. */
-    private final Map<ParquetTable, Filtered> filtered = new LinkedHashMap<>();
+    private final Map<Table, Filtered> filtered = new LinkedHashMap<>();
     private final CpuTasks tasks;
     private final Runnable sink;
     private Timings last;
@@ -73,7 +74,7 @@ final class CpuJoin implements Query {
         int workers = engine.options().decodeThreads();
         this.tasks = new CpuTasks(engine.pool(), workers);
 
-        Map<ParquetTable, Set<Column>> cols = new LinkedHashMap<>();
+        Map<Table, Set<Column>> cols = new LinkedHashMap<>();
         List<JoinPlan.Pipeline> pipes = new ArrayList<>();
         p.stages.forEach(s -> pipes.add(s.pipe));
         pipes.add(p.probe);
@@ -87,7 +88,7 @@ final class CpuJoin implements Query {
         if (resident) {
             decode();
         } else {
-            Map<ParquetTable, Integer> uses = new HashMap<>();
+            Map<Table, Integer> uses = new HashMap<>();
             pipes.forEach(pp -> uses.merge(pp.table, 1, Integer::sum));
             for (JoinPlan.Pipeline pp : pipes) {
                 if (uses.get(pp.table) == 1 && pp.predicate != null) {
@@ -193,7 +194,7 @@ final class CpuJoin implements Query {
         static final int CHUNK = 1 << 16;
 
         /** A row group not read: {@code column} is filled with {@code value} for its rows, which fails the filter. */
-        record Skip(ParquetTable.RowGroup rg, int off, Column column, long value) {
+        record Skip(Table.RowGroup rg, int off, Column column, long value) {
         }
 
         final List<Column> first;
@@ -255,7 +256,7 @@ final class CpuJoin implements Query {
             flatten(pp.predicate, conj);
             List<Skip> out = new ArrayList<>();
             int off = 0;
-            for (ParquetTable.RowGroup rg : pp.table.rowGroups()) {
+            for (Table.RowGroup rg : pp.table.rowGroups()) {
                 for (Expr e : conj) {
                     Skip k = refuted(pp, rg, off, e);
                     if (k != null) {
@@ -281,7 +282,7 @@ final class CpuJoin implements Query {
          * A skip of {@code rg} if its statistics show that no row passes {@code e}: a comparison of an integer or
          * date column read at the row with a constant, or such a column {@code IN} constants. Else null.
          */
-        private static Skip refuted(JoinPlan.Pipeline pp, ParquetTable.RowGroup rg, int off, Expr e) {
+        private static Skip refuted(JoinPlan.Pipeline pp, Table.RowGroup rg, int off, Expr e) {
             Expr col;
             String op;
             List<Expr> lits;
@@ -311,14 +312,14 @@ final class CpuJoin implements Query {
             if (at < 0 || !pp.inputs.index().get(at).equals("row")) {
                 return null;
             }
-            ParquetTable.Chunk ch = rg.chunks().get(name);
+            long[] range = pp.table.range(rg, name);
             Column c = pp.table.column(name);
-            if (ch == null || ch.min() > ch.max() || c.type().scale() != 0
+            if (range == null || c.type().scale() != 0
                     || (c.type().kind() != ai.beestream.jitsql.columnar.SqlType.Kind.INTEGER && c.type().kind() != ai.beestream.jitsql.columnar.SqlType.Kind.DATE)) {
                 return null;
             }
-            BigInteger lo = BigInteger.valueOf(ch.min());
-            BigInteger hi = BigInteger.valueOf(ch.max());
+            BigInteger lo = BigInteger.valueOf(range[0]);
+            BigInteger hi = BigInteger.valueOf(range[1]);
             boolean none = true;
             for (Expr l : lits) {
                 java.math.BigDecimal v = value(l);
@@ -336,7 +337,7 @@ final class CpuJoin implements Query {
                     break;
                 }
             }
-            return none && ch.min() >= c.lo() && ch.min() <= c.hi() ? new Skip(rg, off, c, ch.min()) : null;
+            return none && range[0] >= c.lo() && range[0] <= c.hi() ? new Skip(rg, off, c, range[0]) : null;
         }
 
         private static boolean constant(Expr e) {
@@ -347,7 +348,7 @@ final class CpuJoin implements Query {
             return e instanceof Expr.Num n ? n.value() : java.math.BigDecimal.valueOf(((Expr.DateLit) e).value().toEpochDay());
         }
 
-        void decode(Engine engine, ParquetTable t, Batch b, CpuTasks tasks) {
+        void decode(Engine engine, Table t, Batch b, CpuTasks tasks) {
             int rows = Math.toIntExact(t.rows());
             engine.decode(t, t.rowGroups(), first, b, kept);
             if (!filled) {

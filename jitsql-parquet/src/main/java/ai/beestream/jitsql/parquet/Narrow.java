@@ -208,7 +208,7 @@ final class Narrow {
         long hi = c.hi();
         long end = off + n;
         for (long r = off; r < end; r = (r | 63) + 1) {
-            long m = sel == null ? -1L : sel[(int) (r >>> 6)] >>> (r & 63);
+            long m = (sel == null ? -1L : sel[(int) (r >>> 6)]) >>> (r & 63);
             long left = end - r;
             if (left < 64 - (r & 63)) {
                 m &= (1L << left) - 1;

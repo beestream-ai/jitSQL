@@ -27,6 +27,7 @@ import ai.beestream.jitsql.columnar.Batch;
 import ai.beestream.jitsql.kernels.Params;
 import ai.beestream.jitsql.kernels.Reduce;
 import ai.beestream.jitsql.parquet.ParquetTable;
+import ai.beestream.jitsql.parquet.Table;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
@@ -117,7 +118,7 @@ final class StreamedAggregate implements Query {
         this.engine = engine;
         this.o = engine.options();
         this.rowsPerThread = o.rowsPerThread() > 0 ? o.rowsPerThread() : 32;
-        for (ParquetTable.RowGroup rg : p.table.rowGroups()) {
+        for (Table.RowGroup rg : p.table.rowGroups()) {
             if (rg.rows() > o.batchRows()) {
                 throw new IllegalArgumentException("a row group of " + rg.rows() + " rows exceeds the batch of " + o.batchRows() + " rows");
             }
@@ -135,7 +136,7 @@ final class StreamedAggregate implements Query {
             Arrays.fill(totals, BigInteger.ZERO);
             h2d = kernel = d2h = 0;
         }
-        List<List<ParquetTable.RowGroup>> batches = p.table.batches(o.batchRows());
+        List<List<Table.RowGroup>> batches = p.table.batches(o.batchRows());
         @SuppressWarnings("unchecked")
         Future<Long>[] inFlight = new Future[pipes.length];
         long decodeNs = 0;

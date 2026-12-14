@@ -24,6 +24,7 @@ import java.util.Map;
 import ai.beestream.jitsql.columnar.Batch;
 import ai.beestream.jitsql.columnar.Column;
 import ai.beestream.jitsql.parquet.ParquetTable;
+import ai.beestream.jitsql.parquet.Table;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.ImmutableTaskGraph;
 import uk.ac.manchester.tornado.api.KernelContext;
@@ -52,7 +53,7 @@ final class DeviceTables implements AutoCloseable {
         this.engine = engine;
     }
 
-    private static String key(ParquetTable t, Column c) {
+    private static String key(Table t, Column c) {
         return t.def().name() + "." + c.name();
     }
 
@@ -60,7 +61,7 @@ final class DeviceTables implements AutoCloseable {
      * The table's {@code columns} on the device, decoding and uploading those not resident yet; returns a
      * batch over the shared arrays and adds the host decode time of this call to {@code decodeNs[0]}.
      */
-    synchronized Batch load(ParquetTable t, List<Column> columns, long[] decodeNs) {
+    synchronized Batch load(Table t, List<Column> columns, long[] decodeNs) {
         List<Column> missing = new ArrayList<>();
         for (Column c : columns) {
             if (!arrays.containsKey(key(t, c))) {

@@ -30,8 +30,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 import ai.beestream.jitsql.expr.Expr;
 import ai.beestream.jitsql.columnar.Batch;
 import ai.beestream.jitsql.columnar.Catalog;
+import ai.beestream.jitsql.columnar.TableDef;
 import ai.beestream.jitsql.columnar.Column;
 import ai.beestream.jitsql.parquet.ParquetTable;
+import ai.beestream.jitsql.parquet.SourceTable;
+import ai.beestream.jitsql.parquet.Table;
+import ai.beestream.jitsql.parquet.TableSource;
 
 /**
  * Runs plans over the Parquet tables of a data directory ({@code <data>/<table>/*.parquet}) on one TornadoVM
@@ -63,7 +67,7 @@ public final class Engine implements AutoCloseable {
     private final Catalog catalog;
     private final Path data;
     private final Options options;
-    private final Map<String, ParquetTable> tables = new ConcurrentHashMap<>();
+    private final Map<String, Table> tables = new ConcurrentHashMap<>();
     private final ExecutorService decodePool;
     private final DeviceTables deviceTables = new DeviceTables(this);
 
@@ -101,9 +105,34 @@ public final class Engine implements AutoCloseable {
         return decodePool;
     }
 
-    /** The table's files, opened (footers read) on first use. */
-    public ParquetTable table(String name) {
-        return tables.computeIfAbsent(name, n -> ParquetTable.open(catalog.table(n), data.resolve(n)));
+    /**
+     * The table {@code name}: a source registered with {@link #register}, else the Parquet directory of that
+     * name under the engine's data directory, opened (footers read) on first use.
+     */
+    public Table table(String name) {
+        return tables.computeIfAbsent(name, n -> {
+            if (data == null) {
+                throw new IllegalArgumentException("no table " + n + " registered, and the engine has no data directory");
+            }
+            return ParquetTable.open(catalog.table(n), data.resolve(n));
+        });
+    }
+
+    /**
+     * Reads table {@code source.def().name()} from {@code source} instead of a Parquet directory. Its columns
+     * must match the catalog's table of that name. Register before preparing a plan that reads the table; a
+     * table already read or registered is refused.
+     */
+    public Engine register(TableSource source) {
+        TableDef def = source.def();
+        TableDef cat = catalog.table(def.name());
+        if (!cat.columns().equals(def.columns())) {
+            throw new IllegalArgumentException("source for " + def.name() + " has columns " + def.columns() + ", the catalog " + cat.columns());
+        }
+        if (tables.putIfAbsent(def.name(), new SourceTable(source)) != null) {
+            throw new IllegalStateException("table " + def.name() + " is already open");
+        }
+        return this;
     }
 
     /**
@@ -330,7 +359,7 @@ public final class Engine implements AutoCloseable {
         if (!(in instanceof PlanNode.Scan s)) {
             return false;
         }
-        ParquetTable t = table(s.table());
+        Table t = table(s.table());
         return a.groupBy().stream().anyMatch(c -> !ai.beestream.jitsql.expr.Codegen.groupable(t.column(c)));
     }
 
@@ -340,15 +369,15 @@ public final class Engine implements AutoCloseable {
     }
 
     /** Decodes {@code columns} of the row groups into {@code batch}, in order from row 0, on the decode threads. */
-    void decode(ParquetTable table, List<ParquetTable.RowGroup> rowGroups, List<Column> columns, Batch batch) {
+    void decode(Table table, List<Table.RowGroup> rowGroups, List<Column> columns, Batch batch) {
         decode(table, rowGroups, columns, batch, null);
     }
 
-    /** As {@link #decode(ParquetTable, List, List, Batch)}, for the rows set in {@code sel} (null: every row). */
-    void decode(ParquetTable table, List<ParquetTable.RowGroup> rowGroups, List<Column> columns, Batch batch, long[] sel) {
+    /** As {@link #decode(Table, List, List, Batch)}, for the rows set in {@code sel} (null: every row). */
+    void decode(Table table, List<Table.RowGroup> rowGroups, List<Column> columns, Batch batch, long[] sel) {
         List<Callable<Void>> tasks = new ArrayList<>();
         int off = 0;
-        for (ParquetTable.RowGroup rg : rowGroups) {
+        for (Table.RowGroup rg : rowGroups) {
             final int o = off;
             for (Column c : columns) {
                 tasks.add(() -> {

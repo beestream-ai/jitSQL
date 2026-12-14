@@ -51,6 +51,8 @@ import org.junit.jupiter.params.provider.EnumSource;
 import ai.beestream.jitsql.columnar.Catalog;
 import ai.beestream.jitsql.columnar.SqlType;
 import ai.beestream.jitsql.columnar.TableDef;
+import ai.beestream.jitsql.parquet.MemorySource;
+import ai.beestream.jitsql.parquet.ParquetTable;
 
 /**
  * Queries over Parquet files with NULLs (written by {@code resources/nulls/generate.py}), checked against
@@ -59,6 +61,8 @@ import ai.beestream.jitsql.columnar.TableDef;
 class NullsTest {
     static Path dir;
     static Engine engine;
+    /** The same tables copied into memory and read through a {@link ai.beestream.jitsql.parquet.TableSource}, in splits of 7 rows. */
+    static Engine memory;
 
     @BeforeAll
     static void open() throws URISyntaxException {
@@ -71,11 +75,20 @@ class NullsTest {
                 .add(TableDef.table("u").col("uk", SqlType.INTEGER).col("uv", SqlType.decimal(2)).col("un", SqlType.STRING).build())
                 .add(TableDef.table("w").col("wk", SqlType.INTEGER).col("wg", SqlType.INTEGER).col("wb", SqlType.INTEGER).build());
         engine = new Engine(catalog, dir, Options.defaults());
+        memory = new Engine(catalog, null, Options.defaults());
+        for (TableDef t : catalog.tables()) {
+            if (t.name().equals("t2")) {
+                // Parquet v2 pages with DELTA encodings, which only the scans read: V2 is about the files.
+                continue;
+            }
+            memory.register(MemorySource.copyOf(ParquetTable.open(t, dir.resolve(t.name())), 7));
+        }
     }
 
     @AfterAll
     static void close() {
         engine.close();
+        memory.close();
     }
 
     enum Q {
@@ -111,6 +124,14 @@ class NullsTest {
         check(q, Engine.Mode.CPU_RESIDENT);
     }
 
+    /** Every query over the tables in memory, in both CPU modes. */
+    @ParameterizedTest
+    @EnumSource(value = Q.class, mode = EnumSource.Mode.EXCLUDE, names = "V2")
+    void matchesDuckDbFromMemory(Q q) throws IOException {
+        check(memory, q, Engine.Mode.CPU_RESIDENT);
+        check(memory, q, Engine.Mode.CPU);
+    }
+
     /** The NULL of 2^31 on the path that reads the files on every run, filter columns first. */
     @ParameterizedTest
     @EnumSource(value = Q.class, names = {"BIG", "BIGFILTER"})
@@ -134,6 +155,10 @@ class NullsTest {
     }
 
     private static void check(Q q, Engine.Mode mode) throws IOException {
+        check(engine, q, mode);
+    }
+
+    private static void check(Engine engine, Q q, Engine.Mode mode) throws IOException {
         Result r = engine.prepare(plan(q), mode).execute();
         List<String> lines = Files.readAllLines(dir.resolve("answers/" + q.name().toLowerCase() + ".csv"));
         assertEquals(lines.size() - 1, r.rows().size(), "rows");

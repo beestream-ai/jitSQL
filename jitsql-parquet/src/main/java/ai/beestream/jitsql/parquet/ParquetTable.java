@@ -60,7 +60,7 @@ import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
  * FIXED_LEN_BYTE_ARRAY or BINARY whose unscaled values fit 64 bits; a file scale finer than the column's needs
  * every value exact at the column's.
  */
-public final class ParquetTable {
+public final class ParquetTable implements Table {
     /**
      * Where one column chunk lives: its first byte, its size, and whether it starts with a dictionary page; for
      * integer columns with statistics, its smallest and largest value (else {@code min > max}).
@@ -68,9 +68,6 @@ public final class ParquetTable {
     public record Chunk(long start, long size, long firstDataPage, boolean dictionary, long min, long max, long rawSize, boolean optional, PageDecoder.Codec codec) {
     }
 
-    /** One row group of one file. */
-    public record RowGroup(Path file, int index, int rows, Map<String, Chunk> chunks) {
-    }
 
     private static final Map<Path, FileChannel> CHANNELS = new ConcurrentHashMap<>();
     private static final ThreadLocal<PageDecoder> DECODER = ThreadLocal.withInitial(PageDecoder::new);
@@ -201,13 +198,6 @@ public final class ParquetTable {
         return rowGroups;
     }
 
-    /**
-     * How a derived column is computed from one source column, row by row: a function of a string (a test of a
-     * column too wide for a dictionary, giving 1 or 0, or the number its leading digits spell), or a function of
-     * an integer or date (the year of a date). {@code spec} describes it for generators that compute it elsewhere, such as on the device.
-     */
-    public record Derivation(String source, java.util.function.ToLongFunction<String> strings, java.util.function.LongUnaryOperator numbers, Object spec) {
-    }
 
     private final Map<String, Derivation> derivations = new ConcurrentHashMap<>();
 
@@ -305,6 +295,12 @@ public final class ParquetTable {
         return false;
     }
 
+    @Override
+    public long[] range(RowGroup rg, String name) {
+        Chunk ch = rg.chunks().get(name);
+        return ch == null || ch.min() > ch.max() ? null : new long[] {ch.min(), ch.max()};
+    }
+
     /** Uncompressed bytes of column {@code name} in row group {@code rg}. */
     public long rawBytes(RowGroup rg, String name) {
         return rg.chunks().get(name).rawSize();
@@ -341,25 +337,6 @@ public final class ParquetTable {
         return p;
     }
 
-    /** Consecutive row groups, each run at most {@code maxRows} rows (a single larger row group is its own run). */
-    public List<List<RowGroup>> batches(int maxRows) {
-        List<List<RowGroup>> out = new ArrayList<>();
-        List<RowGroup> cur = new ArrayList<>();
-        long curRows = 0;
-        for (RowGroup rg : rowGroups) {
-            if (curRows + rg.rows() > maxRows && !cur.isEmpty()) {
-                out.add(cur);
-                cur = new ArrayList<>();
-                curRows = 0;
-            }
-            cur.add(rg);
-            curRows += rg.rows();
-        }
-        if (!cur.isEmpty()) {
-            out.add(cur);
-        }
-        return out;
-    }
 
     /**
      * The device form of {@code name}: its value range from the statistics (scaled for decimals) and the
@@ -593,14 +570,6 @@ public final class ParquetTable {
         return a;
     }
 
-    /**
-     * Decodes column {@code c} of row group {@code rg} into {@code dst} at row {@code off}, as device values of
-     * the column's wire width. Every value is checked: within the column's range, and for decimals exact at the
-     * column's scale. A value that fails is an error, never a silent rounding.
-     */
-    public void decode(RowGroup rg, Column c, TornadoNativeArray dst, int off) {
-        decode(rg, c, dst, off, null);
-    }
 
     /**
      * As {@link #decode(RowGroup, Column, TornadoNativeArray, int)}, for the rows set in {@code sel} (a bit per

@@ -42,6 +42,7 @@ import ai.beestream.jitsql.expr.MinKernel;
 import ai.beestream.jitsql.expr.MixedKernel;
 import ai.beestream.jitsql.expr.TopNKernel;
 import ai.beestream.jitsql.parquet.ParquetTable;
+import ai.beestream.jitsql.parquet.Table;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
@@ -66,7 +67,7 @@ import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 final class JoinPlan {
     /** One scan with its filters and the joins it probes. */
     static final class Pipeline {
-        ParquetTable table;
+        Table table;
         /** Columns decoded from the table. */
         List<Column> rowColumns;
         /** Builds this pipeline probes, in probe order. */

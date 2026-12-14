@@ -34,6 +34,7 @@ import ai.beestream.jitsql.kernels.Fill;
 import ai.beestream.jitsql.kernels.Params;
 import ai.beestream.jitsql.kernels.Reduce;
 import ai.beestream.jitsql.parquet.ParquetTable;
+import ai.beestream.jitsql.parquet.Table;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
@@ -83,14 +84,14 @@ final class ResidentJoin implements Query {
         this.o = engine.options();
 
         // Decode each table's needed columns once.
-        Map<ParquetTable, Set<Column>> need = new LinkedHashMap<>();
+        Map<Table, Set<Column>> need = new LinkedHashMap<>();
         List<JoinPlan.Pipeline> pipes = new ArrayList<>();
         p.stages.forEach(s -> pipes.add(s.pipe));
         pipes.add(p.probe);
         for (JoinPlan.Pipeline pp : pipes) {
             need.computeIfAbsent(pp.table, t -> new LinkedHashSet<>()).addAll(pp.rowColumns);
         }
-        Map<ParquetTable, Batch> batches = new HashMap<>();
+        Map<Table, Batch> batches = new HashMap<>();
         long[] dns = new long[1];
         for (var e : need.entrySet()) {
             batches.put(e.getKey(), engine.deviceTables().load(e.getKey(), new ArrayList<>(e.getValue()), dns));

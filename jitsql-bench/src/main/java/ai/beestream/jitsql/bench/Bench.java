@@ -75,6 +75,15 @@ public final class Bench {
 
         boolean tpcds = a.getOrDefault("suite", "tpch").equals("tpcds");
         try (Engine engine = new Engine(tpcds ? Tpcds.catalog() : Tpch.catalog(), Path.of(a.get("data")), o)) {
+            if (a.getOrDefault("source", "parquet").equals("memory")) {
+                // Every table copied into Java arrays and read through a TableSource, not the files.
+                for (var t : engine.catalog().tables()) {
+                    if (java.nio.file.Files.isDirectory(Path.of(a.get("data"), t.name()))) {
+                        var copy = ai.beestream.jitsql.parquet.MemorySource.copyOf(ai.beestream.jitsql.parquet.ParquetTable.open(t, Path.of(a.get("data"), t.name())), 1 << 20);
+                        engine.register(copy);
+                    }
+                }
+            }
             // Every query is prepared first, so resident ones share the engine's device columns.
             Query[] qs = new Query[queries.length];
             PlanNode[] plans = new PlanNode[queries.length];

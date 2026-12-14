@@ -23,9 +23,10 @@ import ai.beestream.jitsql.columnar.Column;
 import ai.beestream.jitsql.columnar.SqlType;
 import ai.beestream.jitsql.expr.Expr;
 import ai.beestream.jitsql.parquet.ParquetTable;
+import ai.beestream.jitsql.parquet.Table;
 
 /**
- * Columns the decoders compute from one source column ({@link ParquetTable.Derivation}): the year of a date,
+ * Columns the decoders compute from one source column ({@link Table.Derivation}): the year of a date,
  * and the result (1 or 0) of a test of a wide string column, which has too many distinct values for a
  * dictionary. The derivation's {@code spec} is the expression, for the device decoder to generate.
  */
@@ -43,7 +44,7 @@ final class Derived {
     }
 
     /** The derived column {@code name} = {@code expr}, which reads one column of {@code t}. */
-    static Column column(ParquetTable t, String name, Expr expr) {
+    static Column column(Table t, String name, Expr expr) {
         Set<String> src = Expr.columns(expr);
         if (src.size() != 1) {
             throw new UnsupportedOperationException("derived column " + name + " must read one column, not " + src);
@@ -59,20 +60,20 @@ final class Derived {
             }
             long lo = LocalDate.ofEpochDay(d.lo()).getYear();
             long hi = LocalDate.ofEpochDay(d.hi()).getYear();
-            return t.derive(name, new ParquetTable.Derivation(s, null, x -> LocalDate.ofEpochDay(x).getYear(), expr), lo, hi);
+            return t.derive(name, new Table.Derivation(s, null, x -> LocalDate.ofEpochDay(x).getYear(), expr), lo, hi);
         }
         if (expr instanceof Expr.Digits g && g.value() instanceof Expr.Col && t.def().column(s).type().kind() == SqlType.Kind.STRING) {
             long hi = (long) Math.pow(10, g.length()) - 1;
-            return t.derive(name, new ParquetTable.Derivation(s, v -> digits(v, g), null, expr), 0, hi);
+            return t.derive(name, new Table.Derivation(s, v -> digits(v, g), null, expr), 0, hi);
         }
         if (t.def().column(s).type().kind() == SqlType.Kind.STRING) {
-            return t.derive(name, new ParquetTable.Derivation(s, v -> test(expr, v) ? 1 : 0, null, expr), 0, 1);
+            return t.derive(name, new Table.Derivation(s, v -> test(expr, v) ? 1 : 0, null, expr), 0, 1);
         }
         throw new UnsupportedOperationException("derived column " + name + ": " + expr);
     }
 
     /** {@code e} with a test of one wide string column replaced by {@code $f... = 1}; otherwise {@code e} itself. */
-    static Expr rewrite(ParquetTable t, Expr e) {
+    static Expr rewrite(Table t, Expr e) {
         Set<String> cols = Expr.columns(e);
         if (cols.size() != 1) {
             return e;
