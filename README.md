@@ -448,8 +448,14 @@ device: the group columns pack into one 64-bit key, and each group's count and s
 
 ### Types
 
-`INTEGER` (32- or 64-bit in the file), `DATE`, `DECIMAL(scale)` (stored in the file as `DOUBLE` or
-integers) and `STRING`.
+`INTEGER` (32- or 64-bit in the file), `DATE`, `DECIMAL(scale)` and `STRING`.
+
+A `DECIMAL` column may be a Parquet `DECIMAL` on `INT32`, `INT64`, `FIXED_LEN_BYTE_ARRAY` or `BINARY`, as
+DuckDB, Spark, Hive and Iceberg write them, or a `DOUBLE`. A Parquet `DECIMAL` is read as its unscaled
+integer, with no conversion and no rounding check, and its unscaled values must fit 64 bits. Its file
+scale may differ from the declared one: a coarser file scale is multiplied up, and a finer one must leave
+every value exact at the declared scale (TPC-H's `l_quantity` is `DECIMAL(15,2)` in DuckDB's files and
+declared at scale 0). A `DOUBLE` is scaled and checked exact value by value.
 
 Every value is carried as an exact integer: decimals unscaled, dates as days, strings as dictionary codes.
 Each column takes the narrowest width its Parquet statistics allow, so a discount column uses 1 byte per
@@ -520,7 +526,7 @@ JIT compiler has compiled it.
 jitSQL reads Parquet with its own decoder (`jitsql-parquet`), or with libcudf on the GPU in `DEVICE` mode.
 The decoder reads footers, statistics and dictionaries at prepare, then decodes each column chunk:
 pages compressed with Snappy, ZSTD, GZIP or LZ4 (`LZ4_RAW`) or not at all, `PLAIN` and dictionary encodings,
-and optional columns with their definition levels. Each value is checked and narrowed to its column's width as it is decoded, so a value that does not
+Parquet `DECIMAL`s on every physical type, and optional columns with their definition levels. Each value is checked and narrowed to its column's width as it is decoded, so a value that does not
 fit fails the query rather than be cut.
 
 - **Dictionary pages are converted once.** For a column with no NULLs and every row wanted, each dictionary
@@ -649,6 +655,7 @@ runners in `scripts/` and `spike/scripts/`.
     `IN`, `LIKE`) is computed while decoding, once per distinct value; as a group key it is refused.
 - **Values and expressions:**
   - NULLs are read in the CPU and GPU modes, but not yet in device mode, which refuses such columns.
+  - Device mode reads decimals stored as `DOUBLE` only; it refuses a Parquet `DECIMAL` column.
   - `MIN`, `COUNT(DISTINCT)` and `SINGLE` over a value that may be NULL work only as join builds (`MIN`)
     or not at all. A sum or average over such a value moves the aggregate's `HAVING`, sort and limit to the
     host.

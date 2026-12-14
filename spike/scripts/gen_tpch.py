@@ -1,7 +1,7 @@
 """Generate TPC-H with DuckDB's dbgen and write one Parquet directory per table.
 
-Layout: <out>/<table>/part-<i>.parquet, which Velox's TPC-H benchmark, DuckDB and Spark all read.
-Prices stay DECIMAL(15,2) unless --double is given (Velox's benchmark may need doubles: check in week 1).
+Layout: <out>/<table>/part-<i>.parquet, which jitSQL, DuckDB and Spark all read.
+Prices stay Parquet DECIMAL(15,2) unless --double is given, which writes them as DOUBLE.
 """
 import argparse, os, time, duckdb
 TABLES = ["lineitem", "orders", "customer", "part", "partsupp", "supplier", "nation", "region"]

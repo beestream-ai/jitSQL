@@ -17,6 +17,7 @@ import static ai.beestream.jitsql.expr.Expr.or;
 import static ai.beestream.jitsql.expr.Expr.str;
 import static ai.beestream.jitsql.expr.Expr.when;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -100,6 +101,21 @@ class NullsTest {
     @EnumSource(value = Q.class, names = {"BIG", "BIGFILTER"})
     void matchesDuckDbFromFiles(Q q) throws IOException {
         check(q, Engine.Mode.CPU);
+    }
+
+    /** Each execution of a prepared plan runs it again, rather than return an earlier result. */
+    @ParameterizedTest
+    @EnumSource(value = Engine.Mode.class, names = {"CPU", "CPU_RESIDENT"})
+    void executingAgainRunsAgain(Engine.Mode mode) {
+        PlanNode once = PlanNode.scan("t").aggregate(List.of("g"), Agg.count("n"), Agg.sum("sx", col("x")));
+        PlanNode twice = PlanNode.unionAll(once, once);
+        for (PlanNode p : List.of(once, twice)) {
+            Query query = engine.prepare(p, mode);
+            Result a = query.execute();
+            Result b = query.execute();
+            assertNotSame(a, b, p == once ? "plan without a repeated part" : "plan with a repeated part");
+            assertEquals(a.rows().size(), b.rows().size());
+        }
     }
 
     private static void check(Q q, Engine.Mode mode) throws IOException {

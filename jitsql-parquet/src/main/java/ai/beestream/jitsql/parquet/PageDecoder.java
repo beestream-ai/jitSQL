@@ -30,11 +30,32 @@ public final class PageDecoder {
         /** INT64 into ints; every value must fit 32 bits. */
         INT64,
         DOUBLE,
+        /** A DECIMAL stored as INT32, unscaled, into {@link #longs}. */
+        DEC32,
+        /** A DECIMAL stored as INT64, unscaled, into {@link #longs}. */
+        DEC64,
+        /**
+         * A DECIMAL stored as big-endian two's complement bytes, unscaled, into {@link #longs}:
+         * {@link #fixedLen} bytes each (FIXED_LEN_BYTE_ARRAY), or length-prefixed when it is 0 (BINARY). Every
+         * value must fit 64 bits.
+         */
+        DECBYTES,
         /** First byte of each string into ints. */
         FIRST_BYTE,
         /** Each string mapped through {@link #code} into ints. */
         STRING
     }
+
+    /** Where {@link Type#DEC32}, {@link Type#DEC64} and {@link Type#DECBYTES} decodes put their values; set before each. */
+    public long[] longs;
+    /** The byte length of a {@link Type#DECBYTES} value, or 0 for length-prefixed values; set before each decode. */
+    public int fixedLen;
+    /**
+     * How a decimal's unscaled file value reaches its column's scale, for decodes through {@link #direct}: a
+     * power of ten to multiply by, or its negative to divide by exactly (1 when the scales agree). Set before
+     * each decode.
+     */
+    public long decMul = 1;
 
     /** Maps string values to ints for {@link Type#STRING}; set before each decode. */
     public ToIntFunction<String> code;
@@ -83,6 +104,7 @@ public final class PageDecoder {
     private int[] ids = new int[1 << 16];
     private int[] dictInt = new int[1 << 10];
     private double[] dictDouble = new double[1 << 10];
+    private long[] dictLong = new long[1 << 10];
     private int dictSize;
 
     /** Column chunk bytes {@code [start, start + size)} of {@code ch}, decoded into {@code ints} or {@code doubles}. */
@@ -294,16 +316,20 @@ public final class PageDecoder {
             if (defs[i] != 0) {
                 if (ints != null) {
                     ints[at] = ints[j];
-                } else {
+                } else if (doubles != null) {
                     doubles[at] = doubles[j];
+                } else {
+                    longs[at] = longs[j];
                 }
                 j--;
                 nulls[at] = false;
             } else {
                 if (ints != null) {
                     ints[at] = 0;
-                } else {
+                } else if (doubles != null) {
                     doubles[at] = 0;
+                } else {
+                    longs[at] = 0;
                 }
                 nulls[at] = true;
             }
@@ -396,6 +422,8 @@ public final class PageDecoder {
             values(d, off, len, enc, n, type, 0, ints, doubles);
             if (type == Type.DOUBLE) {
                 Narrow.decimals(c, doubles, n, seg, at);
+            } else if (decimal(type)) {
+                Narrow.longs(c, longs, n, decMul, seg, at);
             } else if (type == Type.STRING) {
                 Narrow.store(c.wire(), ints, n, seg, at);
             } else {
@@ -422,6 +450,8 @@ public final class PageDecoder {
                     values(d, off, len, enc, n, type, 0, ints, doubles);
                     if (type == Type.DOUBLE) {
                         Narrow.decimals(c, doubles, n, seg, at);
+                    } else if (decimal(type)) {
+                        Narrow.longs(c, longs, n, decMul, seg, at);
                     } else {
                         Narrow.ints(c, ints, n, seg, at);
                     }
@@ -491,6 +521,12 @@ public final class PageDecoder {
                 dictNarrow[i] = x / pow != v || x < lo || x > hi ? BAD : x;
                 dictBad |= dictNarrow[i] == BAD;
             }
+        } else if (decimal(type)) {
+            for (int i = 0; i < n; i++) {
+                long x = Narrow.rescale(dictLong[i], decMul);
+                dictNarrow[i] = x == BAD || x < lo || x > hi ? BAD : x;
+                dictBad |= dictNarrow[i] == BAD;
+            }
         } else {
             boolean check = type != Type.STRING;
             for (int i = 0; i < n; i++) {
@@ -525,6 +561,12 @@ public final class PageDecoder {
                     dictInt[i] = toInt(b.getLong(i * 8));
                 }
             }
+            case DEC32, DEC64, DECBYTES -> {
+                if (dictLong.length < n) {
+                    dictLong = new long[n];
+                }
+                decimals(d, 0, n, type, dictLong, 0);
+            }
             case FIRST_BYTE, STRING -> {
                 if (dictInt.length < n) {
                     dictInt = new int[n];
@@ -544,6 +586,58 @@ public final class PageDecoder {
             return l == 0 ? 0 : d[p];
         }
         return code.applyAsInt(new String(d, p, l, StandardCharsets.UTF_8));
+    }
+
+    static boolean decimal(Type t) {
+        return t == Type.DEC32 || t == Type.DEC64 || t == Type.DECBYTES;
+    }
+
+    /** Reads {@code n} PLAIN unscaled decimals of {@code type} from {@code d} at {@code p} into {@code out} at {@code at}. */
+    private void decimals(byte[] d, int p, int n, Type type, long[] out, int at) {
+        switch (type) {
+            case DEC32 -> {
+                for (int i = 0; i < n; i++) {
+                    out[at + i] = (int) INT_LE.get(d, p + i * 4);
+                }
+            }
+            case DEC64 -> {
+                for (int i = 0; i < n; i++) {
+                    out[at + i] = (long) LONG_LE.get(d, p + i * 8);
+                }
+            }
+            case DECBYTES -> {
+                for (int i = 0; i < n; i++) {
+                    int l = fixedLen;
+                    if (l == 0) {
+                        l = (d[p] & 0xFF) | (d[p + 1] & 0xFF) << 8 | (d[p + 2] & 0xFF) << 16 | (d[p + 3] & 0xFF) << 24;
+                        p += 4;
+                    }
+                    out[at + i] = bigEndian(d, p, l);
+                    p += l;
+                }
+            }
+            default -> throw new IllegalStateException();
+        }
+    }
+
+    /** The big-endian two's complement integer of {@code d[p, p + l)}, which must fit 64 bits. */
+    static long bigEndian(byte[] d, int p, int l) {
+        if (l == 0) {
+            return 0;
+        }
+        int skip = Math.max(0, l - 8);
+        // Bytes above the low eight must only repeat the sign of the rest.
+        byte sign = d[p + skip] < 0 ? (byte) -1 : 0;
+        for (int k = 0; k < skip; k++) {
+            if (d[p + k] != sign) {
+                throw new IllegalStateException("DECIMAL value of " + l + " bytes does not fit 64 bits");
+            }
+        }
+        long v = d[p + skip];
+        for (int k = skip + 1; k < l; k++) {
+            v = v << 8 | (d[p + k] & 0xFF);
+        }
+        return v;
     }
 
     static int toInt(long v) {
@@ -566,6 +660,7 @@ public final class PageDecoder {
                             ints[row + i] = toInt(b.getLong(off + i * 8));
                         }
                     }
+                    case DEC32, DEC64, DECBYTES -> decimals(d, off, n, type, longs, row);
                     case FIRST_BYTE, STRING -> {
                         int p = off;
                         // With every row present, value i is row i: unwanted rows need no string.
@@ -593,6 +688,11 @@ public final class PageDecoder {
                     for (int i = 0; i < n; i++) {
                         doubles[row + i] = dict[ids[i]];
                     }
+                } else if (decimal(type)) {
+                    long[] dict = dictLong;
+                    for (int i = 0; i < n; i++) {
+                        longs[row + i] = dict[ids[i]];
+                    }
                 } else {
                     int[] dict = dictInt;
                     for (int i = 0; i < n; i++) {
@@ -607,6 +707,7 @@ public final class PageDecoder {
 
     /** RLE / bit-packed hybrid decoding of {@code n} values of width {@code bw} from {@code d[p, end)}. */
     private static final java.lang.invoke.VarHandle INT_LE = java.lang.invoke.MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final java.lang.invoke.VarHandle LONG_LE = java.lang.invoke.MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
 
     static void hybrid(byte[] d, int p, int end, int bw, int n, int[] out) {
         int i = 0;

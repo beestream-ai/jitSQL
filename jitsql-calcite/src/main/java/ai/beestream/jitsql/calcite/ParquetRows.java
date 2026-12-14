@@ -54,12 +54,22 @@ public final class ParquetRows {
         PrimitiveTypeName p = g.getType().getType(n).asPrimitiveType().getPrimitiveTypeName();
         return switch (c.type().kind()) {
             case INTEGER, DATE -> p == PrimitiveTypeName.INT64 ? Math.toIntExact(g.getLong(n, 0)) : g.getInteger(n, 0);
-            case DECIMAL -> switch (p) {
-                case DOUBLE -> BigDecimal.valueOf(g.getDouble(n, 0)).setScale(c.type().scale(), RoundingMode.HALF_UP);
-                case INT32 -> BigDecimal.valueOf(g.getInteger(n, 0), c.type().scale());
-                case INT64 -> BigDecimal.valueOf(g.getLong(n, 0), c.type().scale());
-                default -> throw new UnsupportedOperationException("decimal stored as " + p + " in " + n);
-            };
+            case DECIMAL -> {
+                if (p == PrimitiveTypeName.DOUBLE) {
+                    yield BigDecimal.valueOf(g.getDouble(n, 0)).setScale(c.type().scale(), RoundingMode.HALF_UP);
+                }
+                if (!(g.getType().getType(n).getLogicalTypeAnnotation() instanceof org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation da)) {
+                    throw new UnsupportedOperationException("decimal stored as " + p + " without a DECIMAL annotation in " + n);
+                }
+                java.math.BigInteger unscaled = switch (p) {
+                    case INT32 -> java.math.BigInteger.valueOf(g.getInteger(n, 0));
+                    case INT64 -> java.math.BigInteger.valueOf(g.getLong(n, 0));
+                    case FIXED_LEN_BYTE_ARRAY, BINARY -> new java.math.BigInteger(g.getBinary(n, 0).getBytes());
+                    default -> throw new UnsupportedOperationException("decimal stored as " + p + " in " + n);
+                };
+                // Exact: a value finer than the column's scale fails.
+                yield new BigDecimal(unscaled, da.getScale()).setScale(c.type().scale(), RoundingMode.UNNECESSARY);
+            }
             case STRING -> g.getString(n, 0);
         };
     }

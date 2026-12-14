@@ -142,6 +142,75 @@ final class Narrow {
         store(c.wire(), x, n, seg, off);
     }
 
+    /**
+     * The unscaled decimal {@code x} brought to its column's scale: times {@code factor} when it is positive,
+     * divided exactly by {@code -factor} when it is negative. {@code Long.MIN_VALUE} (a value no column holds) if
+     * that overflows or the division leaves a remainder.
+     */
+    static long rescale(long x, long factor) {
+        if (factor == 1) {
+            return x;
+        }
+        if (factor < 0) {
+            long d = -factor;
+            return x % d != 0 ? Long.MIN_VALUE : x / d;
+        }
+        long hi = Math.multiplyHigh(x, factor);
+        long lo = x * factor;
+        return (hi == 0 && lo >= 0) || (hi == -1 && lo < 0) ? lo : Long.MIN_VALUE;
+    }
+
+    /**
+     * Brings the unscaled decimals {@code v[0, n)} to the column's scale (see {@link #rescale}), checks each is
+     * within the column's range, and stores them at {@code seg[off, off + n)}. Exact: no value is rounded.
+     */
+    static void longs(Column c, long[] v, int n, long mul, MemorySegment seg, long off) {
+        long lo = c.lo();
+        long hi = c.hi();
+        Buffers b = BUFFERS.get();
+        if (b.longs.length < n) {
+            b.longs = new long[n];
+        }
+        long[] x = b.longs;
+        for (int i = 0; i < n; i++) {
+            long y = rescale(v[i], mul);
+            if (y == Long.MIN_VALUE || y < lo || y > hi) {
+                throw new IllegalStateException(c.table() + "." + c.name() + " unscaled value " + v[i] + (y == Long.MIN_VALUE ? " is not exact at scale " + c.type().scale() + " or overflows 64 bits"
+                        : " is " + y + " at scale " + c.type().scale() + ", outside [" + lo + ", " + hi + "]"));
+            }
+            x[i] = y;
+        }
+        store(c.wire(), x, n, seg, off);
+    }
+
+    /**
+     * As {@link #longs}, for the rows of {@code [off, off + n)} set in {@code sel} only (every row if it is
+     * null); {@code nulls} marks null rows, stored as the column's NULL (or is null).
+     */
+    static void selectedLongs(Column c, long[] v, boolean[] nulls, int n, long mul, MemorySegment seg, long off, long[] sel) {
+        WireType w = c.wire();
+        long lo = c.lo();
+        long hi = c.hi();
+        long end = off + n;
+        for (long r = off; r < end; r = (r | 63) + 1) {
+            long m = sel == null ? -1L : sel[(int) (r >>> 6)] >>> (r & 63);
+            long left = end - r;
+            if (left < 64 - (r & 63)) {
+                m &= (1L << left) - 1;
+            }
+            while (m != 0) {
+                long row = r + Long.numberOfTrailingZeros(m);
+                m &= m - 1;
+                int i = (int) (row - off);
+                long y = nulls != null && nulls[i] ? c.nullValue() : rescale(v[i], mul);
+                if (y == Long.MIN_VALUE || y < lo || y > hi) {
+                    throw new IllegalStateException(c.table() + "." + c.name() + " unscaled value " + v[i] + " does not fit the column at scale " + c.type().scale());
+                }
+                w.set(seg, row, y);
+            }
+        }
+    }
+
     /** True if any row of {@code [off, off + n)} is set in {@code sel}. */
     static boolean any(long[] sel, long off, int n) {
         long end = off + n;

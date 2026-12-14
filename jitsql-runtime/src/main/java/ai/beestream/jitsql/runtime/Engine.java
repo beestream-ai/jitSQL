@@ -99,9 +99,7 @@ public final class Engine implements AutoCloseable {
     public Query prepare(PlanNode plan, Mode mode) {
         Shared shared = new Shared();
         Query q = prepare(plan, mode, shared);
-        if (shared.reused == 0) {
-            return q;
-        }
+        // Every execution starts a new run, so that each part runs again (once) whether or not it repeats.
         return new Query() {
             @Override
             public Result execute() {
@@ -120,7 +118,6 @@ public final class Engine implements AutoCloseable {
     private static final class Shared {
         final java.util.Map<PlanNode, SharedQuery> queries = new java.util.HashMap<>();
         long run;
-        int reused;
     }
 
     /** A prepared part of a plan, run at most once per execution of the whole plan. */
@@ -156,7 +153,6 @@ public final class Engine implements AutoCloseable {
     private Query prepare(PlanNode plan, Mode mode, Shared shared) {
         SharedQuery done = shared.queries.get(plan);
         if (done != null) {
-            shared.reused++;
             return done;
         }
         SharedQuery q = new SharedQuery(prepareOnce(plan, mode, shared), shared);

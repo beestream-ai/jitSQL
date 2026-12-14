@@ -23,6 +23,8 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.LocalInputFile;
+import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 
 import ai.beestream.jitsql.columnar.Column;
@@ -38,7 +40,10 @@ import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
  * one (row group, column) at a time, so decoding spreads over many threads, straight into device arrays.
  *
  * <p>Supported: flat columns, required or optional (NULL is stored as one value above the column's largest);
- * Snappy or no compression; PLAIN and dictionary encodings. INT64 values must fit 32 bits.
+ * Snappy, ZSTD, GZIP, LZ4_RAW or no compression; PLAIN and dictionary encodings. INT64 integers must fit 32
+ * bits. A DECIMAL column may be stored as DOUBLE, or as a Parquet DECIMAL on INT32, INT64,
+ * FIXED_LEN_BYTE_ARRAY or BINARY whose unscaled values fit 64 bits; a file scale finer than the column's needs
+ * every value exact at the column's.
  */
 public final class ParquetTable {
     /**
@@ -56,11 +61,16 @@ public final class ParquetTable {
     private static final ThreadLocal<PageDecoder> DECODER = ThreadLocal.withInitial(PageDecoder::new);
     private static final ThreadLocal<int[]> INTS = ThreadLocal.withInitial(() -> new int[0]);
     private static final ThreadLocal<double[]> DOUBLES = ThreadLocal.withInitial(() -> new double[0]);
+    private static final ThreadLocal<long[]> LONGS = ThreadLocal.withInitial(() -> new long[0]);
     private static final ThreadLocal<boolean[]> NULLS = ThreadLocal.withInitial(() -> new boolean[0]);
 
     private final TableDef def;
     private final List<RowGroup> rowGroups = new ArrayList<>();
     private final Map<String, PrimitiveTypeName> physical = new HashMap<>();
+    /** The scale of each column the files annotate as DECIMAL. */
+    private final Map<String, Integer> fileScale = new HashMap<>();
+    /** The byte length of each FIXED_LEN_BYTE_ARRAY column. */
+    private final Map<String, Integer> fixedLen = new HashMap<>();
     private final Map<String, Statistics<?>> stats = new HashMap<>();
     private final Map<String, Column> columns = new ConcurrentHashMap<>();
     private final java.util.Set<String> nullable = new java.util.HashSet<>();
@@ -101,6 +111,17 @@ public final class ParquetTable {
                     if (seen != null && seen != t) {
                         throw new IllegalStateException(name + " is " + seen + " in one file and " + t + " in " + f);
                     }
+                    if (c.getPrimitiveType().getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.DecimalLogicalTypeAnnotation da) {
+                        Integer had = fileScale.putIfAbsent(name, da.getScale());
+                        if (had != null && had != da.getScale()) {
+                            throw new IllegalStateException(name + " has scale " + had + " in one file and " + da.getScale() + " in " + f);
+                        }
+                    } else if (fileScale.containsKey(name)) {
+                        throw new IllegalStateException(name + " is a DECIMAL in one file and not in " + f);
+                    }
+                    if (t == PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY) {
+                        fixedLen.put(name, c.getPrimitiveType().getTypeLength());
+                    }
                     if (c.getMaxRepetitionLevel() != 0 || c.getMaxDefinitionLevel() != 0) {
                         // Optional columns are read as required: a null fails the row count check while decoding.
                         nullable.add(name);
@@ -114,7 +135,7 @@ public final class ParquetTable {
                         Statistics<?> cs = cc.getStatistics();
                         long min = 1;
                         long max = 0;
-                        if (cs != null && !cs.isEmpty() && cs.hasNonNullValue() && cs.genericGetMin() instanceof Number lo
+                        if (cs != null && !cs.isEmpty() && cs.hasNonNullValue() && !fileScale.containsKey(name) && cs.genericGetMin() instanceof Number lo
                                 && cs.genericGetMax() instanceof Number hi && !(lo instanceof Double)) {
                             min = lo.longValue();
                             max = hi.longValue();
@@ -366,15 +387,27 @@ public final class ParquetTable {
                 }
             }
             case DECIMAL -> {
-                if (p != PrimitiveTypeName.DOUBLE) {
-                    throw new UnsupportedOperationException(name + ": " + type + " stored as " + p);
-                }
-                if (s != null) {
-                    lo = scaled((Double) s.genericGetMin(), type.scale(), RoundingMode.FLOOR);
-                    hi = scaled((Double) s.genericGetMax(), type.scale(), RoundingMode.CEILING);
+                if (p == PrimitiveTypeName.DOUBLE) {
+                    if (s != null) {
+                        lo = scaled((Double) s.genericGetMin(), type.scale(), RoundingMode.FLOOR);
+                        hi = scaled((Double) s.genericGetMax(), type.scale(), RoundingMode.CEILING);
+                    } else {
+                        lo = Long.MIN_VALUE;
+                        hi = Long.MAX_VALUE;
+                    }
                 } else {
-                    lo = Long.MIN_VALUE;
-                    hi = Long.MAX_VALUE;
+                    long mul = decimalMul(name);
+                    if (s != null) {
+                        lo = rescaled(name, unscaled(s.genericGetMin()), mul, true);
+                        hi = rescaled(name, unscaled(s.genericGetMax()), mul, false);
+                    } else if (p == PrimitiveTypeName.INT32) {
+                        lo = rescaled(name, java.math.BigInteger.valueOf(Integer.MIN_VALUE), mul, true);
+                        hi = rescaled(name, java.math.BigInteger.valueOf(Integer.MAX_VALUE), mul, false);
+                    } else {
+                        // Long.MIN_VALUE marks an overflow while decoding, so it is never a value.
+                        lo = Long.MIN_VALUE + 1;
+                        hi = Long.MAX_VALUE;
+                    }
                 }
             }
             case STRING -> {
@@ -412,6 +445,78 @@ public final class ParquetTable {
             throw new UnsupportedOperationException(name + " has nulls and values up to the 64-bit maximum: no value is left for NULL");
         }
         return hi + 1;
+    }
+
+    /**
+     * How column {@code name}'s unscaled file values reach its declared scale: a power of ten to multiply by, or
+     * its negative to divide by exactly (see {@link Narrow#rescale}). Refuses a decimal column the files do not
+     * store as a Parquet DECIMAL.
+     */
+    long decimalMul(String name) {
+        PrimitiveTypeName p = physical.get(name);
+        Integer fs = fileScale.get(name);
+        int ts = def.column(name).type().scale();
+        if (fs == null) {
+            throw new UnsupportedOperationException(def.name() + "." + name + ": DECIMAL stored as " + p + " without a DECIMAL annotation");
+        }
+        if (p != PrimitiveTypeName.INT32 && p != PrimitiveTypeName.INT64 && p != PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY && p != PrimitiveTypeName.BINARY) {
+            throw new UnsupportedOperationException(def.name() + "." + name + ": DECIMAL stored as " + p);
+        }
+        if (Math.abs(ts - fs) > 18) {
+            throw new UnsupportedOperationException(def.name() + "." + name + " is stored at scale " + fs + ", too far from its declared scale " + ts);
+        }
+        long m = 1;
+        for (int i = Math.min(fs, ts); i < Math.max(fs, ts); i++) {
+            m *= 10;
+        }
+        // A finer file scale: each value must divide exactly, or the decode fails.
+        return fs > ts ? -m : m;
+    }
+
+    /** The unscaled value of a DECIMAL statistic: an Integer, a Long, or big-endian two's complement bytes. */
+    private static java.math.BigInteger unscaled(Object v) {
+        if (v instanceof Binary b) {
+            byte[] bytes = b.getBytes();
+            return bytes.length == 0 ? java.math.BigInteger.ZERO : new java.math.BigInteger(bytes);
+        }
+        return java.math.BigInteger.valueOf(((Number) v).longValue());
+    }
+
+    /** A statistic brought to the declared scale, rounded outwards ({@code floor} for a minimum) where it divides. */
+    private long rescaled(String name, java.math.BigInteger v, long factor, boolean floor) {
+        java.math.BigInteger f = java.math.BigInteger.valueOf(Math.abs(factor));
+        java.math.BigInteger x;
+        if (factor > 0) {
+            x = v.multiply(f);
+        } else {
+            java.math.BigInteger[] qr = v.divideAndRemainder(f);
+            x = qr[0];
+            if (qr[1].signum() != 0 && (floor ? qr[1].signum() < 0 : qr[1].signum() > 0)) {
+                x = x.add(java.math.BigInteger.valueOf(floor ? -1 : 1));
+            }
+        }
+        if (x.bitLength() > 63 || x.longValue() == Long.MIN_VALUE) {
+            throw new UnsupportedOperationException(def.name() + "." + name + ": statistics value " + v + " does not fit 64 bits at the declared scale");
+        }
+        return x.longValue();
+    }
+
+    /** The decoder type of decimal column {@code name}, which the files store as a Parquet DECIMAL. */
+    private PageDecoder.Type decimalType(String name) {
+        return switch (physical.get(name)) {
+            case INT32 -> PageDecoder.Type.DEC32;
+            case INT64 -> PageDecoder.Type.DEC64;
+            default -> PageDecoder.Type.DECBYTES;
+        };
+    }
+
+    private static long[] longs(int n) {
+        long[] a = LONGS.get();
+        if (a.length < n) {
+            a = new long[n];
+            LONGS.set(a);
+        }
+        return a;
     }
 
     private static long scaled(double v, int scale, RoundingMode mode) {
@@ -548,6 +653,26 @@ public final class ParquetTable {
                     }
                 }
                 case DECIMAL -> {
+                    if (physical.get(c.name()) != PrimitiveTypeName.DOUBLE) {
+                        long[] v = longs(n);
+                        long mul = decimalMul(c.name());
+                        boolean[] nl = nulls(c, n);
+                        dec.optional = ch.optional();
+                        dec.nulls = nl;
+                        dec.longs = v;
+                        dec.fixedLen = fixedLen.getOrDefault(c.name(), 0);
+                        dec.decMul = mul;
+                        if (sel == null && nl == null) {
+                            dec.direct = c;
+                            dec.directSeg = seg;
+                            dec.directOff = off;
+                        }
+                        dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), ch.codec(), decimalType(c.name()), n, null, null);
+                        if (dec.direct == null) {
+                            Narrow.selectedLongs(c, v, nl, n, mul, seg, off, sel);
+                        }
+                        break;
+                    }
                     double[] v = doubles(n);
                     boolean[] nl = nulls(c, n);
                     dec.optional = ch.optional();
@@ -611,6 +736,8 @@ public final class ParquetTable {
             dec.sel = null;
             dec.direct = null;
             dec.directSeg = null;
+            dec.longs = null;
+            dec.decMul = 1;
         }
     }
 
@@ -649,6 +776,27 @@ public final class ParquetTable {
                     }
                 }
                 case DECIMAL -> {
+                    if (physical(name) != PrimitiveTypeName.DOUBLE) {
+                        long[] v = new long[n];
+                        decimalMul(name);
+                        int fs = fileScale.get(name);
+                        dec.optional = ch.optional();
+                        dec.longs = v;
+                        dec.fixedLen = fixedLen.getOrDefault(name, 0);
+                        dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), ch.codec(), decimalType(name), n, null, null);
+                        for (int i = 0; i < at.length; i++) {
+                            if (nl != null && nl[at[i]]) {
+                                continue;
+                            }
+                            BigDecimal x = BigDecimal.valueOf(v[at[i]], fs);
+                            try {
+                                out[i] = x.setScale(type.scale());
+                            } catch (ArithmeticException e) {
+                                throw new IllegalStateException(def.name() + "." + name + " value " + x + " is not exact at scale " + type.scale());
+                            }
+                        }
+                        break;
+                    }
                     double[] v = new double[n];
                     dec.optional = ch.optional();
                     dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), ch.codec(), PageDecoder.Type.DOUBLE, n, null, v);
@@ -684,6 +832,7 @@ public final class ParquetTable {
             throw new UncheckedIOException(e);
         } finally {
             dec.sel = null;
+            dec.longs = null;
         }
         return out;
     }

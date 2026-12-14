@@ -183,6 +183,9 @@ final class DeviceReader {
                 }
                 continue;
             }
+            if (c.type().kind() == SqlType.Kind.DECIMAL && p != PrimitiveTypeName.DOUBLE) {
+                throw new UnsupportedOperationException(c.name() + ": device mode reads decimals stored as DOUBLE, not as a Parquet DECIMAL on " + p);
+            }
             numCols.add(field);
             switch (p) {
                 case INT32 -> {
