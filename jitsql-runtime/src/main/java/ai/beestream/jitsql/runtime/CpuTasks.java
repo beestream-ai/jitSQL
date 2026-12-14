@@ -54,6 +54,11 @@ final class CpuTasks implements Tasks {
     }
 
     @Override
+    public void zeroInts(String task, int[] a, int n) {
+        steps.add(() -> java.util.Arrays.fill(a, 0, n, 0));
+    }
+
+    @Override
     public void kernel(String task, Generated k, Object... args) {
         CpuKernel c = k.cpu();
         // The kernel's parameters, its last argument, name its grid: run as many virtual threads.

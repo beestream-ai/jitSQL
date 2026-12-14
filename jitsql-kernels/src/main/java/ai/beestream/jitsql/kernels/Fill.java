@@ -76,4 +76,16 @@ public final class Fill {
             }
         }
     }
+
+    /** Zeroes the first {@code FILL_N} elements of a Java {@code int[]} (minima and maxima kept by 32-bit atomics). */
+    public static void ints(KernelContext ctx, int[] a, IntArray p) {
+        int t = ctx.globalIdx;
+        int threads = p.get(Params.GRID);
+        if (t < threads) {
+            int n = p.get(Params.FILL_N);
+            for (int i = t; i < n; i += threads) {
+                a[i] = 0;
+            }
+        }
+    }
 }

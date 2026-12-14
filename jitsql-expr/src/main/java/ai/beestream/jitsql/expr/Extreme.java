@@ -16,6 +16,7 @@
 package ai.beestream.jitsql.expr;
 
 import java.math.BigInteger;
+import java.util.List;
 
 import ai.beestream.jitsql.columnar.Dictionary;
 
@@ -36,6 +37,8 @@ public final class Extreme {
     public final int scale;
     public final long lo;
     public final long hi;
+    /** True if every encoding fits a 32-bit {@code int}: kept with a 32-bit atomic maximum, which GPUs have. */
+    public final boolean narrow;
     /** The dictionary of a string argument, else null. */
     public final Dictionary dict;
     /** The encoding of the row's value, a {@code long} expression of at least 1. */
@@ -61,6 +64,7 @@ public final class Extreme {
         this.lo = c.lo().longValue();
         this.hi = c.hi().longValue();
         this.dict = c.dict();
+        this.narrow = c.hi().subtract(c.lo()).add(one).compareTo(BigInteger.valueOf(Integer.MAX_VALUE)) <= 0;
         String v = c.asLong();
         this.value = max ? "(" + v + " - " + literal(below.longValue()) + ")" : "(" + literal(above.longValue()) + " - " + v + ")";
         this.nul = c.nul();
@@ -74,6 +78,16 @@ public final class Extreme {
     /** Sets the row's encoding as {@code m} and runs {@code store} if it is above {@code current}: no {@code Math.max}, for every backend. */
     String raise(String current, String store) {
         return "{ long m = " + value + "; if (m > " + current + ") { " + store + " } }";
+    }
+
+    /** Raises element {@code index} of the {@code int[]} named {@code array} to the row's encoding, atomically. */
+    String raiseInt(String array, String index) {
+        return guarded("ctx.atomicMax(" + array + ", " + index + ", (int) " + value + ");");
+    }
+
+    /** True if every one of {@code xs} is {@link #narrow} (and there is one). */
+    public static boolean allNarrow(List<Extreme> xs) {
+        return !xs.isEmpty() && xs.stream().allMatch(x -> x.narrow);
     }
 
     /** The value a non-zero slot encodes. */

@@ -62,6 +62,8 @@ final class CpuJoin implements Query {
     private int denseThreads;
     // DISTINCT
     private LongArray dcnt;
+    /** Minima and maxima over many groups ({@link JoinPlan#newExtremes}), or null. */
+    private int[] ext;
     private IntArray dflags;
     // KEYED
     private IntArray cand;
@@ -126,7 +128,8 @@ final class CpuJoin implements Query {
             dcnt = new LongArray(p.distinct.groupCount);
             tasks.fill("dset", set, WireType.I64, 1 << p.distinct.bits, DistinctKernel.EMPTY);
             tasks.fill("dzero", dcnt, WireType.I64, p.distinct.groupCount, 0);
-            dflags = p.addDistinctProbe(tasks, probeIn, set, dcnt, rows, tasks.params(rows));
+            ext = p.newExtremes();
+            dflags = p.addDistinctProbe(tasks, probeIn, set, dcnt, ext, rows, tasks.params(rows));
             p.addDistinctCount(tasks, set, dcnt);
             sink = () -> { };
         } else {
@@ -138,6 +141,11 @@ final class CpuJoin implements Query {
             }
             List<Object> args = new ArrayList<>(Arrays.asList(probeIn));
             args.addAll(Arrays.asList(slots));
+            ext = p.newExtremes();
+            if (ext != null) {
+                tasks.zeroInts("zext", ext, ext.length);
+                args.add(ext);
+            }
             args.add(tasks.params(rows));
             tasks.kernel("aggregate", k.kernel, args.toArray());
 
@@ -462,9 +470,9 @@ final class CpuJoin implements Query {
             res = p.dense.finish(totals);
         } else if (p.sink == JoinPlan.Sink.DISTINCT) {
             p.checkDistinct(dflags);
-            res = p.finishDistinct(dcnt.getSegment().toArray(ValueLayout.JAVA_LONG));
+            res = p.finishDistinct(dcnt.getSegment().toArray(ValueLayout.JAVA_LONG), ext);
         } else {
-            res = p.finishKeyed(cand.getSegment().toArray(ValueLayout.JAVA_INT), vals.getSegment().toArray(ValueLayout.JAVA_LONG));
+            res = p.finishKeyed(cand.getSegment().toArray(ValueLayout.JAVA_INT), vals.getSegment().toArray(ValueLayout.JAVA_LONG), ext);
         }
         long end = System.nanoTime();
         last = new Timings(end - t0, decodeNs, end - k0, 0, end - k0, 0);

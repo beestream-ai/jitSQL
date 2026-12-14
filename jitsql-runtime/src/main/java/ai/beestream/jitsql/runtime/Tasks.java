@@ -32,6 +32,9 @@ interface Tasks {
     /** Sets the first {@code n} elements of {@code a} to {@code value}. */
     void fill(String task, TornadoNativeArray a, WireType w, int n, long value);
 
+    /** Zeroes the first {@code n} elements of {@code a}. */
+    void zeroInts(String task, int[] a, int n);
+
     /** Runs the grid-stride kernel {@code k} over {@code args}. */
     void kernel(String task, Generated k, Object... args);
 
@@ -61,6 +64,11 @@ interface Tasks {
         @Override
         public void fill(String task, TornadoNativeArray a, WireType w, int n, long value) {
             ResidentJoin.addFill(g, task, ctx, a, w, n, value, gs, graph);
+        }
+
+        @Override
+        public void zeroInts(String task, int[] a, int n) {
+            ResidentJoin.addZeroInts(g, task, ctx, a, n, gs, graph);
         }
 
         @Override

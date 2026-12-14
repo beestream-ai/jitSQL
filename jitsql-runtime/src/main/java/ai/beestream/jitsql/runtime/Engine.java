@@ -345,9 +345,14 @@ public final class Engine implements AutoCloseable {
         boolean cpu = mode == Mode.CPU || mode == Mode.CPU_RESIDENT;
         if (mode == Mode.DEVICE || cpu || JoinPlan.hasJoin(plan) || wideGroups(plan)) {
             JoinPlan j = JoinPlan.of(plan, this, localMemory(mode));
-            if (!cpu && j.sink != JoinPlan.Sink.DENSE && AggregatePlan.hasExtremes(plan)) {
-                // Many groups keep a minimum or maximum by a 64-bit atomic maximum, which TornadoVM lacks.
-                throw new UnsupportedOperationException("MIN and MAX over many groups run in the CPU modes only");
+            if (!cpu && j.manyGroupExtremes()) {
+                // Many groups keep a minimum or maximum with an atomic maximum: TornadoVM's is 32-bit.
+                if (!j.extremesFitInts()) {
+                    throw new UnsupportedOperationException("MIN and MAX over many groups of values whose range spans more than 31 bits run in the CPU modes only");
+                }
+                if (mode != Mode.RESIDENT) {
+                    throw new UnsupportedOperationException("MIN and MAX over many groups run in the resident and CPU modes only");
+                }
             }
             Query q = switch (mode) {
                 case RESIDENT -> new ResidentJoin(j, this);

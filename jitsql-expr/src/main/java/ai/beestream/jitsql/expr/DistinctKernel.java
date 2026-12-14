@@ -73,6 +73,8 @@ public final class DistinctKernel {
     public final int slots;
     /** Slots that are added (the count and the sums); the rest hold minima or maxima. */
     public final int sumSlots;
+    /** True if the minima and maxima are in {@code int[] ext} ({@code i << bits} on), after {@code cnt}. */
+    public final boolean ints;
     public final List<Extreme> extremes;
     /** Group by: per sum, its scale. */
     public final int[] sumScales;
@@ -133,8 +135,9 @@ public final class DistinctKernel {
             codes = sums.stream().map(inputs.codegen()::number).toArray(Codegen.Code[]::new);
             this.extremes = wants.stream().map(w -> new Extreme(inputs.codegen(), w)).toList();
             this.sumSlots = 1 + codes.length;
-            this.slots = sumSlots + extremes.size();
-            if (((long) slots + 1) << bits > Integer.MAX_VALUE - 16) {
+            this.ints = Extreme.allNarrow(extremes);
+            this.slots = sumSlots + (ints ? 0 : extremes.size());
+            if (((long) Math.max(slots + 1, extremes.size())) << bits > Integer.MAX_VALUE - 16) {
                 throw new UnsupportedOperationException(slots + " sums of " + (1 << bits) + " groups");
             }
             this.groupCount = (slots + 1) << bits;
@@ -144,6 +147,7 @@ public final class DistinctKernel {
                 throw new UnsupportedOperationException("COUNT(DISTINCT): " + total + " groups of " + vRange + " values");
             }
             this.extremes = List.of();
+            this.ints = false;
             this.sumSlots = 0;
             this.slots = 0;
             this.groupCount = (int) total;
@@ -220,13 +224,21 @@ public final class DistinctKernel {
             }
             for (int i = 0; i < extremes.size(); i++) {
                 Extreme x = extremes.get(i);
-                adds.append("                        ").append(x.guarded("ctx.atomicMax(cnt, s + " + ((sumSlots + i) << bits) + ", " + x.value + ");")).append("\n");
+                if (ints) {
+                    adds.append("                        ").append(x.raiseInt("ext", "s + " + (i << bits))).append("\n");
+                } else {
+                    adds.append("                        ").append(x.guarded("ctx.atomicMax(cnt, s + " + ((sumSlots + i) << bits) + ", " + x.value + ");")).append("\n");
+                }
             }
             // The set is final: every row walks to its group's first slot.
             List<String> at = new ArrayList<>(types);
             List<String> an = new ArrayList<>(names);
             at.set(at.size() - 3, "LongArray");
             an.set(an.size() - 3, "cnt");
+            if (ints) {
+                at.add(at.size() - 2, "int[]");
+                an.add(an.size() - 2, "ext");
+            }
             this.accumulate = new Generated("GroupAdd", "accumulate", at, an, head + gate.open()
                     + "                long key = " + key + ";\n"
                     + "                int s = " + hash + ";\n"

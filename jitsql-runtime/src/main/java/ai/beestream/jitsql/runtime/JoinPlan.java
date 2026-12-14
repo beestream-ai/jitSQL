@@ -329,8 +329,13 @@ final class JoinPlan {
 
     /** The result of a distinct count: {@code cnt[g]} pairs in group {@code g}. */
     Result finishDistinct(long[] cnt) {
+        return finishDistinct(cnt, null);
+    }
+
+    /** As above, with the minima and maxima's {@code int[]} ({@link #newExtremes}), if any. */
+    Result finishDistinct(long[] cnt, int[] ext) {
         if (distinct.accumulate != null) {
-            return finishGrouped(cnt);
+            return finishGrouped(cnt, ext);
         }
         int n = 0;
         for (long c : cnt) {
@@ -363,21 +368,39 @@ final class JoinPlan {
      * full). {@code params} holds the batch's rows; returns the flags.
      */
     IntArray addDistinctProbe(Tasks t, Object[] in, LongArray set, LongArray cnt, int capRows, IntArray params) {
+        return addDistinctProbe(t, in, set, cnt, null, capRows, params);
+    }
+
+    /** As above, with the minima and maxima's {@code int[]} ({@link #newExtremes}), zeroed here, if any. */
+    IntArray addDistinctProbe(Tasks t, Object[] in, LongArray set, LongArray cnt, int[] ext, int capRows, IntArray params) {
         IntArray pos = new IntArray(capRows);
         IntArray flags = new IntArray(3);
         t.toDevice(pos, flags);
         t.fill("dpos", pos, WireType.I32, capRows, -1);
         t.fill("dflags", flags, WireType.I32, 3, 0);
+        if (ext != null) {
+            t.toDevice(ext);
+            t.zeroInts("dext", ext, ext.length);
+        }
         List<Object> args = new ArrayList<>(Arrays.asList(in));
         args.addAll(List.of(set, pos, flags, params));
         Object[] a = args.toArray();
         t.rounds("d", DISTINCT_ROUNDS, distinct.claim, distinct.verify, distinct.unplaced, flags, a);
         if (distinct.accumulate != null) {
             List<Object> add = new ArrayList<>(Arrays.asList(in));
-            add.addAll(List.of(set, cnt, flags, params));
+            add.add(set);
+            add.add(cnt);
+            if (ext != null) {
+                add.add(ext);
+            }
+            add.add(flags);
+            add.add(params);
             t.kernel("dadd", distinct.accumulate, add.toArray());
         }
         t.toHost(flags);
+        if (ext != null) {
+            t.toHost(ext);
+        }
         return flags;
     }
 
@@ -529,7 +552,7 @@ final class JoinPlan {
     }
 
     /** The result of a hash group-by from its count array (see {@link DistinctKernel#grouped}). */
-    private Result finishGrouped(long[] cnt) {
+    private Result finishGrouped(long[] cnt, int[] ext) {
         DistinctKernel k = distinct;
         int cap = 1 << k.bits;
         AggregatePlan.Sums sums = AggregatePlan.sums(aggs);
@@ -563,6 +586,15 @@ final class JoinPlan {
             Agg agg = aggs.get(i);
             int slot = sums.slotOf()[i];
             long[] sum = null;
+            if (k.ints && slot >= k.sumSlots) {
+                long[] e = new long[n];
+                int base = (slot - k.sumSlots) << k.bits;
+                for (int j = 0; j < n; j++) {
+                    e[j] = ext[base + slots[j]];
+                }
+                values.add(AggregatePlan.extremeColumn(k.extremes.get(slot - k.sumSlots), e));
+                continue;
+            }
             if (agg.func() != Agg.Func.COUNT) {
                 sum = new long[n];
                 for (int j = 0; j < n; j++) {
@@ -1035,7 +1067,8 @@ final class JoinPlan {
         for (int i = 0; i < aggs.size(); i++) {
             int s = sums.slotOf()[i];
             Agg.Func f = aggs.get(i).func();
-            aggSlot[i] = f == Agg.Func.COUNT ? 0 : f == Agg.Func.SUM || f == Agg.Func.MIN || f == Agg.Func.MAX ? base + s - 1 : -1;
+            boolean extreme = f == Agg.Func.MIN || f == Agg.Func.MAX;
+            aggSlot[i] = f == Agg.Func.COUNT ? 0 : f == Agg.Func.SUM || extreme && !k.ints ? base + s - 1 : -1;
             avgSum[i] = f == Agg.Func.AVG ? base + s - 1 : -1;
         }
         // Values of the top-N kernel: 0 the key, then the dependent columns, then the slots.
@@ -1174,6 +1207,34 @@ final class JoinPlan {
 
     /** The result from the top-N candidates: {@code cand[i]} key indexes, {@code vals} their values. */
     Result finishKeyed(int[] cand, long[] vals) {
+        return finishKeyed(cand, vals, null);
+    }
+
+    /**
+     * The minima and maxima's {@code int[]} for the group-by's kernel, zeroed by every run, or null if it keeps
+     * them in its slots (or has none).
+     */
+    int[] newExtremes() {
+        if (sink == Sink.KEYED && keyed.ints) {
+            return new int[keyed.extremes.size() * keyed.keys];
+        }
+        if (sink == Sink.DISTINCT && distinct.ints) {
+            return new int[distinct.extremes.size() << distinct.bits];
+        }
+        return null;
+    }
+
+    /** True if the group-by keeps minima or maxima over many groups (per key or per hash slot). */
+    boolean manyGroupExtremes() {
+        return sink == Sink.KEYED && !keyed.extremes.isEmpty() || sink == Sink.DISTINCT && !distinct.extremes.isEmpty();
+    }
+
+    /** True if those minima and maxima fit 32 bits, which a GPU keeps with its atomic maximum. */
+    boolean extremesFitInts() {
+        return sink == Sink.KEYED ? keyed.ints : sink == Sink.DISTINCT && distinct.ints;
+    }
+
+    Result finishKeyed(int[] cand, long[] vals, int[] ext) {
         int total = vals.length / top.values;
         Column key = keyed.key;
         int slot0 = 1 + deps.size();
@@ -1200,12 +1261,22 @@ final class JoinPlan {
                 continue;
             }
             if (agg.func() == Agg.Func.MIN || agg.func() == Agg.Func.MAX) {
-                int s = aggSlot[a];
                 long[] e = new long[n];
-                for (int j = 0; j < n; j++) {
-                    e[j] = vals[(slot0 + s) * total + best[j]];
+                int x;
+                if (keyed.ints) {
+                    x = AggregatePlan.sums(aggs).slotOf()[a] - 1 - AggregatePlan.sums(aggs).sums().size();
+                    long base = (long) x * keyed.keys;
+                    for (int j = 0; j < n; j++) {
+                        e[j] = ext[(int) (base + vals[best[j]] - keyed.lo)];
+                    }
+                } else {
+                    int s = aggSlot[a];
+                    x = s - keyed.sumSlots;
+                    for (int j = 0; j < n; j++) {
+                        e[j] = vals[(slot0 + s) * total + best[j]];
+                    }
                 }
-                values.add(AggregatePlan.extremeColumn(keyed.extremes.get(s - keyed.sumSlots), e));
+                values.add(AggregatePlan.extremeColumn(keyed.extremes.get(x), e));
                 continue;
             }
             int s = agg.func() == Agg.Func.SUM ? aggSlot[a] : avgSum[a];

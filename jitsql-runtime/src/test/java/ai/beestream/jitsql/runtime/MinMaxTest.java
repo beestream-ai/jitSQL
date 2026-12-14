@@ -49,13 +49,14 @@ class MinMaxTest {
     static final int ROWS = 200_000;
     static final String[] NAMES = {"delta", "alpha", "Écru", "bravo", "charlie", "zulu", "echo"};
 
-    record Rows(long[] small, long[] wide, long[] other, long[] v, boolean[] vNull, long[] amt, long[] day, String[] name) {
+    record Rows(long[] small, long[] wide, long[] other, long[] v, boolean[] vNull, long[] amt, long[] day, String[] name, long[] big) {
     }
 
     static Rows rows() {
         long[] small = new long[ROWS], wide = new long[ROWS], other = new long[ROWS], v = new long[ROWS], amt = new long[ROWS], day = new long[ROWS];
         boolean[] vNull = new boolean[ROWS];
         String[] name = new String[ROWS];
+        long[] big = new long[ROWS];
         long base = LocalDate.of(2020, 1, 1).toEpochDay();
         for (int i = 0; i < ROWS; i++) {
             small[i] = i % 6;
@@ -67,12 +68,14 @@ class MinMaxTest {
             amt[i] = (i * 13L) % 100_000;
             day[i] = base + (i * 17L) % 1500;
             name[i] = NAMES[(int) ((i * 3L) % NAMES.length)];
+            // A range of 2^41: kept in 64-bit slots, on the host only.
+            big[i] = ((i * 2654435761L) % (1L << 41)) - (1L << 40);
         }
-        return new Rows(small, wide, other, v, vNull, amt, day, name);
+        return new Rows(small, wide, other, v, vNull, amt, day, name, big);
     }
 
     static final TableDef T = TableDef.table("m").col("small", SqlType.INTEGER).col("wide", SqlType.INTEGER).col("other", SqlType.INTEGER)
-            .col("v", SqlType.INTEGER).col("amt", SqlType.decimal(2)).col("day", SqlType.DATE).col("name", SqlType.STRING).build();
+            .col("v", SqlType.INTEGER).col("amt", SqlType.decimal(2)).col("day", SqlType.DATE).col("name", SqlType.STRING).col("big", SqlType.INTEGER).build();
 
     /** Per group: count, sum(amt), min/max v (null if none), min/max amt, min/max day, min/max name. */
     static Map<List<Long>, Object[]> expected(Rows r, Function<Integer, List<Long>> key) {
@@ -127,13 +130,44 @@ class MinMaxTest {
         }
     }
 
+    static MemorySource source(Rows r) {
+        return new MemorySource(T, 1 << 15).longs("small", r.small, null).longs("wide", r.wide, null).longs("other", r.other, null)
+                .longs("v", r.v, r.vNull).longs("amt", r.amt, null).longs("day", r.day, null).strings("name", r.name).longs("big", r.big, null);
+    }
+
+    /** Per group of {@code key}: MIN and MAX of {@code big}, whose range needs 64 bits. */
+    static void checkBig(Rows r, Result res, Function<Integer, List<Long>> key, int keys) {
+        Map<List<Long>, long[]> m = new java.util.HashMap<>();
+        for (int i = 0; i < ROWS; i++) {
+            long[] g = m.computeIfAbsent(key.apply(i), k -> new long[] {Long.MAX_VALUE, Long.MIN_VALUE});
+            g[0] = Math.min(g[0], r.big[i]);
+            g[1] = Math.max(g[1], r.big[i]);
+        }
+        assertEquals(m.size(), res.size());
+        for (Object[] row : res.rows()) {
+            List<Long> k = new ArrayList<>();
+            for (int i = 0; i < keys; i++) {
+                k.add((Long) row[i]);
+            }
+            assertEquals(m.get(k)[0], row[keys], "min " + k);
+            assertEquals(m.get(k)[1], row[keys + 1], "max " + k);
+        }
+    }
+
+    static PlanNode bigPlan(List<String> keys) {
+        return PlanNode.scan("m").aggregate(keys, Agg.min("lo", col("big")), Agg.max("hi", col("big")), Agg.count("n"));
+    }
+
     @ParameterizedTest
     @EnumSource(value = Engine.Mode.class, names = {"CPU", "CPU_RESIDENT"})
     void allThreeGroupings(Engine.Mode mode) {
         Rows r = rows();
         try (Engine engine = new Engine(new Catalog().add(T), null, Options.defaults())) {
-            engine.register(new MemorySource(T, 1 << 15).longs("small", r.small, null).longs("wide", r.wide, null).longs("other", r.other, null)
-                    .longs("v", r.v, r.vNull).longs("amt", r.amt, null).longs("day", r.day, null).strings("name", r.name));
+            engine.register(source(r));
+            // Values whose range needs 64 bits: 64-bit slots by compare-and-swap.
+            checkBig(r, engine.prepare(bigPlan(List.of("small")), mode).execute(), i -> List.of(r.small[i]), 1);
+            checkBig(r, engine.prepare(bigPlan(List.of("wide")), mode).execute(), i -> List.of(r.wide[i]), 1);
+            checkBig(r, engine.prepare(bigPlan(List.of("wide", "other")), mode).execute(), i -> List.of(r.wide[i], r.other[i]), 2);
             // Few groups: per-thread slots.
             check(expected(r, i -> List.of(r.small[i])), engine.prepare(PlanNode.scan("m").aggregate(List.of("small"), aggs()), mode).execute(), 1);
             // No groups.
@@ -158,18 +192,27 @@ class MinMaxTest {
         }
     }
 
-    /** On the GPU, few groups use per-thread slots; many groups need a 64-bit atomic maximum and are refused. */
+    /**
+     * On the GPU: few groups everywhere; many groups (one key, or two keys hashed) by the 32-bit atomic maximum in
+     * resident mode; values whose range needs 64 bits over many groups, and many groups in streamed mode, refused.
+     */
     @ParameterizedTest
     @EnumSource(value = Engine.Mode.class, names = {"RESIDENT", "STREAMED"})
     @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "jitsql.gpuTests", matches = "true")
     void gpu(Engine.Mode mode) {
         Rows r = rows();
         try (Engine engine = new Engine(new Catalog().add(T), null, Options.defaults())) {
-            engine.register(new MemorySource(T, 1 << 15).longs("small", r.small, null).longs("wide", r.wide, null).longs("other", r.other, null)
-                    .longs("v", r.v, r.vNull).longs("amt", r.amt, null).longs("day", r.day, null).strings("name", r.name));
+            engine.register(source(r));
             check(expected(r, i -> List.of(r.small[i])), engine.prepare(PlanNode.scan("m").aggregate(List.of("small"), aggs()), mode).execute(), 1);
             check(expected(r, i -> List.of()), engine.prepare(PlanNode.scan("m").aggregate(List.of(), aggs()), mode).execute(), 0);
-            assertThrows(UnsupportedOperationException.class, () -> engine.prepare(PlanNode.scan("m").aggregate(List.of("wide", "other"), aggs()), mode));
+            checkBig(r, engine.prepare(bigPlan(List.of("small")), mode).execute(), i -> List.of(r.small[i]), 1);
+            assertThrows(UnsupportedOperationException.class, () -> engine.prepare(bigPlan(List.of("wide")), mode));
+            if (mode == Engine.Mode.RESIDENT) {
+                check(expected(r, i -> List.of(r.wide[i])), engine.prepare(PlanNode.scan("m").aggregate(List.of("wide"), aggs()), mode).execute(), 1);
+                check(expected(r, i -> List.of(r.wide[i], r.other[i])), engine.prepare(PlanNode.scan("m").aggregate(List.of("wide", "other"), aggs()), mode).execute(), 2);
+            } else {
+                assertThrows(UnsupportedOperationException.class, () -> engine.prepare(PlanNode.scan("m").aggregate(List.of("wide", "other"), aggs()), mode));
+            }
         }
     }
 }

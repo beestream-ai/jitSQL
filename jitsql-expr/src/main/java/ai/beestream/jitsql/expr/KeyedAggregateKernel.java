@@ -30,7 +30,9 @@ import ai.beestream.jitsql.kernels.Params;
  *
  * <p>Slot 0 counts rows when {@link #counted}; the next slots hold the sums, and the last ones minima or maxima
  * ({@link Extreme}), kept with an atomic maximum (the host's compare-and-swap; the GPU has none for 64 bits,
- * so such kernels run on the host only). Kernel parameters: the inputs,
+ * so such kernels run on the host only). When every minimum or maximum fits 32 bits ({@link #ints}) they live
+ * instead in one {@code int[] ext} after the slots, extreme {@code i} of key {@code k} at {@code i * keys + k},
+ * kept with the 32-bit atomic maximum every backend has. Kernel parameters: the inputs,
  * one {@code LongArray} per slot, then the {@code IntArray} parameters ({@code ROWS}, {@code GRID}).
  */
 public final class KeyedAggregateKernel {
@@ -43,6 +45,8 @@ public final class KeyedAggregateKernel {
     public final int slots;
     /** Slots that are added: the count and the sums. */
     public final int sumSlots;
+    /** True if the minima and maxima are in {@code int[] ext} rather than in slots. */
+    public final boolean ints;
     public final List<Extreme> extremes;
     public final int[] sumScales;
     /** The largest magnitude one row adds to any sum. */
@@ -70,8 +74,12 @@ public final class KeyedAggregateKernel {
         this.counted = counted;
         this.sumSlots = (counted ? 1 : 0) + sums.size();
         this.extremes = wants.stream().map(w -> new Extreme(inputs.codegen(), w)).toList();
-        this.slots = sumSlots + extremes.size();
-        if (slots == 0) {
+        this.ints = Extreme.allNarrow(extremes);
+        if (ints && (long) extremes.size() * keys > Integer.MAX_VALUE - 16) {
+            throw new UnsupportedOperationException(extremes.size() + " minima or maxima of " + keys + " keys");
+        }
+        this.slots = sumSlots + (ints ? 0 : extremes.size());
+        if (slots == 0 && extremes.isEmpty()) {
             throw new IllegalArgumentException("nothing to aggregate");
         }
         Codegen cg = inputs.codegen();
@@ -106,6 +114,13 @@ public final class KeyedAggregateKernel {
             }
             String v = counted && s == 0 ? "1L" : codes.get(s - (counted ? 1 : 0)).asLong();
             adds.append("                    ctx.atomicAdd(s").append(s).append(", k, ").append(v).append(");\n");
+        }
+        if (ints) {
+            types.add("int[]");
+            names.add("ext");
+            for (int i = 0; i < extremes.size(); i++) {
+                adds.append("                    ").append(extremes.get(i).raiseInt("ext", (long) i * keys + " + k")).append("\n");
+            }
         }
         types.add("IntArray");
         names.add("p");

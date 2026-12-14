@@ -140,6 +140,21 @@ public final class CpuContext {
         }
     }
 
+    private static final java.lang.invoke.VarHandle INTS = java.lang.invoke.MethodHandles.arrayElementVarHandle(int[].class);
+
+    /** As TornadoVM's: raises element {@code i} of {@code a} to {@code v} if it is below, atomically. */
+    public int atomicMax(int[] a, int i, int v) {
+        int cur = (int) INTS.getVolatile(a, i);
+        while (v > cur) {
+            int seen = (int) INTS.compareAndExchange(a, i, cur, v);
+            if (seen == cur) {
+                return cur;
+            }
+            cur = seen;
+        }
+        return cur;
+    }
+
     /** Raises element {@code i} of {@code a} to {@code v} if it is below: a compare-and-swap that writes only when it raises. */
     public void atomicMax(LongArray a, int i, long v) {
         java.lang.foreign.MemorySegment m = a.getSegment();

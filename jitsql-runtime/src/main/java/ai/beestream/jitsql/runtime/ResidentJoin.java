@@ -75,6 +75,8 @@ final class ResidentJoin implements Query {
     private Launch launch;
     // DISTINCT
     private LongArray dcnt;
+    /** Minima and maxima over many groups ({@link JoinPlan#newExtremes}), or null. */
+    private int[] ext;
     private IntArray dflags;
 
     // KEYED
@@ -147,7 +149,8 @@ final class ResidentJoin implements Query {
             g.transferToDevice(DataTransferMode.FIRST_EXECUTION, set, dcnt);
             addFill(g, "dset", ctx, set, WireType.I64, 1 << p.distinct.bits, DistinctKernel.EMPTY, gs, name);
             addFill(g, "dzero", ctx, dcnt, WireType.I64, p.distinct.groupCount, 0, gs, name);
-            dflags = p.addDistinctProbe(new Tasks.Tornado(g, ctx, gs, name), probeIn, set, dcnt, rows, params(g, rows, GRID, 0, 0));
+            ext = p.newExtremes();
+            dflags = p.addDistinctProbe(new Tasks.Tornado(g, ctx, gs, name), probeIn, set, dcnt, ext, rows, params(g, rows, GRID, 0, 0));
             p.addDistinctCount(new Tasks.Tornado(g, ctx, gs, name), set, dcnt);
         } else {
             var k = p.keyed;
@@ -161,6 +164,12 @@ final class ResidentJoin implements Query {
             }
             List<Object> args = new ArrayList<>(Arrays.asList(probeIn));
             args.addAll(Arrays.asList(slots));
+            ext = p.newExtremes();
+            if (ext != null) {
+                g.transferToDevice(DataTransferMode.FIRST_EXECUTION, ext);
+                addZeroInts(g, "zext", ctx, ext, ext.length, gs, name);
+                args.add(ext);
+            }
             args.add(params(g, rows, GRID, 0, 0));
             k.kernel.addTo(g, "aggregate", ctx, args.toArray());
             grid(gs, name + ".aggregate", GRID, LOCAL);
@@ -182,6 +191,9 @@ final class ResidentJoin implements Query {
             p.top.kernel.addTo(g, "top", ctx, targs.toArray());
             grid(gs, name + ".top", TOP_THREADS, TOP_LOCAL);
             g.transferToHost(DataTransferMode.EVERY_EXECUTION, cand, vals);
+            if (ext != null) {
+                g.transferToHost(DataTransferMode.EVERY_EXECUTION, ext);
+            }
         }
 
         // The tables' columns are the engine's; the graph reads them in place.
@@ -239,6 +251,12 @@ final class ResidentJoin implements Query {
         grid(gs, graph + "." + task, GRID, LOCAL);
     }
 
+    static void addZeroInts(TaskGraph g, String task, KernelContext ctx, int[] a, int n, GridScheduler gs, String graph) {
+        IntArray p = params(g, 0, GRID, n, 0);
+        g.task(task, Fill::ints, ctx, a, p);
+        grid(gs, graph + "." + task, GRID, LOCAL);
+    }
+
     static void grid(GridScheduler gs, String task, int threads, int local) {
         WorkerGrid1D w = new WorkerGrid1D(threads);
         w.setLocalWork(local, 1, 1);
@@ -260,9 +278,9 @@ final class ResidentJoin implements Query {
             res = p.dense.finish(totals);
         } else if (p.sink == JoinPlan.Sink.DISTINCT) {
             p.checkDistinct(dflags);
-            res = p.finishDistinct(dcnt.getSegment().toArray(ValueLayout.JAVA_LONG));
+            res = p.finishDistinct(dcnt.getSegment().toArray(ValueLayout.JAVA_LONG), ext);
         } else {
-            res = p.finishKeyed(cand.getSegment().toArray(ValueLayout.JAVA_INT), vals.getSegment().toArray(ValueLayout.JAVA_LONG));
+            res = p.finishKeyed(cand.getSegment().toArray(ValueLayout.JAVA_INT), vals.getSegment().toArray(ValueLayout.JAVA_LONG), ext);
         }
         long h2d = 0, kernel = 0, d2h = 0;
         if (o.profile()) {
