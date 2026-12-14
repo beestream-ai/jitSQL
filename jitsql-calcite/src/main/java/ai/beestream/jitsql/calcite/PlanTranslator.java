@@ -252,7 +252,8 @@ public final class PlanTranslator {
         for (var a : aliased.entrySet()) {
             if (a.getValue().containsKey(column)) {
                 PlanNode scan = a.getKey();
-                PlanNode r = replace(node, scan, scan.derive(name, e));
+                // Computed at the scan, where the column has its own name: an alias is declared after it.
+                PlanNode r = replace(node, scan, scan.derive(name, reading(e, a.getValue().get(column))));
                 if (r == node) {
                     throw new UnsupportedOperationException("no scan to compute " + name + " at");
                 }
@@ -269,6 +270,16 @@ public final class PlanTranslator {
             throw new UnsupportedOperationException("no scan of " + table + " to compute " + name + " at");
         }
         return r;
+    }
+
+    /** {@code e}, an expression over one column, reading column {@code column} instead. */
+    private static Expr reading(Expr e, String column) {
+        return switch (e) {
+            case Expr.Col c -> Expr.col(column);
+            case Expr.Year y -> new Expr.Year(reading(y.date(), column));
+            case Expr.Substr x -> new Expr.Substr(reading(x.value(), column), x.from(), x.length());
+            default -> throw new UnsupportedOperationException("a key computed from a column read under an alias: " + e);
+        };
     }
 
     /** {@code n} with the node {@code from} (by identity) replaced by {@code to}. */

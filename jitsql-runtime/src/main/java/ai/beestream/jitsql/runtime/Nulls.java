@@ -19,8 +19,10 @@ import java.math.BigDecimal;
 import java.math.MathContext;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 
 import ai.beestream.jitsql.expr.Expr;
@@ -47,6 +49,8 @@ final class Nulls {
     static Predicate<String> columns(Engine engine, PlanNode plan) {
         Map<String, Expr> derived = new HashMap<>();
         collectDerived(plan, derived);
+        Set<String> scanned = new HashSet<>();
+        collectScans(plan, scanned);
         Map<String, Boolean> memo = new HashMap<>();
         return new Predicate<>() {
             @Override
@@ -61,7 +65,7 @@ final class Nulls {
                 if (d != null) {
                     v = mayBeNull(d, this);
                 } else {
-                    v = stored(engine, name);
+                    v = stored(engine, scanned, name);
                 }
                 memo.put(name, v);
                 return v;
@@ -69,12 +73,37 @@ final class Nulls {
         };
     }
 
-    private static boolean stored(Engine engine, String name) {
-        try {
-            return engine.table(engine.catalog().tableOf(name).name()).mayBeNull(name);
-        } catch (IllegalArgumentException e) {
-            // Not a column of the files: an aggregate's output, whose NULLs the rewrites below account for.
-            return false;
+    /**
+     * Whether column {@code name} of the plan's tables may hold NULLs. Other tables of the catalog may have a
+     * column of that name too, and are not asked; if two of the plan's have one, it may if either's may.
+     */
+    private static boolean stored(Engine engine, Set<String> scanned, String name) {
+        for (String table : scanned) {
+            if (engine.catalog().table(table).has(name) && engine.table(table).mayBeNull(name)) {
+                return true;
+            }
+        }
+        // Not a column of the files: an aggregate's output, whose NULLs the rewrites below account for.
+        return false;
+    }
+
+    /** The tables {@code n} reads. */
+    private static void collectScans(PlanNode n, Set<String> out) {
+        switch (n) {
+            case PlanNode.Scan s -> out.add(s.table());
+            case PlanNode.Derive d -> collectScans(d.input(), out);
+            case PlanNode.Join j -> {
+                collectScans(j.probe(), out);
+                collectScans(j.build(), out);
+            }
+            case PlanNode.Filter f -> collectScans(f.input(), out);
+            case PlanNode.Aggregate a -> collectScans(a.input(), out);
+            case PlanNode.Sort s -> collectScans(s.input(), out);
+            case PlanNode.Limit l -> collectScans(l.input(), out);
+            case PlanNode.Select s -> collectScans(s.input(), out);
+            case PlanNode.Project p -> collectScans(p.input(), out);
+            case PlanNode.Union u -> u.inputs().forEach(i -> collectScans(i, out));
+            case PlanNode.Window w -> collectScans(w.input(), out);
         }
     }
 
