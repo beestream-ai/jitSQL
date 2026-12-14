@@ -49,7 +49,7 @@
         <dependency>
             <groupId>io.github.beehive-lab</groupId>
             <artifactId>tornado-cudf</artifactId>
-            <version>8.2.0</version>
+            <version>${tornadovm.version}</version>
             <scope>provided</scope>
         </dependency>
         <dependency>

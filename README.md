@@ -180,7 +180,9 @@ flowchart TB
 Requirements:
 
 - JDK 22 or later.
-- `tornado-api` 8.2.0 on the class path. The CPU modes need nothing more.
+- `tornado-api` 8.2.0 or later on the class path. The CPU modes need nothing more. The build takes TornadoVM from
+  Maven Central, which publishes it per JDK line: `8.2.0-jdk22plus` by default, or another with
+  `-Dtornadovm.version=8.3.0-jdk22plus` (or a `-jdk21` build).
 - For the GPU modes, a TornadoVM 8.2.0 SDK.
 - For device mode, TornadoVM's CUDA backend with `tornado-cudf` and libcudf.
 

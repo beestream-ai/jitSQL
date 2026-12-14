@@ -56,8 +56,9 @@ import ai.beestream.jitsql.runtime.PlanNode;
  *
  * <p>jitSQL names columns, where Calcite numbers fields. Below an aggregate a field is an expression over the
  * scanned tables' columns, so projections fold into the filters, keys and aggregate arguments that use them.
- * From an aggregate up, a field is a column of the result, by name. Column names must be unique across the
- * tables of a query, as jitSQL's catalog requires: a query that scans one table twice is refused.
+ * From an aggregate up, a field is a column of the result, by name. jitSQL needs names unique across the scans
+ * of a plan, so a column whose name another table also has, and every column of a second scan of a table, is
+ * read under an alias ({@code column + "_" + k}).
  */
 public final class PlanTranslator {
     /** A translated plan and the names of its output columns, in the Calcite plan's field order. */
@@ -76,6 +77,8 @@ public final class PlanTranslator {
     /** Scans of a table already scanned: their columns are read under aliases ({@code column + "_" + k}). */
     private final java.util.IdentityHashMap<PlanNode, java.util.Map<String, String>> aliased = new java.util.IdentityHashMap<>();
     private int names;
+    /** Column names the plan's scans have used so far. */
+    private final Set<String> taken = new HashSet<>();
 
     private PlanTranslator(Catalog catalog, RexBuilder rex, Set<String> repeats) {
         this.catalog = catalog;
@@ -140,19 +143,28 @@ public final class PlanTranslator {
         PlanNode node = new PlanNode.Scan(table);
         java.util.Map<String, String> alias = new java.util.LinkedHashMap<>();
         for (String c : s.getRowType().getFieldNames()) {
-            String name = k == 1 ? c : c + "_" + k;
-            if (k > 1) {
-                if (catalog.tables().stream().anyMatch(t -> t.has(name))) {
-                    throw new UnsupportedOperationException("alias " + name + " is a column");
-                }
+            // A second scan of a table, or a column whose name another table also has, reads it under an alias,
+            // so that every name in the plan belongs to one scan.
+            boolean shared = k > 1 || catalog.tables().stream().filter(t -> t.has(c)).count() > 1;
+            String name = c;
+            if (shared) {
+                int j = Math.max(k, 1);
+                do {
+                    name = c + "_" + j++;
+                } while (taken.contains(name) || hasColumn(name));
                 alias.put(name, c);
             }
+            taken.add(name);
             fields.add(Expr.col(name));
         }
-        if (k > 1) {
+        if (!alias.isEmpty()) {
             aliased.put(node, alias);
         }
         return new Rel(node, fields, false);
+    }
+
+    private boolean hasColumn(String name) {
+        return catalog.tables().stream().anyMatch(t -> t.has(name));
     }
 
     private Rel filter(Filter f) {
