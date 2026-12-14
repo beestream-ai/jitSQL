@@ -246,13 +246,13 @@ DuckDB's:
 
 | Integration | Answers match | Run whole on jitSQL | Run partly on jitSQL | Run by the host |
 |---|---|---|---|---|
-| Calcite | 22 of 22 | 13 (Q1, Q3–Q9, Q11, Q12, Q14, Q15, Q19) | 3 (Q16, Q17, Q20) | 6 |
-| Flink | 20 of 22 | 11 (Q1, Q3–Q9, Q12, Q14, Q19) | — | 9 |
-| Spark | 22 of 22 | 11 (Q1, Q3–Q9, Q12, Q14, Q19) | 4 (Q11, Q17, Q18, Q20) | 7 |
+| Calcite | 22 of 22 | 14 (Q1, Q3–Q9, Q11, Q12, Q14, Q15, Q17, Q19) | 3 (Q16, Q20, Q22) | 5 |
+| Flink | 20 of 22 | 12 (Q1, Q3–Q9, Q12, Q14, Q17, Q19) | — | 8 |
+| Spark | 22 of 22 | 11 (Q1, Q3–Q9, Q12, Q14, Q19) | 6 (Q11, Q15, Q17, Q18, Q20, Q22) | 5 |
 
 Flink's own parser and validator reject the text of Q11 (`value` is reserved in its dialect) and Q15 (it
-reads a view), before jitSQL sees them. In Spark, Q15 is planned on jitSQL, fails when it runs, and runs on
-Spark. The Kylin module answers TPC-H Q1 and three other aggregate queries from cuboid layouts built from
+reads a view), before jitSQL sees them. In Spark, Q15's sort is refused when it runs, and Spark runs that part;
+the rest of Q15 runs on jitSQL. The Kylin module answers TPC-H Q1 and three other aggregate queries from cuboid layouts built from
 TPC-H, with the same answers as DuckDB on the source tables.
 
 ### Calcite
@@ -354,9 +354,12 @@ A host engine with its own planner can also build `PlanNode` trees directly:
 
 - **More plan shapes from SQL.** The hand-written TPC-H plans run all 22 queries; from SQL, jitSQL runs
   the shapes the translator knows. The rest are refused and run by the host: a join whose result is not
-  aggregated, a `GROUP BY` of a key and the columns it determines (Q10, Q18), a left join whose build
-  side is not an aggregate on its key (Q13), an `AVG` in an aggregate used as a join's build (Q17), and
-  semi and anti joins with a non-equality condition (Q16, Q21).
+  aggregated, a `GROUP BY` of a key and the string columns it determines (Q10, Q18), a left join whose
+  build side is not an aggregate on its key (Q13), a group key computed as a string (Q22's
+  `SUBSTRING(c_phone, 1, 2)`), and semi and anti joins with a non-equality condition (Q16, Q21).
+  An `AVG` in a join's build that the join only compares (Q17, Q22) becomes a sum and a count, with the
+  comparison multiplied out by the count, and a scalar sub-query's `SINGLE_VALUE` over one row is that
+  row's value.
 - **Partial plans in Flink.** Flink runs a query whole on jitSQL or not at all; Calcite and Spark run
   subtrees.
 - **Input other than Parquet directories.** Taking Arrow vectors or a host engine's in-memory batches
@@ -501,8 +504,8 @@ JIT compiler has compiled it.
 
 jitSQL reads Parquet with its own decoder (`jitsql-parquet`), or with libcudf on the GPU in `DEVICE` mode.
 The decoder reads footers, statistics and dictionaries at prepare, then decodes each column chunk:
-Snappy-compressed or uncompressed pages, `PLAIN` and dictionary encodings, and optional columns with their
-definition levels. Each value is checked and narrowed to its column's width as it is decoded, so a value that does not
+pages compressed with Snappy, ZSTD, GZIP or LZ4 (`LZ4_RAW`) or not at all, `PLAIN` and dictionary encodings,
+and optional columns with their definition levels. Each value is checked and narrowed to its column's width as it is decoded, so a value that does not
 fit fails the query rather than be cut.
 
 - **Dictionary pages are converted once.** For a column with no NULLs and every row wanted, each dictionary
@@ -627,6 +630,8 @@ runners in `scripts/` and `spike/scripts/`.
   - Wide strings (names, comments: string columns without a dictionary in tables of more than 65,536 rows)
     can be tested, or joined after the aggregate. They can be grouped by or carried through a join only in
     tables of at most 262,144 rows, where every value is read into a dictionary at prepare.
+  - `SUBSTRING` runs on the host. In a filter on a scan, a test of `SUBSTRING` of one string column (`=`,
+    `IN`, `LIKE`) is computed while decoding, once per distinct value; as a group key it is refused.
 - **Values and expressions:**
   - NULLs are read in the CPU and GPU modes, but not yet in device mode, which refuses such columns.
   - `MIN`, `COUNT(DISTINCT)` and `SINGLE` over a value that may be NULL work only as join builds (`MIN`)
@@ -643,8 +648,9 @@ runners in `scripts/` and `spike/scripts/`.
   q72 runs for hours; DuckDB takes 11.5 s for all of TPC-DS at SF10.
 - **Checked scale:** TPC-DS answers are checked at SF1 in the CPU modes and at SF10 with the data resident
   on the CPU; the GPU modes are not checked yet.
-- **NULL integers** need Parquet statistics whose largest value is below 2^31 - 1, so that one value is
-  left above it for NULL; otherwise the column is refused.
+- **NULL integers** need Parquet statistics, and a range that leaves room for NULL: a largest value below
+  2^31 - 1, or a smallest value above -2^31. Integers decode through 32 bits, and a NULL of 2^31 passes
+  through them as -2^31.
 - **Joins of results** on the host keep the probe side's column where both sides have a column of the same
   name; give non-key columns distinct names.
 - **Platforms:**

@@ -63,19 +63,64 @@ final class Derived {
             return e;
         }
         String c = cols.iterator().next();
-        if (!t.def().has(c) || !t.wideString(c) || !stringTest(e)) {
+        String src = t.sourceOf(c);
+        if (!t.def().has(src) || t.def().column(src).type().kind() != SqlType.Kind.STRING || !stringTest(e)
+                || !t.wideString(src) && !substr(e)) {
             return e;
         }
-        String name = "$f_" + Integer.toHexString(e.toString().hashCode() & 0x7fffffff) + "_" + c;
-        column(t, name, e);
+        Expr on = c.equals(src) ? e : renamed(e, src);
+        String name = "$f_" + Integer.toHexString(on.toString().hashCode() & 0x7fffffff) + "_" + src;
+        column(t, name, on);
         return Expr.eq(Expr.col(name), Expr.lit(1));
+    }
+
+    /** True if the string test {@code e} reads a {@code SUBSTRING}, which the kernels cannot compute. */
+    private static boolean substr(Expr e) {
+        return switch (e) {
+            case Expr.Substr x -> true;
+            case Expr.Like l -> substr(l.value());
+            case Expr.Cmp c -> substr(c.left());
+            case Expr.In i -> substr(i.value());
+            case Expr.Not n -> substr(n.child());
+            case Expr.And a -> substr(a.left()) || substr(a.right());
+            case Expr.Or o -> substr(o.left()) || substr(o.right());
+            default -> false;
+        };
+    }
+
+    /** The string test {@code e} reading column {@code src} in place of its one column. */
+    private static Expr renamed(Expr e, String src) {
+        return switch (e) {
+            case Expr.Col c -> Expr.col(src);
+            case Expr.Substr x -> new Expr.Substr(renamed(x.value(), src), x.from(), x.length());
+            case Expr.Like l -> new Expr.Like(renamed(l.value(), src), l.pattern());
+            case Expr.Cmp c -> new Expr.Cmp(c.op(), renamed(c.left(), src), c.right());
+            case Expr.In i -> new Expr.In(renamed(i.value(), src), i.list());
+            case Expr.Not n -> new Expr.Not(renamed(n.child(), src));
+            case Expr.And a -> new Expr.And(renamed(a.left(), src), renamed(a.right(), src));
+            case Expr.Or o -> new Expr.Or(renamed(o.left(), src), renamed(o.right(), src));
+            default -> throw new IllegalArgumentException(e.toString());
+        };
+    }
+
+    /** A string test's value: a column, or a {@code SUBSTRING} of one. */
+    private static boolean value(Expr x) {
+        return x instanceof Expr.Col || x instanceof Expr.Substr s && s.value() instanceof Expr.Col;
+    }
+
+    private static String value(Expr x, String v) {
+        if (x instanceof Expr.Substr s) {
+            int from = Math.max(s.from() - 1, 0);
+            return from >= v.length() ? "" : v.substring(from, Math.min(v.length(), from + s.length()));
+        }
+        return v;
     }
 
     private static boolean stringTest(Expr e) {
         return switch (e) {
-            case Expr.Like l -> l.value() instanceof Expr.Col;
-            case Expr.Cmp c -> (c.op().equals("==") || c.op().equals("!=")) && c.left() instanceof Expr.Col && c.right() instanceof Expr.Str;
-            case Expr.In i -> i.value() instanceof Expr.Col && i.list().stream().allMatch(x -> x instanceof Expr.Str);
+            case Expr.Like l -> value(l.value());
+            case Expr.Cmp c -> (c.op().equals("==") || c.op().equals("!=")) && value(c.left()) && c.right() instanceof Expr.Str;
+            case Expr.In i -> value(i.value()) && i.list().stream().allMatch(x -> x instanceof Expr.Str);
             case Expr.Not n -> stringTest(n.child());
             case Expr.And a -> stringTest(a.left()) && stringTest(a.right());
             case Expr.Or o -> stringTest(o.left()) && stringTest(o.right());
@@ -102,9 +147,12 @@ final class Derived {
     /** Evaluates a string test (see {@link #stringTest}) on value {@code v}. */
     static boolean test(Expr e, String v) {
         return switch (e) {
-            case Expr.Like l -> Expr.matches(v, l.pattern());
-            case Expr.Cmp c -> v.equals(((Expr.Str) c.right()).value()) == c.op().equals("==");
-            case Expr.In i -> i.list().stream().anyMatch(x -> ((Expr.Str) x).value().equals(v));
+            case Expr.Like l -> Expr.matches(value(l.value(), v), l.pattern());
+            case Expr.Cmp c -> value(c.left(), v).equals(((Expr.Str) c.right()).value()) == c.op().equals("==");
+            case Expr.In i -> {
+                String x = value(i.value(), v);
+                yield i.list().stream().anyMatch(y -> ((Expr.Str) y).value().equals(x));
+            }
             case Expr.Not n -> !test(n.child(), v);
             case Expr.And a -> test(a.left(), v) && test(a.right(), v);
             case Expr.Or o -> test(o.left(), v) || test(o.right(), v);

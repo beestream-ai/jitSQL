@@ -52,7 +52,8 @@ class NullsTest {
                         .col("d", SqlType.DATE).col("fk", SqlType.INTEGER).build())
                 .add(TableDef.table("t2").col("k2", SqlType.INTEGER).col("g2", SqlType.INTEGER).col("x2", SqlType.decimal(2)).col("s2", SqlType.STRING)
                         .col("d2", SqlType.DATE).col("fk2", SqlType.INTEGER).build())
-                .add(TableDef.table("u").col("uk", SqlType.INTEGER).col("uv", SqlType.decimal(2)).col("un", SqlType.STRING).build());
+                .add(TableDef.table("u").col("uk", SqlType.INTEGER).col("uv", SqlType.decimal(2)).col("un", SqlType.STRING).build())
+                .add(TableDef.table("w").col("wk", SqlType.INTEGER).col("wg", SqlType.INTEGER).col("wb", SqlType.INTEGER).build());
         engine = new Engine(catalog, dir, Options.defaults());
     }
 
@@ -62,7 +63,9 @@ class NullsTest {
     }
 
     enum Q {
-        GROUPS, FILTER, NOT, ISNULL, JOIN, ANTI, SEMI, COALESCE, IN, STRINGS, V2
+        GROUPS, FILTER, NOT, ISNULL, JOIN, ANTI, SEMI, COALESCE, IN, STRINGS, V2,
+        /** An integer column with NULLs whose values reach the 32-bit maximum, so NULL is 2^31. */
+        BIG, BIGFILTER
     }
 
     static PlanNode plan(Q q) {
@@ -79,6 +82,9 @@ class NullsTest {
             case COALESCE -> t.aggregate(List.of(), Agg.sum("sx", coalesce(col("x"), lit(0))), Agg.sum("nulls", when(isNull(col("x")), lit(1), lit(0))));
             case IN -> t.filter(or(in(col("s"), str("a"), str("b")), isNull(col("x")))).aggregate(List.of(), Agg.count("n"));
             case STRINGS -> t.aggregate(List.of("s"), Agg.count("n"), Agg.sum("sx", col("x"))).orderBy("s");
+            case BIG -> PlanNode.scan("w").aggregate(List.of("wg"), Agg.count("n"), Agg.count("nb", col("wb")), Agg.sum("sb", col("wb"))).orderBy("wg");
+            case BIGFILTER -> PlanNode.scan("w").filter(or(isNull(col("wb")), eq(col("wb"), lit(2147483647))))
+                    .aggregate(List.of(), Agg.count("n"), Agg.sum("nulls", when(isNull(col("wb")), lit(1), lit(0))));
             case V2 -> PlanNode.scan("t2").filter(ne(col("s2"), str("c"))).aggregate(List.of("g2"), Agg.count("n"), Agg.sum("sx", col("x2"))).orderBy("g2");
         };
     }
@@ -86,7 +92,18 @@ class NullsTest {
     @ParameterizedTest
     @EnumSource(Q.class)
     void matchesDuckDb(Q q) throws IOException {
-        Result r = engine.prepare(plan(q), Engine.Mode.CPU_RESIDENT).execute();
+        check(q, Engine.Mode.CPU_RESIDENT);
+    }
+
+    /** The NULL of 2^31 on the path that reads the files on every run, filter columns first. */
+    @ParameterizedTest
+    @EnumSource(value = Q.class, names = {"BIG", "BIGFILTER"})
+    void matchesDuckDbFromFiles(Q q) throws IOException {
+        check(q, Engine.Mode.CPU);
+    }
+
+    private static void check(Q q, Engine.Mode mode) throws IOException {
+        Result r = engine.prepare(plan(q), mode).execute();
         List<String> lines = Files.readAllLines(dir.resolve("answers/" + q.name().toLowerCase() + ".csv"));
         assertEquals(lines.size() - 1, r.rows().size(), "rows");
         for (int i = 0; i < r.rows().size(); i++) {

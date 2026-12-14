@@ -183,6 +183,13 @@ public final class PlanTranslator {
                 throw new UnsupportedOperationException("a group key computed from several columns");
             }
         }
+        // A scalar sub-query's value over a result of one row (an aggregate without groups) is that row's value.
+        if (keys.isEmpty() && isScalar(node) && !a.getAggCallList().isEmpty() && a.getAggCallList().stream().allMatch(
+                c -> c.getAggregation().getKind() == SqlKind.SINGLE_VALUE && c.getArgList().size() == 1 && c.filterArg < 0)) {
+            List<Expr> pass = new ArrayList<>();
+            a.getAggCallList().forEach(c -> pass.add(in.fields().get(c.getArgList().get(0))));
+            return new Rel(node, pass, in.result());
+        }
         List<Agg> aggs = new ArrayList<>();
         List<Expr> fields = new ArrayList<>();
         keys.forEach(k -> fields.add(Expr.col(k)));
@@ -432,9 +439,110 @@ public final class PlanTranslator {
         }
         boolean result = l.result() && r.result();
         if (extra) {
-            node = node.filter(expr(rest, both));
+            Expr condition = expr(rest, both);
+            if (node instanceof PlanNode.Join x && x.type() == PlanNode.JoinType.INNER) {
+                PlanNode.Join y = averages(x, condition);
+                if (y != null) {
+                    node = y.filter(averaged);
+                    return new Rel(node, fields, result);
+                }
+            }
+            node = node.filter(condition);
         }
         return new Rel(node, fields, result);
+    }
+
+    /** The condition {@link #averages} rewrote. */
+    private Expr averaged;
+
+    /**
+     * An inner join whose build is an aggregate with {@code AVG}s that the join's condition only compares, rewritten
+     * so the build sums and counts instead: {@code a < k * avg} becomes {@code a * count < k * sum}, which holds
+     * because the count is positive (and where it is 0 the sum is NULL, as the average was). jitSQL runs no
+     * {@code AVG} and no division in a join's build. Sets {@link #averaged} to the new condition; null if
+     * {@code j} is not such a join.
+     */
+    private PlanNode.Join averages(PlanNode.Join j, Expr condition) {
+        if (!(j.build() instanceof PlanNode.Aggregate a)) {
+            return null;
+        }
+        java.util.Map<String, Agg> avg = new java.util.LinkedHashMap<>();
+        a.aggs().stream().filter(g -> g.func() == Agg.Func.AVG).forEach(g -> avg.put(g.name(), g));
+        if (avg.isEmpty()) {
+            return null;
+        }
+        java.util.Map<String, String[]> parts = new java.util.HashMap<>();
+        avg.keySet().forEach(n -> parts.put(n, new String[] {fresh("s"), fresh("c")}));
+        List<Expr> out = new ArrayList<>();
+        for (Expr c : conjuncts(condition)) {
+            if (java.util.Collections.disjoint(Expr.columns(c), avg.keySet())) {
+                out.add(c);
+                continue;
+            }
+            if (!(c instanceof Expr.Cmp cmp)) {
+                return null;
+            }
+            boolean inLeft = !java.util.Collections.disjoint(Expr.columns(cmp.left()), avg.keySet());
+            boolean inRight = !java.util.Collections.disjoint(Expr.columns(cmp.right()), avg.keySet());
+            if (inLeft == inRight) {
+                return null;
+            }
+            String[] used = new String[1];
+            Expr summed = summed(inLeft ? cmp.left() : cmp.right(), parts, used);
+            if (summed == null) {
+                return null;
+            }
+            Expr count = Expr.col(parts.get(used[0])[1]);
+            out.add(inLeft ? new Expr.Cmp(cmp.op(), summed, new Expr.Arith('*', cmp.right(), count))
+                    : new Expr.Cmp(cmp.op(), new Expr.Arith('*', cmp.left(), count), summed));
+        }
+        List<Agg> aggs = new ArrayList<>();
+        for (Agg g : a.aggs()) {
+            if (g.func() == Agg.Func.AVG) {
+                aggs.add(Agg.sum(parts.get(g.name())[0], g.arg()));
+                aggs.add(Agg.count(parts.get(g.name())[1], g.arg()));
+            } else {
+                aggs.add(g);
+            }
+        }
+        Expr c = out.get(0);
+        for (int i = 1; i < out.size(); i++) {
+            c = new Expr.And(c, out.get(i));
+        }
+        averaged = c;
+        return new PlanNode.Join(j.probe(), new PlanNode.Aggregate(a.input(), a.groupBy(), aggs), j.probeKeys(), j.buildKeys(), j.type());
+    }
+
+    /** {@code e}, a product with one average as a factor, with the average's sum in its place; null otherwise. */
+    private static Expr summed(Expr e, java.util.Map<String, String[]> parts, String[] used) {
+        if (e instanceof Expr.Col c && parts.containsKey(c.name())) {
+            used[0] = c.name();
+            return Expr.col(parts.get(c.name())[0]);
+        }
+        if (e instanceof Expr.Arith x && x.op() == '*') {
+            boolean l = !java.util.Collections.disjoint(Expr.columns(x.left()), parts.keySet());
+            boolean r = !java.util.Collections.disjoint(Expr.columns(x.right()), parts.keySet());
+            if (l && !r) {
+                Expr s = summed(x.left(), parts, used);
+                return s == null ? null : new Expr.Arith('*', s, x.right());
+            }
+            if (r && !l) {
+                Expr s = summed(x.right(), parts, used);
+                return s == null ? null : new Expr.Arith('*', x.left(), s);
+            }
+        }
+        return null;
+    }
+
+    private static List<Expr> conjuncts(Expr e) {
+        List<Expr> out = new ArrayList<>();
+        if (e instanceof Expr.And a) {
+            out.addAll(conjuncts(a.left()));
+            out.addAll(conjuncts(a.right()));
+        } else {
+            out.add(e);
+        }
+        return out;
     }
 
     /**

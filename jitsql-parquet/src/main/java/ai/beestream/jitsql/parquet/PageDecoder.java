@@ -19,7 +19,7 @@ import java.util.function.ToIntFunction;
 /**
  * Decodes one column chunk of a flat column straight from its pages, required or optional (definition levels
  * mark the null rows in {@link #nulls}): page headers,
- * Snappy or no compression, PLAIN dictionary pages, and PLAIN or dictionary (RLE/bit-packed hybrid) data
+ * Snappy, ZSTD, GZIP, LZ4_RAW or no compression ({@link Codec}), PLAIN dictionary pages, and PLAIN or dictionary (RLE/bit-packed hybrid) data
  * pages, v1 or v2. Values land in a plain {@code int[]} or {@code double[]} of the row group's length,
  * which the caller bulk-copies into the device staging arrays. Not thread-safe: one per thread.
  */
@@ -86,7 +86,7 @@ public final class PageDecoder {
     private int dictSize;
 
     /** Column chunk bytes {@code [start, start + size)} of {@code ch}, decoded into {@code ints} or {@code doubles}. */
-    public void decode(FileChannel ch, long start, int size, boolean snappy, Type type, int rows, int[] ints, double[] doubles)
+    public void decode(FileChannel ch, long start, int size, Codec codec, Type type, int rows, int[] ints, double[] doubles)
             throws IOException {
         if (chunk.length < size) {
             chunk = new byte[size + (size >> 2)];
@@ -114,7 +114,7 @@ public final class PageDecoder {
             in.pos += csize;
             switch (h.getType()) {
                 case DICTIONARY_PAGE -> {
-                    byte[] d = uncompress(body, csize, usize, snappy, 0);
+                    byte[] d = uncompress(body, csize, usize, codec, 0);
                     readDictionary(d, usize, h.getDictionary_page_header().getNum_values(), type);
                     if (direct != null) {
                         narrowDictionary(dictSize, type);
@@ -127,7 +127,7 @@ public final class PageDecoder {
                         row += dh.getNum_values();
                         continue;
                     }
-                    byte[] d = uncompress(body, csize, usize, snappy, 0);
+                    byte[] d = uncompress(body, csize, usize, codec, 0);
                     // A flat column: no repetition levels; definition levels, length first, only if it is optional.
                     int n = dh.getNum_values();
                     if (optional) {
@@ -167,9 +167,9 @@ public final class PageDecoder {
                     byte[] d;
                     int off;
                     int len = usize - levels;
-                    if (dh.isIs_compressed() && snappy) {
+                    if (dh.isIs_compressed() && codec != Codec.UNCOMPRESSED) {
                         ensurePage(len);
-                        Snappy.uncompress(chunk, body + levels, csize - levels, page, 0);
+                        codec.uncompress(chunk, body + levels, csize - levels, page, 0, len);
                         d = page;
                         off = 0;
                     } else {
@@ -202,7 +202,7 @@ public final class PageDecoder {
      * chunk has one (then only {@code [start, start + size)} up to the first data page needs to be read), else
      * every value of its data pages.
      */
-    public void strings(FileChannel ch, long start, int size, boolean snappy, int rows, java.util.function.Consumer<String> sink) throws IOException {
+    public void strings(FileChannel ch, long start, int size, Codec codec, int rows, java.util.function.Consumer<String> sink) throws IOException {
         if (chunk.length < size) {
             chunk = new byte[size + (size >> 2)];
         }
@@ -220,7 +220,7 @@ public final class PageDecoder {
         if (h.getType() == org.apache.parquet.format.PageType.DICTIONARY_PAGE) {
             int csize = h.getCompressed_page_size();
             int usize = h.getUncompressed_page_size();
-            byte[] d = uncompress(in.pos, csize, usize, snappy, 0);
+            byte[] d = uncompress(in.pos, csize, usize, codec, 0);
             int n = h.getDictionary_page_header().getNum_values();
             int p = 0;
             for (int i = 0; i < n; i++) {
@@ -239,7 +239,7 @@ public final class PageDecoder {
         };
         nulls = new boolean[rows];
         try {
-            decode(ch, start, size, snappy, Type.STRING, rows, new int[rows], null);
+            decode(ch, start, size, codec, Type.STRING, rows, new int[rows], null);
         } finally {
             code = saved;
             nulls = savedNulls;
@@ -316,15 +316,69 @@ public final class PageDecoder {
         }
     }
 
-    /** Returns the page body uncompressed: in {@code page} for Snappy, else {@code chunk} itself (copied to keep offsets simple). */
-    private byte[] uncompress(int off, int csize, int usize, boolean snappy, int dst) throws IOException {
-        ensurePage(usize);
-        if (snappy) {
-            Snappy.uncompress(chunk, off, csize, page, dst);
-        } else {
+    /** Returns the page body uncompressed, in {@code page} (copied there when not compressed, to keep offsets simple). */
+    private byte[] uncompress(int off, int csize, int usize, Codec codec, int dst) throws IOException {
+        ensurePage(dst + usize);
+        if (codec == Codec.UNCOMPRESSED) {
             System.arraycopy(chunk, off, page, dst, usize);
+        } else {
+            codec.uncompress(chunk, off, csize, page, dst, usize);
         }
         return page;
+    }
+
+    /** The page compressions the decoder reads. */
+    public enum Codec {
+        UNCOMPRESSED, SNAPPY, ZSTD, GZIP, LZ4_RAW;
+
+        // One decompressor per thread: building one sets up tables that cost more than a small page.
+        private static final ThreadLocal<io.airlift.compress.zstd.ZstdDecompressor> ZSTD_DECOMPRESSOR =
+                ThreadLocal.withInitial(io.airlift.compress.zstd.ZstdDecompressor::new);
+        private static final ThreadLocal<io.airlift.compress.lz4.Lz4Decompressor> LZ4_DECOMPRESSOR =
+                ThreadLocal.withInitial(io.airlift.compress.lz4.Lz4Decompressor::new);
+
+        /** The codec of a column chunk, or an exception for one the decoder does not read. */
+        public static Codec of(org.apache.parquet.hadoop.metadata.CompressionCodecName c) {
+            return switch (c) {
+                case UNCOMPRESSED -> UNCOMPRESSED;
+                case SNAPPY -> SNAPPY;
+                case ZSTD -> ZSTD;
+                case GZIP -> GZIP;
+                case LZ4_RAW -> LZ4_RAW;
+                default -> throw new UnsupportedOperationException("codec " + c);
+            };
+        }
+
+        /** Uncompresses {@code len} bytes at {@code in[off..off+n)} into {@code out[dst..]}; fails if the size differs. */
+        void uncompress(byte[] in, int off, int n, byte[] out, int dst, int len) throws IOException {
+            int got = switch (this) {
+                case UNCOMPRESSED -> {
+                    System.arraycopy(in, off, out, dst, n);
+                    yield n;
+                }
+                case SNAPPY -> Snappy.uncompress(in, off, n, out, dst);
+                case ZSTD -> ZSTD_DECOMPRESSOR.get().decompress(in, off, n, out, dst, len);
+                case LZ4_RAW -> LZ4_DECOMPRESSOR.get().decompress(in, off, n, out, dst, len);
+                case GZIP -> gunzip(in, off, n, out, dst, len);
+            };
+            if (got != len) {
+                throw new IOException(this + " page uncompressed to " + got + " bytes, not " + len);
+            }
+        }
+
+        private static int gunzip(byte[] in, int off, int n, byte[] out, int dst, int len) throws IOException {
+            try (var z = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(in, off, n), 1 << 16)) {
+                int got = 0;
+                while (got < len) {
+                    int r = z.read(out, dst + got, len - got);
+                    if (r < 0) {
+                        break;
+                    }
+                    got += r;
+                }
+                return got;
+            }
+        }
     }
 
     private static void noNulls(int present, int n) {

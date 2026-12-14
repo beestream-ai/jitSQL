@@ -45,11 +45,11 @@ public final class ParquetTable {
      * Where one column chunk lives: its first byte, its size, and whether it starts with a dictionary page; for
      * integer columns with statistics, its smallest and largest value (else {@code min > max}).
      */
-    public record Chunk(long start, long size, long firstDataPage, boolean dictionary, long min, long max, long rawSize, boolean optional) {
+    public record Chunk(long start, long size, long firstDataPage, boolean dictionary, long min, long max, long rawSize, boolean optional, PageDecoder.Codec codec) {
     }
 
     /** One row group of one file. */
-    public record RowGroup(Path file, int index, int rows, Map<String, Chunk> chunks, boolean snappy) {
+    public record RowGroup(Path file, int index, int rows, Map<String, Chunk> chunks) {
     }
 
     private static final Map<Path, FileChannel> CHANNELS = new ConcurrentHashMap<>();
@@ -109,7 +109,6 @@ public final class ParquetTable {
                 List<BlockMetaData> blocks = r.getRowGroups();
                 for (int i = 0; i < blocks.size(); i++) {
                     Map<String, Chunk> chunks = new HashMap<>();
-                    boolean snappy = false;
                     for (ColumnChunkMetaData cc : blocks.get(i).getColumns()) {
                         String name = cc.getPath().toDotString();
                         Statistics<?> cs = cc.getStatistics();
@@ -121,12 +120,7 @@ public final class ParquetTable {
                             max = hi.longValue();
                         }
                         chunks.put(name, new Chunk(cc.getStartingPos(), cc.getTotalSize(), cc.getFirstDataPageOffset(), cc.hasDictionaryPage(), min, max,
-                                cc.getTotalUncompressedSize(), nullable.contains(name)));
-                        if (cc.getCodec() == CompressionCodecName.SNAPPY) {
-                            snappy = true;
-                        } else if (cc.getCodec() != CompressionCodecName.UNCOMPRESSED) {
-                            throw new UnsupportedOperationException("codec " + cc.getCodec() + " in " + f);
-                        }
+                                cc.getTotalUncompressedSize(), nullable.contains(name), codec(cc.getCodec(), f)));
                         Statistics<?> s = cc.getStatistics();
                         if (nullable.contains(name) && (s == null || !s.isNumNullsSet() || s.getNumNulls() != 0)) {
                             withNulls.add(name);
@@ -138,7 +132,7 @@ public final class ParquetTable {
                         }
                     }
                     int rgRows = Math.toIntExact(blocks.get(i).getRowCount());
-                    rowGroups.add(new RowGroup(f, i, rgRows, chunks, snappy));
+                    rowGroups.add(new RowGroup(f, i, rgRows, chunks));
                     n += rgRows;
                 }
             }
@@ -230,6 +224,14 @@ public final class ParquetTable {
     public boolean mayBeNull(String name) {
         Derivation d = derivations.get(name);
         return withNulls.contains(d != null ? d.source() : sourceOf(name));
+    }
+
+    private static PageDecoder.Codec codec(CompressionCodecName c, Path f) {
+        try {
+            return PageDecoder.Codec.of(c);
+        } catch (UnsupportedOperationException e) {
+            throw new UnsupportedOperationException("codec " + c + " in " + f);
+        }
     }
 
     /** The column of the files that {@code name} reads: itself, or the source of an alias. */
@@ -394,9 +396,11 @@ public final class ParquetTable {
         boolean nulls = withNulls.contains(name);
         if (nulls) {
             hi = nullAbove(name, hi);
-            if (type.kind() != SqlType.Kind.DECIMAL && hi > Integer.MAX_VALUE) {
-                // Integers decode through 32 bits: a NULL above Integer.MAX_VALUE would wrap to a valid value.
-                throw new UnsupportedOperationException(name + " has nulls and values up to the 32-bit maximum (or no statistics): no value is left for NULL");
+            if (type.kind() != SqlType.Kind.DECIMAL && hi > Integer.MAX_VALUE
+                    && !(hi == Narrow.HIGH_NULL && lo > Integer.MIN_VALUE && type.kind() != SqlType.Kind.STRING)) {
+                // Integers decode through 32 bits. A NULL of 2^31 passes through them as Integer.MIN_VALUE
+                // (Narrow.HIGH_NULL), which works only where that is not a value of the column.
+                throw new UnsupportedOperationException(name + " has nulls and values from the 32-bit minimum to the 32-bit maximum (or no statistics): no value is left for NULL");
             }
         }
         return new Column(def.name(), name, type, WireType.narrowest(lo, hi), lo, hi, dict, nulls);
@@ -421,7 +425,7 @@ public final class ParquetTable {
                 Chunk c = rg.chunks().get(name);
                 int size = Math.toIntExact(c.dictionary() ? c.firstDataPage() - c.start() : c.size());
                 dec.optional = c.optional();
-                dec.strings(channel(rg.file()), c.start(), size, rg.snappy(), rg.rows(), dict::add);
+                dec.strings(channel(rg.file()), c.start(), size, c.codec(), rg.rows(), dict::add);
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -526,7 +530,7 @@ public final class ParquetTable {
                         dec.directSeg = seg;
                         dec.directOff = off;
                     }
-                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), ch.codec(), t, n, v, null);
                     if (dec.direct != null) {
                         break;
                     }
@@ -553,7 +557,7 @@ public final class ParquetTable {
                         dec.directSeg = seg;
                         dec.directOff = off;
                     }
-                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.DOUBLE, n, null, v);
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), ch.codec(), PageDecoder.Type.DOUBLE, n, null, v);
                     if (dec.direct != null) {
                         break;
                     }
@@ -583,7 +587,7 @@ public final class ParquetTable {
                         dec.directSeg = seg;
                         dec.directOff = off;
                     }
-                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), ch.codec(), PageDecoder.Type.STRING, n, v, null);
                     if (dec.direct != null) {
                         break;
                     }
@@ -635,7 +639,7 @@ public final class ParquetTable {
                     int[] v = new int[n];
                     PageDecoder.Type t = physical(name) == PrimitiveTypeName.INT64 ? PageDecoder.Type.INT64 : PageDecoder.Type.INT32;
                     dec.optional = ch.optional();
-                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), ch.codec(), t, n, v, null);
                     for (int i = 0; i < at.length; i++) {
                         if (nl != null && nl[at[i]]) {
                             continue;
@@ -647,7 +651,7 @@ public final class ParquetTable {
                 case DECIMAL -> {
                     double[] v = new double[n];
                     dec.optional = ch.optional();
-                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.DOUBLE, n, null, v);
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), ch.codec(), PageDecoder.Type.DOUBLE, n, null, v);
                     double pow = Math.pow(10, type.scale());
                     for (int i = 0; i < at.length; i++) {
                         if (nl != null && nl[at[i]]) {
@@ -669,7 +673,7 @@ public final class ParquetTable {
                         return seen.size() - 1;
                     };
                     dec.optional = ch.optional();
-                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
+                    dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), ch.codec(), PageDecoder.Type.STRING, n, v, null);
                     for (int i = 0; i < at.length; i++) {
                         out[i] = nl != null && nl[at[i]] ? null : seen.get(v[at[i]]);
                     }
@@ -698,11 +702,11 @@ public final class ParquetTable {
                 // Each distinct string (a dictionary entry, or each value of a plain chunk) is tested once.
                 dec.code = s -> Math.toIntExact(d.strings().applyAsLong(s));
                 dec.optional = ch.optional();
-                dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), PageDecoder.Type.STRING, n, v, null);
+                dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), ch.codec(), PageDecoder.Type.STRING, n, v, null);
             } else {
                 PageDecoder.Type t = physical(d.source()) == PrimitiveTypeName.INT64 ? PageDecoder.Type.INT64 : PageDecoder.Type.INT32;
                 dec.optional = ch.optional();
-                dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), rg.snappy(), t, n, v, null);
+                dec.decode(channel(rg.file()), ch.start(), Math.toIntExact(ch.size()), ch.codec(), t, n, v, null);
             }
             for (int i = 0; i < n; i++) {
                 long r = (long) off + i;

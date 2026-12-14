@@ -43,7 +43,29 @@ final class Narrow {
     }
 
     /** Stores {@code v[0, n)}, each within {@code [c.lo(), c.hi()]}, at {@code seg[off, off + n)}. */
+    /**
+     * The NULL of an integer column whose values reach {@code Integer.MAX_VALUE}: one above, so it does not fit the
+     * {@code int[]} integers decode through. There it is {@code Integer.MIN_VALUE}, which such a column never holds
+     * (its smallest value is above it), and becomes this value when stored.
+     */
+    static final long HIGH_NULL = 1L << 31;
+
+    static boolean highNull(Column c) {
+        return c.nullable() && c.hi() == HIGH_NULL && c.type().kind() != ai.beestream.jitsql.columnar.SqlType.Kind.DECIMAL;
+    }
+
     static void ints(Column c, int[] v, int n, MemorySegment seg, long off) {
+        if (highNull(c)) {
+            WireType w = c.wire();
+            for (int i = 0; i < n; i++) {
+                long x = v[i] == Integer.MIN_VALUE ? HIGH_NULL : v[i];
+                if (x < c.lo() || x > c.hi()) {
+                    throw new IllegalStateException(c.table() + "." + c.name() + " value " + x + " outside [" + c.lo() + ", " + c.hi() + "]");
+                }
+                w.set(seg, off + i, x);
+            }
+            return;
+        }
         long lo = c.lo();
         long hi = c.hi();
         int ilo = (int) Math.max(Integer.MIN_VALUE, lo);
@@ -165,7 +187,7 @@ final class Narrow {
                         throw new IllegalStateException(c.table() + "." + c.name() + " value " + doubles[i] + " is not exact at scale " + scale);
                     }
                 } else {
-                    x = ints[i];
+                    x = ints[i] == Integer.MIN_VALUE && highNull(c) ? HIGH_NULL : ints[i];
                 }
                 if (check && (x < lo || x > hi)) {
                     throw new IllegalStateException(c.table() + "." + c.name() + " value " + x + " outside [" + lo + ", " + hi + "]");
