@@ -125,7 +125,7 @@ public final class CpuKernel {
         while (m.find()) {
             String n = m.group(1);
             int i = names.indexOf(n);
-            if (i >= 0 && !src.contains(n + "$.getAtIndex") && !src.contains(n + "$.setAtIndex") && !src.contains(n + ".get(") && !src.contains(n + ".set(")) {
+            if (i >= 0 && !src.contains("ctx.atomicMax(" + n + ",") && !src.contains(n + "$.getAtIndex") && !src.contains(n + "$.setAtIndex") && !src.contains(n + ".get(") && !src.contains(n + ".set(")) {
                 out.add(i);
             }
         }

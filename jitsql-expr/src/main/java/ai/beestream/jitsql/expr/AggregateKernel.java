@@ -64,11 +64,16 @@ public final class AggregateKernel {
     static final int DEFAULT_LOCAL = 256;
     static final String PACKAGE = "ai.beestream.jitsql.gen";
 
-    /** What to generate: inputs (kernel parameters in this order), filter, group keys and sum inputs. */
-    public record Spec(Inputs inputs, Expr predicate, List<Column> keys, List<Expr> sums) {
+    /** What to generate: inputs (kernel parameters in this order), filter, group keys, sum inputs and minima or maxima. */
+    public record Spec(Inputs inputs, Expr predicate, List<Column> keys, List<Expr> sums, List<Extreme.Want> extremes) {
         public Spec {
             keys = List.copyOf(keys);
             sums = List.copyOf(sums);
+            extremes = List.copyOf(extremes);
+        }
+
+        public Spec(Inputs inputs, Expr predicate, List<Column> keys, List<Expr> sums) {
+            this(inputs, predicate, keys, sums, List.of());
         }
 
         /** Over the scanned table's columns only. */
@@ -88,8 +93,11 @@ public final class AggregateKernel {
     /** Work-group size the kernel must run with. */
     public final int local;
     public final int groups;
-    /** Slots per group: the count, then one per sum. */
+    /** Slots per group: the count, then one per sum, then one per minimum or maximum. */
     public final int width;
+    /** Slots per group that are added: the count and the sums; the rest are minima or maxima ({@link Extreme}). */
+    public final int sumWidth;
+    public final List<Extreme> extremes;
     public final int slots;
     /** Per key: its lowest value and its number of values; group = horner over (value - lo). */
     public final long[] keyLo;
@@ -180,7 +188,9 @@ public final class AggregateKernel {
             throw new UnsupportedOperationException(g + " groups: dense grouping is limited to 2^20");
         }
         groups = (int) g;
-        width = 1 + sums.size();
+        extremes = spec.extremes().stream().map(w -> new Extreme(cg, w)).toList();
+        sumWidth = 1 + sums.size();
+        width = sumWidth + extremes.size();
         slots = groups * width;
         sumScales = sums.stream().mapToInt(Codegen.Code::scale).toArray();
         BigInteger maxAbs = BigInteger.ONE;
@@ -207,6 +217,10 @@ public final class AggregateKernel {
                 for (int k = 0; k < sums.size(); k++) {
                     Codegen.Code c = sums.get(k);
                     sums.set(k, c.withSrc(c.src().replace(read, v)));
+                }
+                for (Extreme x : extremes) {
+                    x.value = x.value.replace(read, v);
+                    x.nul = x.nul == null ? null : x.nul.replace(read, v);
                 }
             }
         }
@@ -268,8 +282,13 @@ public final class AggregateKernel {
                     }
                     int o = grp * width;
                     b.append(ind).append("a").append(o).append(" += 1L;\n");
-                    for (int s = 1; s < width; s++) {
+                    for (int s = 1; s < sumWidth; s++) {
                         b.append(ind).append("a").append(o + s).append(" += ").append(sums.get(s - 1).asLong()).append(";\n");
+                    }
+                    for (int s = sumWidth; s < width; s++) {
+                        Extreme x = extremes.get(s - sumWidth);
+                        String a = "a" + (o + s);
+                        b.append(ind).append(x.guarded(a + " = Math.max(" + a + ", " + x.value + ");")).append("\n");
                     }
                 }
                 if (groups > 1) {
@@ -296,8 +315,13 @@ public final class AggregateKernel {
                 b.append(open);
                 b.append("                    int b = ").append(gid.isEmpty() ? "0" : gid).append(" * ").append(width * l).append(" + lid;\n");
                 b.append("                    acc[b] += 1L;\n");
-                for (int s = 1; s < width; s++) {
+                for (int s = 1; s < sumWidth; s++) {
                     b.append("                    acc[b + ").append(s * l).append("] += ").append(sums.get(s - 1).src()).append(";\n");
+                }
+                for (int s = sumWidth; s < width; s++) {
+                    Extreme x = extremes.get(s - sumWidth);
+                    String a = "acc[b + " + s * l + "]";
+                    b.append("                    ").append(x.guarded(a + " = Math.max(" + a + ", " + x.value + ");")).append("\n");
                 }
                 b.append(close).append("            }\n");
                 b.append("            for (int s = 0; s < ").append(slots).append("; s++) {\n");
@@ -316,9 +340,14 @@ public final class AggregateKernel {
                 b.append(open);
                 b.append("                    int b = ").append(gid.isEmpty() ? "0" : gid).append(" * ").append(width).append(" * threads + t;\n");
                 b.append("                    lp.set(b, lp.get(b) + 1L);\n");
-                for (int s = 1; s < width; s++) {
+                for (int s = 1; s < sumWidth; s++) {
                     String i = "b + " + s + " * threads";
                     b.append("                    lp.set(").append(i).append(", lp.get(").append(i).append(") + ").append(sums.get(s - 1).src()).append(");\n");
+                }
+                for (int s = sumWidth; s < width; s++) {
+                    Extreme x = extremes.get(s - sumWidth);
+                    String i = "b + " + s + " * threads";
+                    b.append("                    ").append(x.guarded("lp.set(" + i + ", Math.max(lp.get(" + i + "), " + x.value + "));")).append("\n");
                 }
                 b.append(close).append("            }\n");
                 b.append("        }\n");

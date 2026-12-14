@@ -462,11 +462,11 @@ would overflow.
 | Function | Where |
 |---|---|
 | `sum`, `count`, `avg` | Everywhere: per thread for few groups, per key for wide keys (atomics on the GPU, per-worker sums on the CPU) |
-| `min` | As a join build over 32-bit values (TPC-H Q2: a part's lowest supply cost) |
+| `min`, `max` | In a group-by beside sums and counts, in the CPU modes: integers, decimals, dates and strings, NULLs skipped. Per thread for few groups; per key or per hash slot for many, by compare-and-swap. `min` also as a join build over 32-bit values, in every mode (TPC-H Q2: a part's lowest supply cost) |
 | `mixed` | As a join build: 1 where a key's values differ (Q21: orders with several suppliers) |
 | `countDistinct` | Alone in its aggregate, up to 16M groups, through a hash set on the device (Q16) |
 | `single` | A value every row of a group shares, checked (Q2's supplier at the lowest cost) |
-| `max`, `stddev` | On the host, over a result |
+| `stddev` | On the host, over a result (and `max`, `min` there too) |
 
 Grouping by columns that are neither one key nor columns a join on it brings in uses a hash group-by on the
 device: the group columns pack into one 64-bit key, and each group's count and sums add up atomically.
@@ -768,12 +768,14 @@ runners in `scripts/` and `spike/scripts/`.
   - NULLs are read in the CPU and GPU modes, but not yet in device mode, which refuses such columns.
   - Device mode reads decimals stored as `DOUBLE` only; it refuses a Parquet `DECIMAL` column, and any table
     registered as a `TableSource`.
-  - `MIN`, `COUNT(DISTINCT)` and `SINGLE` over a value that may be NULL work only as join builds (`MIN`)
-    or not at all. A sum or average over such a value moves the aggregate's `HAVING`, sort and limit to the
+  - `COUNT(DISTINCT)` and `SINGLE` over a value that may be NULL are refused; `MIN` over one works in a
+    group-by and as a join build. A sum or average over such a value moves the aggregate's `HAVING`, sort and limit to the
     host.
   - No division on the device.
-  - No `MAX` as a build.
-  - `MIN` and `MIXED` only as join builds over 32-bit values.
+  - `MIN` and `MAX` in a group-by run in the CPU modes only: the GPU modes refuse such a plan, as TornadoVM
+    has no 64-bit atomic minimum or maximum. A `HAVING`, or an `ORDER BY ... LIMIT` on one of them, with many
+    groups on one integer key uses the hash group-by.
+  - No `MAX` as a build; `MIN` and `MIXED` as join builds over 32-bit values only.
 - **Collecting every group** (no limit) keeps at most 2M groups, and fails rather than drop any.
 - **Hash group-by:** its group columns must pack into 62 bits, and it holds at most 2^24 (16.7M) groups.
   With more, it fails within seconds with "has more groups than its hash table of ... slots holds", rather

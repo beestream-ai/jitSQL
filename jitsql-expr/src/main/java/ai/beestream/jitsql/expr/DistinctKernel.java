@@ -71,6 +71,9 @@ public final class DistinctKernel {
     public final Generated accumulate;
     /** Group by: the count, then one slot per sum. */
     public final int slots;
+    /** Slots that are added (the count and the sums); the rest hold minima or maxima. */
+    public final int sumSlots;
+    public final List<Extreme> extremes;
     /** Group by: per sum, its scale. */
     public final int[] sumScales;
     /** Group by: the largest magnitude one row adds to any sum. */
@@ -82,14 +85,22 @@ public final class DistinctKernel {
      * at {@code (1 + i) << bits}, and its group's packed key at {@code slots << bits}, or {@link #EMPTY}.
      */
     public static DistinctKernel grouped(Inputs inputs, Expr predicate, List<Column> groups, List<Expr> sums, int bits) {
-        return new DistinctKernel(inputs, predicate, groups, null, sums, bits);
+        return grouped(inputs, predicate, groups, sums, List.of(), bits);
+    }
+
+    /**
+     * As above, with minima or maxima ({@link Extreme}) in the slots after the sums, kept with an atomic maximum:
+     * the host's compare-and-swap, so such a kernel runs on the host only.
+     */
+    public static DistinctKernel grouped(Inputs inputs, Expr predicate, List<Column> groups, List<Expr> sums, List<Extreme.Want> extremes, int bits) {
+        return new DistinctKernel(inputs, predicate, groups, null, sums, extremes, bits);
     }
 
     public DistinctKernel(Inputs inputs, Expr predicate, List<Column> groups, String value, int bits) {
-        this(inputs, predicate, groups, value, null, bits);
+        this(inputs, predicate, groups, value, null, List.of(), bits);
     }
 
-    private DistinctKernel(Inputs inputs, Expr predicate, List<Column> groups, String value, List<Expr> sums, int bits) {
+    private DistinctKernel(Inputs inputs, Expr predicate, List<Column> groups, String value, List<Expr> sums, List<Extreme.Want> wants, int bits) {
         this.groups = List.copyOf(groups);
         this.bits = bits;
         boolean grouping = sums != null;
@@ -120,7 +131,9 @@ public final class DistinctKernel {
         Codegen.Code[] codes = new Codegen.Code[0];
         if (grouping) {
             codes = sums.stream().map(inputs.codegen()::number).toArray(Codegen.Code[]::new);
-            this.slots = 1 + codes.length;
+            this.extremes = wants.stream().map(w -> new Extreme(inputs.codegen(), w)).toList();
+            this.sumSlots = 1 + codes.length;
+            this.slots = sumSlots + extremes.size();
             if (((long) slots + 1) << bits > Integer.MAX_VALUE - 16) {
                 throw new UnsupportedOperationException(slots + " sums of " + (1 << bits) + " groups");
             }
@@ -130,6 +143,8 @@ public final class DistinctKernel {
             if (total > (1 << 24) || (double) total * vRange > Long.MAX_VALUE / 2.0) {
                 throw new UnsupportedOperationException("COUNT(DISTINCT): " + total + " groups of " + vRange + " values");
             }
+            this.extremes = List.of();
+            this.sumSlots = 0;
             this.slots = 0;
             this.groupCount = (int) total;
             key = "(" + g + " * " + vRange + "L + ((long) " + inputs.read(value) + " - " + v.lo() + "L))";
@@ -202,6 +217,10 @@ public final class DistinctKernel {
             StringBuilder adds = new StringBuilder("                        ctx.atomicAdd(cnt, s, 1L);\n");
             for (int i = 0; i < codes.length; i++) {
                 adds.append("                        ctx.atomicAdd(cnt, s + ").append((1 + i) << bits).append(", ").append(codes[i].asLong()).append(");\n");
+            }
+            for (int i = 0; i < extremes.size(); i++) {
+                Extreme x = extremes.get(i);
+                adds.append("                        ").append(x.guarded("ctx.atomicMax(cnt, s + " + ((sumSlots + i) << bits) + ", " + x.value + ");")).append("\n");
             }
             // The set is final: every row walks to its group's first slot.
             List<String> at = new ArrayList<>(types);

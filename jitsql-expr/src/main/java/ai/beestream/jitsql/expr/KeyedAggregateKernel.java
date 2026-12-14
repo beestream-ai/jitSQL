@@ -28,7 +28,9 @@ import ai.beestream.jitsql.kernels.Params;
  * adds its values atomically into arrays indexed by {@code key - lo}. Used when there are too many groups to
  * keep per thread; a top-N pass ({@link TopNKernel}) then reads the arrays.
  *
- * <p>Slot 0 counts rows when {@link #counted}; the other slots hold the sums. Kernel parameters: the inputs,
+ * <p>Slot 0 counts rows when {@link #counted}; the next slots hold the sums, and the last ones minima or maxima
+ * ({@link Extreme}), kept with an atomic maximum (the host's compare-and-swap; the GPU has none for 64 bits,
+ * so such kernels run on the host only). Kernel parameters: the inputs,
  * one {@code LongArray} per slot, then the {@code IntArray} parameters ({@code ROWS}, {@code GRID}).
  */
 public final class KeyedAggregateKernel {
@@ -39,6 +41,9 @@ public final class KeyedAggregateKernel {
     public final int keys;
     public final boolean counted;
     public final int slots;
+    /** Slots that are added: the count and the sums. */
+    public final int sumSlots;
+    public final List<Extreme> extremes;
     public final int[] sumScales;
     /** The largest magnitude one row adds to any sum. */
     public final BigInteger maxAbs;
@@ -50,6 +55,10 @@ public final class KeyedAggregateKernel {
 
     /** As below; a null {@code key} sums every row into index 0 (an aggregate without groups). */
     public KeyedAggregateKernel(Inputs inputs, Expr predicate, String key, List<Expr> sums, boolean counted) {
+        this(inputs, predicate, key, sums, counted, List.of());
+    }
+
+    public KeyedAggregateKernel(Inputs inputs, Expr predicate, String key, List<Expr> sums, boolean counted, List<Extreme.Want> wants) {
         this.inputs = inputs;
         this.key = key == null ? null : inputs.column(key);
         this.lo = key == null ? 0 : this.key.lo();
@@ -59,7 +68,9 @@ public final class KeyedAggregateKernel {
         }
         this.keys = (int) n;
         this.counted = counted;
-        this.slots = (counted ? 1 : 0) + sums.size();
+        this.sumSlots = (counted ? 1 : 0) + sums.size();
+        this.extremes = wants.stream().map(w -> new Extreme(inputs.codegen(), w)).toList();
+        this.slots = sumSlots + extremes.size();
         if (slots == 0) {
             throw new IllegalArgumentException("nothing to aggregate");
         }
@@ -88,6 +99,11 @@ public final class KeyedAggregateKernel {
         for (int s = 0; s < slots; s++) {
             types.add("LongArray");
             names.add("s" + s);
+            if (s >= sumSlots) {
+                Extreme x = extremes.get(s - sumSlots);
+                adds.append("                    ").append(x.guarded("ctx.atomicMax(s" + s + ", k, " + x.value + ");")).append("\n");
+                continue;
+            }
             String v = counted && s == 0 ? "1L" : codes.get(s - (counted ? 1 : 0)).asLong();
             adds.append("                    ctx.atomicAdd(s").append(s).append(", k, ").append(v).append(");\n");
         }

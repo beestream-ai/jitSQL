@@ -140,6 +140,19 @@ public final class CpuContext {
         }
     }
 
+    /** Raises element {@code i} of {@code a} to {@code v} if it is below: a compare-and-swap that writes only when it raises. */
+    public void atomicMax(LongArray a, int i, long v) {
+        java.lang.foreign.MemorySegment m = a.getSegment();
+        long cur = (long) LONG.getVolatile(m, 0L, (long) i);
+        while (v > cur) {
+            long seen = (long) LONG.compareAndExchange(m, 0L, (long) i, cur, v);
+            if (seen == cur) {
+                return;
+            }
+            cur = seen;
+        }
+    }
+
     /** Adds a run sees before it is judged: fewer than a quarter repeating the last index means atomics. */
     private static final int RUN_SAMPLE = 4096;
 

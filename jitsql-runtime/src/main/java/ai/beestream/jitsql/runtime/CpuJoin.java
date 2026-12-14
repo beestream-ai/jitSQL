@@ -434,7 +434,18 @@ final class CpuJoin implements Query {
             int slots = p.denseKernel.slots;
             long[] a = partials.getSegment().toArray(ValueLayout.JAVA_LONG);
             BigInteger[] totals = new BigInteger[slots];
+            int w = p.denseKernel.width;
+            int sw = p.denseKernel.sumWidth;
             for (int s = 0; s < slots; s++) {
+                if (s % w >= sw) {
+                    // A minimum or maximum: the largest of the threads' encodings (0: none).
+                    long m = 0;
+                    for (int t = 0; t < denseThreads; t++) {
+                        m = Math.max(m, a[s * denseThreads + t]);
+                    }
+                    totals[s] = BigInteger.valueOf(m);
+                    continue;
+                }
                 BigInteger sum = BigInteger.ZERO;
                 long acc = 0;
                 for (int t = 0; t < denseThreads; t++) {

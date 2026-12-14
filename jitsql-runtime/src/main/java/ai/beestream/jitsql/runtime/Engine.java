@@ -343,6 +343,9 @@ public final class Engine implements AutoCloseable {
 
     private Query prepareCore(PlanNode plan, Mode mode) {
         boolean cpu = mode == Mode.CPU || mode == Mode.CPU_RESIDENT;
+        if (!cpu && AggregatePlan.hasExtremes(plan)) {
+            throw new UnsupportedOperationException("MIN and MAX in a group-by run in the CPU modes only");
+        }
         if (mode == Mode.DEVICE || cpu || JoinPlan.hasJoin(plan) || wideGroups(plan)) {
             JoinPlan j = JoinPlan.of(plan, this, localMemory(mode));
             Query q = switch (mode) {

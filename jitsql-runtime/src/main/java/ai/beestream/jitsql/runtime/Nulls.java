@@ -222,6 +222,8 @@ final class Nulls {
                         core.add(g);
                     }
                 }
+                // The kernels skip NULLs, and a group with no value gets NULL.
+                case MIN, MAX -> core.add(g);
                 default -> {
                     if (nul) {
                         throw new UnsupportedOperationException(g.func() + " (" + g.name() + ") over a value that may be NULL");

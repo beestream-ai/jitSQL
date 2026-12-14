@@ -37,6 +37,7 @@ import ai.beestream.jitsql.expr.Expr;
 import ai.beestream.jitsql.expr.HashBuildKernel;
 import ai.beestream.jitsql.expr.Inputs;
 import ai.beestream.jitsql.expr.DistinctKernel;
+import ai.beestream.jitsql.expr.Extreme;
 import ai.beestream.jitsql.expr.KeyedAggregateKernel;
 import ai.beestream.jitsql.expr.MinKernel;
 import ai.beestream.jitsql.expr.MixedKernel;
@@ -477,6 +478,7 @@ final class JoinPlan {
         AggregatePlan.Sums sums = AggregatePlan.sums(aggs);
         Set<String> needed = new LinkedHashSet<>(groupBy);
         sums.sums().forEach(e -> needed.addAll(Expr.columns(e)));
+        sums.extremes().forEach(x -> needed.addAll(Expr.columns(x.arg())));
         this.probe = pipeline(a.input(), needed);
 
         List<Column> keys = groupBy.stream().map(this::inputColumn).toList();
@@ -492,7 +494,7 @@ final class JoinPlan {
         // HAVING with LIMIT must filter before the limit: the hash group-by does that.
         if (small && groups <= (1 << 20) && !(having != null && limit >= 0)) {
             sink = Sink.DENSE;
-            denseKernel = AggregateKernel.generate(new AggregateKernel.Spec(probe.inputs, probe.predicate, keys, sums.sums()), localMemory);
+            denseKernel = AggregateKernel.generate(new AggregateKernel.Spec(probe.inputs, probe.predicate, keys, sums.sums(), sums.extremes()), localMemory);
             dense = new AggregatePlan(probe.table, probe.inputs.columns(), denseKernel, aggs, groupBy, sortBy, sums.slotOf());
             dense.limit = limit;
             return;
@@ -506,19 +508,19 @@ final class JoinPlan {
             depStages.clear();
             keyed = null;
             top = null;
-            grouped(keys, sums.sums());
+            grouped(keys, sums);
         }
     }
 
     /** Lowers the aggregate to a hash group-by over every group column (see {@link DistinctKernel#grouped}). */
-    private void grouped(List<Column> keys, List<Expr> sums) {
+    private void grouped(List<Column> keys, AggregatePlan.Sums sums) {
         double groups = 1;
         for (Column c : keys) {
             groups *= c.hi() - c.lo() + 1;
         }
         long rows = Math.max(16, Math.min(probe.table.rows(), (long) Math.min(groups, 1L << 40)));
         int bits = Math.max(4, Math.min(24, 64 - Long.numberOfLeadingZeros(2 * rows - 1)));
-        DistinctKernel k = DistinctKernel.grouped(probe.inputs, probe.predicate, keys, sums, bits);
+        DistinctKernel k = DistinctKernel.grouped(probe.inputs, probe.predicate, keys, sums.sums(), sums.extremes(), bits);
         if (k.maxAbs.multiply(BigInteger.valueOf(Math.max(1, probe.table.rows()))).compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
             throw new ArithmeticException("a per-group sum over " + probe.table.rows() + " rows may overflow 64 bits");
         }
@@ -566,6 +568,10 @@ final class JoinPlan {
                 for (int j = 0; j < n; j++) {
                     sum[j] = cnt[(slot << k.bits) + slots[j]];
                 }
+            }
+            if (slot >= k.sumSlots) {
+                values.add(AggregatePlan.extremeColumn(k.extremes.get(slot - k.sumSlots), sum));
+                continue;
             }
             values.add(AggregatePlan.aggColumn(agg.func(), counts, sum, agg.func() == Agg.Func.COUNT ? 0 : k.sumScales[slot - 1]));
         }
@@ -1007,10 +1013,17 @@ final class JoinPlan {
 
     private void lowerKeyedOn(Column key) {
         AggregatePlan.Sums sums = AggregatePlan.sums(aggs);
+        if (!sums.extremes().isEmpty()) {
+            // The top-N pass sees a minimum or maximum only as its slot's encoding: order and filter them on the host.
+            if (having != null || (limit >= 0 && sortBy.stream().map(AggregatePlan::sortColumn)
+                    .anyMatch(c -> aggNames().contains(c) && sums.extreme(aggNames().indexOf(c))))) {
+                throw new UnsupportedOperationException("HAVING or ORDER BY ... LIMIT over a MIN or MAX on the device");
+            }
+        }
         boolean count = aggs.stream().anyMatch(g -> g.func() != Agg.Func.SUM);
-        KeyedAggregateKernel k = new KeyedAggregateKernel(probe.inputs, probe.predicate, key.name(), sums.sums(), count);
+        KeyedAggregateKernel k = new KeyedAggregateKernel(probe.inputs, probe.predicate, key.name(), sums.sums(), count, sums.extremes());
         if (k.presenceSlot() < 0) {
-            k = new KeyedAggregateKernel(probe.inputs, probe.predicate, key.name(), sums.sums(), true);
+            k = new KeyedAggregateKernel(probe.inputs, probe.predicate, key.name(), sums.sums(), true, sums.extremes());
         }
         if (k.maxAbs.multiply(BigInteger.valueOf(probe.table.rows())).compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
             throw new ArithmeticException("a per-key sum over " + probe.table.rows() + " rows may overflow 64 bits");
@@ -1022,7 +1035,7 @@ final class JoinPlan {
         for (int i = 0; i < aggs.size(); i++) {
             int s = sums.slotOf()[i];
             Agg.Func f = aggs.get(i).func();
-            aggSlot[i] = f == Agg.Func.COUNT ? 0 : f == Agg.Func.SUM ? base + s - 1 : -1;
+            aggSlot[i] = f == Agg.Func.COUNT ? 0 : f == Agg.Func.SUM || f == Agg.Func.MIN || f == Agg.Func.MAX ? base + s - 1 : -1;
             avgSum[i] = f == Agg.Func.AVG ? base + s - 1 : -1;
         }
         // Values of the top-N kernel: 0 the key, then the dependent columns, then the slots.
@@ -1072,6 +1085,12 @@ final class JoinPlan {
         for (int s = 0; s < k.slots; s++) {
             String name = "$slot" + s;
             SqlType t = SqlType.INTEGER;
+            if (s >= k.sumSlots) {
+                // A minimum or maximum's encoding, from 0 (no value) up.
+                Extreme x = k.extremes.get(s - k.sumSlots);
+                valueColumns.add(new Column(key.table(), name, SqlType.INTEGER, WireType.I64, 0, Math.addExact(x.hi - x.lo, 1), null));
+                continue;
+            }
             if (!(k.counted && s == 0)) {
                 t = k.sumScales[s - (k.counted ? 1 : 0)] == 0 ? SqlType.INTEGER : SqlType.decimal(k.sumScales[s - (k.counted ? 1 : 0)]);
             }
@@ -1178,6 +1197,15 @@ final class JoinPlan {
             Agg agg = aggs.get(a);
             if (agg.func() == Agg.Func.COUNT) {
                 values.add(AggregatePlan.aggColumn(Agg.Func.COUNT, count, null, 0));
+                continue;
+            }
+            if (agg.func() == Agg.Func.MIN || agg.func() == Agg.Func.MAX) {
+                int s = aggSlot[a];
+                long[] e = new long[n];
+                for (int j = 0; j < n; j++) {
+                    e[j] = vals[(slot0 + s) * total + best[j]];
+                }
+                values.add(AggregatePlan.extremeColumn(keyed.extremes.get(s - keyed.sumSlots), e));
                 continue;
             }
             int s = agg.func() == Agg.Func.SUM ? aggSlot[a] : avgSum[a];

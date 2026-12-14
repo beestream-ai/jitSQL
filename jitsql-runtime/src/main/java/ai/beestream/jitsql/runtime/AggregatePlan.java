@@ -27,6 +27,9 @@ import java.util.Set;
 import ai.beestream.jitsql.columnar.Column;
 import ai.beestream.jitsql.columnar.SqlType;
 import ai.beestream.jitsql.expr.AggregateKernel;
+import ai.beestream.jitsql.expr.Codegen;
+import ai.beestream.jitsql.expr.Extreme;
+import ai.beestream.jitsql.expr.Inputs;
 import ai.beestream.jitsql.expr.Expr;
 import ai.beestream.jitsql.parquet.ParquetTable;
 import ai.beestream.jitsql.parquet.Table;
@@ -59,21 +62,27 @@ final class AggregatePlan {
         this.slotOf = slotOf;
     }
 
-    /** The distinct sum inputs of {@code aggs}, and per aggregate its slot in a group (0: the count). */
-    record Sums(List<Expr> sums, int[] slotOf) {
+    /**
+     * The distinct sum inputs of {@code aggs}, their minima and maxima, and per aggregate its slot in a group:
+     * 0 the count, then the sums, then the minima and maxima ({@code 1 + sums.size() + i} for extreme {@code i}).
+     */
+    record Sums(List<Expr> sums, List<Extreme.Want> extremes, int[] slotOf) {
+        boolean extreme(int agg) {
+            return slotOf[agg] > sums.size();
+        }
     }
 
     static Sums sums(List<Agg> aggs) {
         List<Expr> sums = new ArrayList<>();
+        List<Extreme.Want> extremes = new ArrayList<>();
         int[] slotOf = new int[aggs.size()];
         for (int i = 0; i < aggs.size(); i++) {
             Agg g = aggs.get(i);
-            if (g.func() == Agg.Func.COUNT) {
-                slotOf[i] = 0;
+            if (g.func() == Agg.Func.COUNT || g.func() == Agg.Func.MIN || g.func() == Agg.Func.MAX) {
                 continue;
             }
             if (g.func() != Agg.Func.SUM && g.func() != Agg.Func.AVG) {
-                throw new UnsupportedOperationException("MIXED (" + g.name() + ") only in an aggregate joined as a build");
+                throw new UnsupportedOperationException(g.func() + " (" + g.name() + ") only in an aggregate joined as a build");
             }
             int k = sums.indexOf(g.arg());
             if (k < 0) {
@@ -82,7 +91,60 @@ final class AggregatePlan {
             }
             slotOf[i] = 1 + k;
         }
-        return new Sums(sums, slotOf);
+        for (int i = 0; i < aggs.size(); i++) {
+            Agg g = aggs.get(i);
+            if (g.func() == Agg.Func.MIN || g.func() == Agg.Func.MAX) {
+                Extreme.Want w = new Extreme.Want(g.arg(), g.func() == Agg.Func.MAX);
+                int k = extremes.indexOf(w);
+                if (k < 0) {
+                    extremes.add(w);
+                    k = extremes.size() - 1;
+                }
+                slotOf[i] = 1 + sums.size() + k;
+            }
+        }
+        return new Sums(sums, extremes, slotOf);
+    }
+
+    /** True if the aggregate at the top of {@code plan} (under any filters, sort and limit) has a {@code MIN} or {@code MAX}. */
+    static boolean hasExtremes(PlanNode plan) {
+        PlanNode n = plan;
+        while (n instanceof PlanNode.Limit || n instanceof PlanNode.Sort || n instanceof PlanNode.Filter) {
+            n = switch (n) {
+                case PlanNode.Limit l -> l.input();
+                case PlanNode.Sort s -> s.input();
+                case PlanNode.Filter f -> f.input();
+                default -> n;
+            };
+        }
+        return n instanceof PlanNode.Aggregate a && a.aggs().stream().anyMatch(g -> g.func() == Agg.Func.MIN || g.func() == Agg.Func.MAX);
+    }
+
+    /** The column of extreme {@code x}'s values from its slots ({@code 0}: no value, NULL). */
+    static Result.Values extremeColumn(Extreme x, long[] slots) {
+        int n = slots.length;
+        boolean[] nulls = null;
+        for (int i = 0; i < n; i++) {
+            if (slots[i] == 0) {
+                if (nulls == null) {
+                    nulls = new boolean[n];
+                }
+                nulls[i] = true;
+            }
+        }
+        if (x.kind == Codegen.Kind.CODE) {
+            int[] codes = new int[n];
+            for (int i = 0; i < n; i++) {
+                codes[i] = slots[i] == 0 ? -1 : (int) x.decode(slots[i]);
+            }
+            return new Result.Strings(codes, x.dict.values());
+        }
+        long[] v = new long[n];
+        for (int i = 0; i < n; i++) {
+            v[i] = slots[i] == 0 ? 0 : x.decode(slots[i]);
+        }
+        Result.Kind kind = x.kind == Codegen.Kind.DATE ? Result.Kind.DATE : x.scale == 0 ? Result.Kind.INTEGER : Result.Kind.DECIMAL;
+        return new Result.Longs(v, nulls, kind, x.scale);
     }
 
     static AggregatePlan of(PlanNode plan, Engine engine, long localMemory) {
@@ -121,7 +183,9 @@ final class AggregatePlan {
         sums.forEach(e -> names.addAll(Expr.columns(e)));
         List<Column> columns = names.stream().map(table::column).toList();
         List<Column> keys = a.groupBy().stream().map(table::column).toList();
-        AggregateKernel kernel = AggregateKernel.generate(new AggregateKernel.Spec(columns, predicate, keys, sums), localMemory);
+        sm.extremes().forEach(x -> names.addAll(Expr.columns(x.arg())));
+        columns = names.stream().map(table::column).toList();
+        AggregateKernel kernel = AggregateKernel.generate(new AggregateKernel.Spec(Inputs.rows(columns), predicate, keys, sums, sm.extremes()), localMemory);
         AggregatePlan ap = new AggregatePlan(table, columns, kernel, a.aggs(), a.groupBy(), sortBy, slotOf);
         ap.limit = limit;
         return ap;
@@ -157,6 +221,14 @@ final class AggregatePlan {
         for (int a = 0; a < aggs.size(); a++) {
             Agg agg = aggs.get(a);
             int slot = slotOf[a];
+            if (slot >= kernel.sumWidth) {
+                long[] e = new long[n];
+                for (int i = 0; i < n; i++) {
+                    e[i] = totals[groups[i] * w + slot].longValueExact();
+                }
+                values.add(extremeColumn(kernel.extremes.get(slot - kernel.sumWidth), e));
+                continue;
+            }
             BigInteger[] count = new BigInteger[n];
             BigInteger[] sum = new BigInteger[n];
             for (int i = 0; i < n; i++) {
