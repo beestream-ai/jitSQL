@@ -43,7 +43,9 @@ import uk.ac.manchester.tornado.api.types.arrays.LongArray;
  * number computed from its key columns (dictionary codes or small integers).
  *
  * <p>Where the sums live depends on the group count: in registers for one group, in local memory for up to
- * {@link #MAX_SHARED_SLOTS} slots, else in the partials array itself.
+ * {@link #MAX_SHARED_SLOTS} slots, else in the partials array itself. In local memory, each work-group holds
+ * every thread's slots, so its size is the largest that fits the device's local memory: 128 threads on a device
+ * with 48 KB or more, fewer on one with less (64 for most slot counts on an Apple GPU's 32 KB).
  */
 public final class AggregateKernel {
     public enum Variant {
@@ -54,7 +56,11 @@ public final class AggregateKernel {
     public static final int MAX_REGISTER_SLOTS = 16;
     /** Slots a kernel keeps in local memory: 48 slots of 128 threads use 48 KB. */
     public static final int MAX_SHARED_SLOTS = 48;
+    /** Local memory per work-group assumed when no device says otherwise: what CUDA gives a block. */
+    public static final long DEFAULT_LOCAL_MEMORY = 48 * 1024;
     static final int SHARED_LOCAL = 128;
+    /** The smallest work-group the local-memory variant runs with; below it the sums stay in global memory. */
+    static final int MIN_SHARED_LOCAL = 32;
     static final int DEFAULT_LOCAL = 256;
     static final String PACKAGE = "ai.beestream.jitsql.gen";
 
@@ -118,7 +124,17 @@ public final class AggregateKernel {
         return b.toString();
     }
 
-    private AggregateKernel(Spec spec) {
+    /** The largest power-of-two work-group, at most {@link #SHARED_LOCAL}, whose slots fit {@code localMemory}; 0 if none does. */
+    static int sharedLocal(int slots, long localMemory) {
+        for (int l = SHARED_LOCAL; l >= MIN_SHARED_LOCAL; l >>= 1) {
+            if ((long) slots * l * Long.BYTES <= localMemory) {
+                return l;
+            }
+        }
+        return 0;
+    }
+
+    private AggregateKernel(Spec spec, long localMemory) {
         this.spec = spec;
         Codegen cg = spec.inputs().codegen();
         Inputs.Gate gate = spec.inputs().gate(cg, spec.predicate());
@@ -175,8 +191,9 @@ public final class AggregateKernel {
         if (safeRows < 1) {
             throw new ArithmeticException("a single value may overflow 64 bits");
         }
-        variant = slots <= MAX_REGISTER_SLOTS ? Variant.REGISTERS : slots <= MAX_SHARED_SLOTS ? Variant.SHARED : Variant.GLOBAL;
-        local = variant == Variant.SHARED ? SHARED_LOCAL : DEFAULT_LOCAL;
+        int shared = sharedLocal(slots, localMemory);
+        variant = slots <= MAX_REGISTER_SLOTS ? Variant.REGISTERS : slots <= MAX_SHARED_SLOTS && shared > 0 ? Variant.SHARED : Variant.GLOBAL;
+        local = variant == Variant.SHARED ? shared : DEFAULT_LOCAL;
         // A column the filter reads more than once is loaded once per row, before the filter.
         StringBuilder loads = new StringBuilder();
         for (int i = 0; i < spec.columns().size(); i++) {
@@ -211,9 +228,17 @@ public final class AggregateKernel {
         return cpu;
     }
 
-    /** Generates the kernel for {@code spec}; javac compiles it on first {@link #addTo}. */
+    /** Generates the kernel for {@code spec}, for a device with {@link #DEFAULT_LOCAL_MEMORY} of local memory. */
     public static AggregateKernel generate(Spec spec) {
-        return new AggregateKernel(spec);
+        return generate(spec, DEFAULT_LOCAL_MEMORY);
+    }
+
+    /**
+     * Generates the kernel for {@code spec}, for a device whose work-groups may use {@code localMemory} bytes of
+     * local memory; javac compiles it on first {@link #addTo}.
+     */
+    public static AggregateKernel generate(Spec spec, long localMemory) {
+        return new AggregateKernel(spec, localMemory);
     }
 
     private String body(String open, String close, String gid, List<Codegen.Code> sums) {
@@ -257,7 +282,7 @@ public final class AggregateKernel {
                 b.append("        }\n");
             }
             case SHARED -> {
-                int l = SHARED_LOCAL;
+                int l = local;
                 b.append("        long[] acc = ctx.allocateLongLocalArray(").append(slots * l).append(");\n");
                 b.append("        int lid = ctx.localIdx;\n");
                 b.append("        int t = ctx.globalIdx;\n");

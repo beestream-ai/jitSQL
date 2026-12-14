@@ -84,7 +84,7 @@ final class AggregatePlan {
         return new Sums(sums, slotOf);
     }
 
-    static AggregatePlan of(PlanNode plan, Engine engine) {
+    static AggregatePlan of(PlanNode plan, Engine engine, long localMemory) {
         PlanNode n = plan;
         int limit = -1;
         if (n instanceof PlanNode.Limit l) {
@@ -120,7 +120,7 @@ final class AggregatePlan {
         sums.forEach(e -> names.addAll(Expr.columns(e)));
         List<Column> columns = names.stream().map(table::column).toList();
         List<Column> keys = a.groupBy().stream().map(table::column).toList();
-        AggregateKernel kernel = AggregateKernel.generate(new AggregateKernel.Spec(columns, predicate, keys, sums));
+        AggregateKernel kernel = AggregateKernel.generate(new AggregateKernel.Spec(columns, predicate, keys, sums), localMemory);
         AggregatePlan ap = new AggregatePlan(table, columns, kernel, a.aggs(), a.groupBy(), sortBy, slotOf);
         ap.limit = limit;
         return ap;
