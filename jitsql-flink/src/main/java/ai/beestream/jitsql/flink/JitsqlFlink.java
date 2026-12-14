@@ -9,6 +9,10 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.TableScan;
+import org.apache.calcite.rel.logical.LogicalValues;
+import org.apache.calcite.rex.RexBuilder;
+import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.flink.table.api.DataTypes;
@@ -29,8 +33,9 @@ import ai.beestream.jitsql.runtime.Engine;
 /**
  * jitSQL under Apache Flink's batch Table API. The engine's tables are declared in the table environment (the
  * {@code jitsql} connector reads them row by row for Flink's own operators); {@link #sqlQuery} plans a query
- * with Flink's planner, and when jitSQL runs the whole plan its result comes back as a table of values,
- * otherwise Flink runs the query.
+ * with Flink's planner. When jitSQL runs the whole plan its result comes back as a table of values; otherwise
+ * jitSQL runs the largest parts of the plan it can, their results go into Flink's plan as values, and Flink runs
+ * the rest.
  *
  * <pre>
  * TableEnvironment env = TableEnvironment.create(EnvironmentSettings.inBatchMode());
@@ -44,6 +49,7 @@ public final class JitsqlFlink {
     private final Engine.Mode mode;
     private final Set<String> repeats = ConcurrentHashMap.newKeySet();
     private final List<String> refused = new ArrayList<>();
+    private final List<String> offloaded = new ArrayList<>();
     private boolean whole;
 
     /** Declares each of {@code engine}'s tables in {@code env}, read from {@code data/<table>}. */
@@ -83,9 +89,15 @@ public final class JitsqlFlink {
         return List.copyOf(refused);
     }
 
+    /** The parts of the last query's plan that jitSQL ran, when it did not run the whole plan. */
+    public List<String> offloaded() {
+        return List.copyOf(offloaded);
+    }
+
     /** {@code sql} as a table: jitSQL's result when it runs the whole plan, Flink's query otherwise. */
     public Table sqlQuery(String sql) {
         refused.clear();
+        offloaded.clear();
         whole = false;
         String text = sql.strip();
         if (text.endsWith(";")) {
@@ -94,24 +106,96 @@ public final class JitsqlFlink {
         List<Operation> ops = ((TableEnvironmentImpl) env).getParser().parse(text);
         if (ops.size() == 1 && ops.get(0) instanceof PlannerQueryOperation q) {
             RelNode tree = q.getCalciteTree();
+            RelNode[] rel = new RelNode[1];
             List<Object[]> rows = JitsqlCalcite.withCalciteMetadata(tree.getCluster(), () -> {
-                RelNode rel;
                 try {
-                    rel = JitsqlCalcite.normalize(tree, this::rows);
+                    rel[0] = JitsqlCalcite.normalize(tree, this::rows);
                 } catch (RuntimeException e) {
                     refused.add(String.valueOf(e.getMessage()));
                     return null;
                 }
-                return JitsqlCalcite.runWhole(engine, mode, rel, repeats, refused);
+                return JitsqlCalcite.runWhole(engine, mode, rel[0], repeats, refused);
             });
             if (rows != null) {
                 whole = true;
                 return values(tree.getRowType(), rows);
             }
+            if (rel[0] != null) {
+                RelNode partial = JitsqlCalcite.withCalciteMetadata(tree.getCluster(), () -> offload(rel[0]));
+                if (!offloaded.isEmpty()) {
+                    Table t = ((TableEnvironmentImpl) env).createTable(new PlannerQueryOperation(partial, () -> sql));
+                    try {
+                        // Planned here, so that a plan Flink does not take falls back to its own query.
+                        t.explain();
+                        return t;
+                    } catch (RuntimeException e) {
+                        refused.add("Flink did not plan the partial query: " + e.getMessage());
+                        offloaded.clear();
+                    }
+                }
+            }
         } else {
             refused.add("not a single query");
         }
         return env.sqlQuery(text);
+    }
+
+    /** {@code n} with the largest subtrees jitSQL runs replaced by their results, as values. */
+    private RelNode offload(RelNode n) {
+        if (!(n instanceof TableScan) && !(n instanceof LogicalValues)) {
+            List<String> why = new ArrayList<>();
+            List<Object[]> rows = JitsqlCalcite.runWhole(engine, mode, n, repeats, why);
+            if (rows != null) {
+                try {
+                    RelNode v = literals(n, rows);
+                    offloaded.add(n.getRelTypeName());
+                    return v;
+                } catch (RuntimeException e) {
+                    why.add(String.valueOf(e.getMessage()));
+                }
+            }
+            if (System.getProperty("jitsql.flinkTrace") != null) {
+                System.err.println("[flink] " + n.getRelTypeName() + ": " + why);
+            }
+        }
+        List<RelNode> in = new ArrayList<>();
+        boolean changed = false;
+        for (RelNode c : n.getInputs()) {
+            RelNode r = offload(c);
+            changed |= r != c;
+            in.add(r);
+        }
+        return changed ? n.copy(n.getTraitSet(), in) : n;
+    }
+
+    /** Values of {@code n}'s row type, with Calcite's internal values {@code rows}. */
+    private static RelNode literals(RelNode n, List<Object[]> rows) {
+        RexBuilder rex = n.getCluster().getRexBuilder();
+        List<RelDataTypeField> fields = n.getRowType().getFieldList();
+        List<List<RexLiteral>> tuples = new ArrayList<>(rows.size());
+        for (Object[] r : rows) {
+            List<RexLiteral> t = new ArrayList<>(fields.size());
+            for (int i = 0; i < fields.size(); i++) {
+                RelDataType type = fields.get(i).getType();
+                Object v = r[i];
+                if (v == null) {
+                    t.add(rex.makeNullLiteral(type));
+                    continue;
+                }
+                if (type.getSqlTypeName() == org.apache.calcite.sql.type.SqlTypeName.DATE) {
+                    v = org.apache.calcite.util.DateString.fromDaysSinceEpoch(((Number) v).intValue());
+                } else if (v instanceof Number x && !(v instanceof BigDecimal)) {
+                    v = x instanceof Double || x instanceof Float ? BigDecimal.valueOf(x.doubleValue()) : BigDecimal.valueOf(x.longValue());
+                }
+                if (!(rex.makeLiteral(v, type, false, true) instanceof RexLiteral l)) {
+                    throw new UnsupportedOperationException("no literal of " + type + " for " + v);
+                }
+                t.add(l);
+            }
+            tuples.add(t);
+        }
+        // Through RelBuilder, which takes plain lists: Flink's planner carries its own copy of Calcite's Guava.
+        return org.apache.calcite.rel.core.RelFactories.LOGICAL_BUILDER.create(n.getCluster(), null).values(tuples, n.getRowType()).build();
     }
 
     private Table values(RelDataType type, List<Object[]> rows) {

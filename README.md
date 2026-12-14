@@ -151,9 +151,10 @@ flowchart TB
 | `jitsql-runtime` | The `PlanNode` API, the NULL rewrites, the planner, the GPU and CPU executors, and the host operators over results |
 | `jitsql-bench` | The TPC-H and TPC-DS schemas, all 22 and all 99 queries as plans, and a runner that times them and checks every answer |
 | `jitsql-calcite` | SQL through Apache Calcite: plan normalization, the translator from Calcite's algebra to `PlanNode`s, and Calcite running what jitSQL refuses |
-| `jitsql-flink` | Apache Flink batch Table API: whole queries on jitSQL, the rest on Flink |
+| `jitsql-flink` | Apache Flink batch Table API: the largest parts of a query that jitSQL runs, the rest on Flink |
 | `jitsql-spark` | Apache Spark SQL: a planner strategy that runs subtrees of a query on jitSQL |
 | `jitsql-kylin` | Apache Kylin models: aggregate SQL answered from the cuboid layouts' Parquet files |
+| `jitsql-arrow` | Results as Apache Arrow vectors |
 
 ## Getting started
 
@@ -234,7 +235,7 @@ API.
 | Module | Host | What it does |
 |---|---|---|
 | `jitsql-calcite` | Apache Calcite 1.36 | Plans SQL with Calcite and runs every largest subtree jitSQL can run on jitSQL; Calcite runs the rest. Also the translator the other three use. |
-| `jitsql-flink` | Apache Flink 2.3 (batch Table API) | Runs a query on jitSQL when jitSQL runs its whole plan, otherwise hands it to Flink. |
+| `jitsql-flink` | Apache Flink 2.3 (batch Table API) | Runs a query on jitSQL when jitSQL runs its whole plan; otherwise runs the largest parts it can and puts their results into Flink's plan as values. |
 | `jitsql-spark` | Apache Spark 4.2 (Spark SQL) | A planner strategy: every largest subtree of a query's plan that aggregates or ends in a limit, and that jitSQL runs, becomes one jitSQL node; Spark plans the rest. |
 | `jitsql-kylin` | Apache Kylin 5 cubes | Answers aggregate SQL over a Kylin model from the model's Parquet cuboid layouts, as Kylin answers it from its index. |
 
@@ -292,7 +293,10 @@ The engine's tables are declared in the table environment with the `jitsql` conn
 row by row for Flink's own operators. `sqlQuery` parses the query with Flink's planner and passes Flink's
 Calcite plan through the same normalization and translator, with jitSQL's row counts in place of the
 statistics Flink's tables lack. When jitSQL runs the whole plan, the result comes back as a table of
-values; otherwise Flink runs the query. Flink 2.3 bundles Calcite 1.36, which is why `jitsql-calcite` is
+values. Otherwise jitSQL runs every largest subtree it can, each result goes into Flink's plan as a
+`VALUES` node, and Flink plans and runs the rest; if Flink does not plan the changed tree, it runs the query
+itself. On TPC-H no subtree of the 10 queries jitSQL does not run whole is one it runs: Flink's
+decorrelation leaves joins that do not end in an aggregate. Flink 2.3 bundles Calcite 1.36, which is why `jitsql-calcite` is
 built against that release.
 
 ### Spark
@@ -329,6 +333,18 @@ count, `MIN` and `MAX` of theirs. The query is rewritten to aggregate the smalle
 and jitSQL runs it on that layout's files. A query no layout answers throws
 `UnsupportedOperationException`, where Kylin would push it down to its query engine.
 
+### Arrow results
+
+```java
+try (BufferAllocator a = new RootAllocator(); VectorSchemaRoot batch = ArrowResults.toArrow(query.execute(), a)) {
+    ...
+}
+```
+
+`jitsql-arrow` turns a `Result` into Arrow vectors, typed by their values: integers and counts `BIGINT`,
+exact sums `DECIMAL(38, s)` at the column's largest scale, averages `FLOAT8`, dates `DATE` and strings
+`UTF8`, with NULLs as Arrow nulls.
+
 ### The plan contract
 
 A host engine with its own planner can also build `PlanNode` trees directly:
@@ -360,11 +376,10 @@ A host engine with its own planner can also build `PlanNode` trees directly:
   An `AVG` in a join's build that the join only compares (Q17, Q22) becomes a sum and a count, with the
   comparison multiplied out by the count, and a scalar sub-query's `SINGLE_VALUE` over one row is that
   row's value.
-- **Partial plans in Flink.** Flink runs a query whole on jitSQL or not at all; Calcite and Spark run
-  subtrees.
 - **Input other than Parquet directories.** Taking Arrow vectors or a host engine's in-memory batches
   would let it pass data it already holds.
-- **Columnar results.** Results are rows. An Arrow or column-batch result would avoid boxing large outputs.
+- **Columnar results.** The engine builds results as rows; `jitsql-arrow` converts them to Arrow vectors,
+  so a host that takes Arrow gets columns, but large outputs are still boxed once on the way.
 - **Statistics.** jitSQL sizes each column from the files' statistics, and a value outside that range
   fails the query rather than widen the column.
 
@@ -643,9 +658,11 @@ runners in `scripts/` and `spike/scripts/`.
 - **Collecting every group** (no limit) keeps at most 2M groups, and fails rather than drop any.
 - **Hash group-by:** its group columns must pack into 62 bits, and it holds at most 2^24 (16.7M) groups,
   failing rather than dropping any. It is checked in the CPU modes; its GPU run is not yet verified.
-- **Repeated subplans:** a plan that uses one result twice (a rollup, a self-join) computes it each time.
-  This makes a few TPC-DS queries slow: at SF10 on 128 cores q67 takes 178 s, q75 59 s and q14 31 s, and
-  q72 runs for hours; DuckDB takes 11.5 s for all of TPC-DS at SF10.
+- **Repeated subplans:** a result used more than once (equal plan parts, such as a rollup's levels or a
+  self-join of a result) is computed once per run. Parts inside one device pipeline are not shared, and the
+  host still aggregates every rollup level from the shared result. A few TPC-DS queries stay slow: on a
+  12-core Mac at SF10 with data resident q67 takes 27 s, q75 19 s and q78 13 s, and q72 runs for hours;
+  DuckDB takes 11.5 s for all of TPC-DS at SF10 on 128 cores.
 - **Checked scale:** TPC-DS answers are checked at SF1 in the CPU modes and at SF10 with the data resident
   on the CPU; the GPU modes are not checked yet.
 - **NULL integers** need Parquet statistics, and a range that leaves room for NULL: a largest value below

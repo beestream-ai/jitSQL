@@ -680,6 +680,10 @@ public final class PlanTranslator {
             case CHARACTER -> {
                 return Expr.str(l.getValueAs(String.class));
             }
+            case BOOLEAN -> {
+                // A marker column, such as the one a decorrelated NOT IN projects: 1 for TRUE, 0 for FALSE.
+                return Expr.lit(Boolean.TRUE.equals(l.getValueAs(Boolean.class)) ? 1 : 0);
+            }
             default -> throw new UnsupportedOperationException("literal of " + t);
         }
     }

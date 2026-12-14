@@ -78,7 +78,8 @@ public final class FlinkBench {
                             w.println(b);
                         }
                     }
-                    System.out.printf("{\"query\":\"%s\",\"ms\":%.1f,\"rows\":%d,\"whole\":%s,\"refused\":\"%s\"}%n", q, best, rows.size(), jit.ranWhole(),
+                    System.out.printf("{\"query\":\"%s\",\"ms\":%.1f,\"rows\":%d,\"whole\":%s,\"offloaded\":\"%s\",\"refused\":\"%s\"}%n", q, best, rows.size(), jit.ranWhole(),
+                            String.join(" ", jit.offloaded()),
                             jit.refused().isEmpty() ? "" : jit.refused().get(0).replace('"', '\'').replace('\n', ' '));
                 } catch (Throwable e) {
                     Throwable root = e;

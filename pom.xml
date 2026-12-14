@@ -21,6 +21,7 @@
         <module>jitsql-flink</module>
         <module>jitsql-spark</module>
         <module>jitsql-kylin</module>
+        <module>jitsql-arrow</module>
     </modules>
 
     <properties>

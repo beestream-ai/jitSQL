@@ -91,20 +91,92 @@ public final class Engine implements AutoCloseable {
         return tables.computeIfAbsent(name, n -> ParquetTable.open(catalog.table(n), data.resolve(n)));
     }
 
-    /** Generates the plan's device code and, in resident mode, decodes its tables. */
+    /**
+     * Generates the plan's device code and, in resident mode, decodes its tables. A part of the plan that occurs
+     * more than once (equal {@link PlanNode}s, such as a result that a rollup aggregates at several levels or that
+     * a query joins with itself) is prepared once and runs once per execution.
+     */
     public Query prepare(PlanNode plan, Mode mode) {
+        Shared shared = new Shared();
+        Query q = prepare(plan, mode, shared);
+        if (shared.reused == 0) {
+            return q;
+        }
+        return new Query() {
+            @Override
+            public Result execute() {
+                shared.run++;
+                return q.execute();
+            }
+
+            @Override
+            public Timings timings() {
+                return q.timings();
+            }
+        };
+    }
+
+    /** The parts of one plan prepared so far, and the count of executions, which scopes their results. */
+    private static final class Shared {
+        final java.util.Map<PlanNode, SharedQuery> queries = new java.util.HashMap<>();
+        long run;
+        int reused;
+    }
+
+    /** A prepared part of a plan, run at most once per execution of the whole plan. */
+    private static final class SharedQuery implements Query {
+        private final Query query;
+        private final Shared shared;
+        private long run = -1;
+        private Result result;
+        private boolean hit;
+
+        SharedQuery(Query query, Shared shared) {
+            this.query = query;
+            this.shared = shared;
+        }
+
+        @Override
+        public Result execute() {
+            hit = run == shared.run;
+            if (!hit) {
+                result = query.execute();
+                run = shared.run;
+            }
+            return result;
+        }
+
+        @Override
+        public Timings timings() {
+            // A result used again cost nothing this time.
+            return hit ? new Timings(0, 0, 0, 0, 0, 0) : query.timings();
+        }
+    }
+
+    private Query prepare(PlanNode plan, Mode mode, Shared shared) {
+        SharedQuery done = shared.queries.get(plan);
+        if (done != null) {
+            shared.reused++;
+            return done;
+        }
+        SharedQuery q = new SharedQuery(prepareOnce(plan, mode, shared), shared);
+        shared.queries.put(plan, q);
+        return q;
+    }
+
+    private Query prepareOnce(PlanNode plan, Mode mode, Shared shared) {
         if (plan instanceof PlanNode.Union u) {
-            List<Query> qs = u.inputs().stream().map(i -> prepare(i, mode)).toList();
+            List<Query> qs = u.inputs().stream().map(i -> prepare(i, mode, shared)).toList();
             return new HostQuery(qs, rs -> ResultOps.union(rs));
         }
         if (plan instanceof PlanNode.Join j && ResultOps.producesResult(j.probe()) && (j.probeKeys().isEmpty() || ResultOps.producesResult(j.build()))) {
             // Both sides are results: a join on the host.
-            List<Query> qs = List.of(prepare(j.probe(), mode), prepare(j.build(), mode));
+            List<Query> qs = List.of(prepare(j.probe(), mode, shared), prepare(j.build(), mode, shared));
             return new HostQuery(qs, rs -> ResultOps.hashJoin(rs.get(0), rs.get(1), j));
         }
         PlanNode.Aggregate single = ResultOps.isResultOp(plan) ? null : Singles.find(plan);
         if (single != null) {
-            Query q = prepare(Singles.rewrite(plan), mode);
+            Query q = prepare(Singles.rewrite(plan), mode, shared);
             return new Query() {
                 @Override
                 public Result execute() {
@@ -118,7 +190,7 @@ public final class Engine implements AutoCloseable {
             };
         }
         if (ResultOps.isResultOp(plan)) {
-            Query q = prepare(ResultOps.input(plan), mode);
+            Query q = prepare(ResultOps.input(plan), mode, shared);
             return new Query() {
                 @Override
                 public Result execute() {
@@ -134,7 +206,7 @@ public final class Engine implements AutoCloseable {
         var nullable = Nulls.columns(this, plan);
         Nulls.Split split = Nulls.split(plan, nullable);
         if (split != null) {
-            Query q = prepare(split.core(), mode);
+            Query q = prepare(split.core(), mode, shared);
             return new Query() {
                 @Override
                 public Result execute() {

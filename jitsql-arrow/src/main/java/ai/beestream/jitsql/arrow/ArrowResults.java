@@ -1,0 +1,175 @@
+package ai.beestream.jitsql.arrow;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.DateDayVector;
+import org.apache.arrow.vector.DecimalVector;
+import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.Float8Vector;
+import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.types.DateUnit;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import ai.beestream.jitsql.runtime.Result;
+
+/**
+ * A jitSQL {@link Result} as Apache Arrow vectors, for a host engine or client that takes columnar batches. Each
+ * column's Arrow type follows its values: integers and counts are {@code BIGINT}, exact sums {@code DECIMAL(38, s)}
+ * at the largest scale in the column, averages and other doubles {@code FLOAT8}, dates {@code DATE (day)} and
+ * strings {@code UTF8}. A column of integers and exact sums is a decimal; one that mixes doubles with other numbers
+ * is {@code FLOAT8}. NULLs are Arrow nulls; a column of only NULLs is {@code UTF8}.
+ *
+ * <pre>
+ * try (BufferAllocator a = new RootAllocator(); VectorSchemaRoot root = ArrowResults.toArrow(query.execute(), a)) {
+ *     ...
+ * }
+ * </pre>
+ */
+public final class ArrowResults {
+    private ArrowResults() {
+    }
+
+    /** {@code r} as a batch of vectors allocated from {@code allocator}; the caller closes it. */
+    public static VectorSchemaRoot toArrow(Result r, BufferAllocator allocator) {
+        int n = r.rows().size();
+        List<FieldVector> vectors = new ArrayList<>();
+        try {
+            for (int c = 0; c < r.columns().size(); c++) {
+                vectors.add(column(r, c, n, allocator));
+            }
+        } catch (RuntimeException e) {
+            vectors.forEach(FieldVector::close);
+            throw e;
+        }
+        VectorSchemaRoot root = new VectorSchemaRoot(vectors);
+        root.setRowCount(n);
+        return root;
+    }
+
+    private enum Kind { INTEGER, DECIMAL, DOUBLE, DATE, STRING }
+
+    private static FieldVector column(Result r, int c, int n, BufferAllocator allocator) {
+        String name = r.columns().get(c);
+        Kind kind = null;
+        int scale = 0;
+        for (Object[] row : r.rows()) {
+            Object v = row[c];
+            if (v == null) {
+                continue;
+            }
+            Kind k = switch (v) {
+                case Long l -> Kind.INTEGER;
+                case Integer i -> Kind.INTEGER;
+                case Short s -> Kind.INTEGER;
+                case Byte b -> Kind.INTEGER;
+                case BigDecimal d -> {
+                    scale = Math.max(scale, Math.max(0, d.scale()));
+                    yield Kind.DECIMAL;
+                }
+                case Double d -> Kind.DOUBLE;
+                case Float f -> Kind.DOUBLE;
+                case LocalDate d -> Kind.DATE;
+                case String s -> Kind.STRING;
+                default -> throw new IllegalArgumentException(name + ": a value of " + v.getClass().getName());
+            };
+            kind = kind == null ? k : merge(name, kind, k);
+        }
+        if (kind == null) {
+            kind = Kind.STRING;
+        }
+        switch (kind) {
+            case INTEGER -> {
+                BigIntVector v = new BigIntVector(name, allocator);
+                v.allocateNew(n);
+                for (int i = 0; i < n; i++) {
+                    Object x = r.rows().get(i)[c];
+                    if (x == null) {
+                        v.setNull(i);
+                    } else {
+                        v.set(i, ((Number) x).longValue());
+                    }
+                }
+                v.setValueCount(n);
+                return v;
+            }
+            case DECIMAL -> {
+                DecimalVector v = new DecimalVector(Field.nullable(name, new ArrowType.Decimal(38, scale, 128)), allocator);
+                v.allocateNew(n);
+                for (int i = 0; i < n; i++) {
+                    Object x = r.rows().get(i)[c];
+                    if (x == null) {
+                        v.setNull(i);
+                    } else {
+                        BigDecimal d = x instanceof BigDecimal b ? b : BigDecimal.valueOf(((Number) x).longValue());
+                        // Only widens the scale, so no digit is lost.
+                        v.set(i, d.setScale(scale, RoundingMode.UNNECESSARY));
+                    }
+                }
+                v.setValueCount(n);
+                return v;
+            }
+            case DOUBLE -> {
+                Float8Vector v = new Float8Vector(name, allocator);
+                v.allocateNew(n);
+                for (int i = 0; i < n; i++) {
+                    Object x = r.rows().get(i)[c];
+                    if (x == null) {
+                        v.setNull(i);
+                    } else {
+                        v.set(i, ((Number) x).doubleValue());
+                    }
+                }
+                v.setValueCount(n);
+                return v;
+            }
+            case DATE -> {
+                DateDayVector v = new DateDayVector(name, FieldType.nullable(new ArrowType.Date(DateUnit.DAY)), allocator);
+                v.allocateNew(n);
+                for (int i = 0; i < n; i++) {
+                    Object x = r.rows().get(i)[c];
+                    if (x == null) {
+                        v.setNull(i);
+                    } else {
+                        v.set(i, Math.toIntExact(((LocalDate) x).toEpochDay()));
+                    }
+                }
+                v.setValueCount(n);
+                return v;
+            }
+            default -> {
+                VarCharVector v = new VarCharVector(name, allocator);
+                v.allocateNew(n);
+                for (int i = 0; i < n; i++) {
+                    Object x = r.rows().get(i)[c];
+                    if (x == null) {
+                        v.setNull(i);
+                    } else {
+                        v.setSafe(i, ((String) x).getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+                v.setValueCount(n);
+                return v;
+            }
+        }
+    }
+
+    private static Kind merge(String name, Kind a, Kind b) {
+        if (a == b) {
+            return a;
+        }
+        boolean numA = a == Kind.INTEGER || a == Kind.DECIMAL || a == Kind.DOUBLE;
+        boolean numB = b == Kind.INTEGER || b == Kind.DECIMAL || b == Kind.DOUBLE;
+        if (!numA || !numB) {
+            throw new IllegalArgumentException(name + ": values of " + a + " and " + b);
+        }
+        return a == Kind.DOUBLE || b == Kind.DOUBLE ? Kind.DOUBLE : Kind.DECIMAL;
+    }
+}
