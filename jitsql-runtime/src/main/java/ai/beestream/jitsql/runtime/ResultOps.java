@@ -173,94 +173,155 @@ final class ResultOps {
     static Result aggregate(Result r, List<String> groupBy, List<Agg> aggs) {
         int[] g = groupBy.stream().mapToInt(c -> index(r, c)).toArray();
         List<Expr> args = aggs.stream().map(a -> a.arg() == null ? null : resolve(a.arg(), r)).toList();
-        Map<List<Object>, Acc[]> groups = new java.util.LinkedHashMap<>();
-        Map<List<Object>, Object[]> keys = new HashMap<>();
+        // An argument that is a column is read by its position, not looked up by name on every row.
+        int[] at = new int[args.size()];
+        for (int i = 0; i < at.length; i++) {
+            at[i] = args.get(i) instanceof Expr.Col c ? index(r, c.name()) : -1;
+        }
+        Map<Object, Group> groups = new java.util.LinkedHashMap<>();
         for (Object[] row : r.rows()) {
-            List<Object> key = new ArrayList<>();
-            Object[] values = new Object[g.length];
-            for (int i = 0; i < g.length; i++) {
-                values[i] = row[g[i]];
-                key.add(keyOf(row[g[i]]));
-            }
-            keys.putIfAbsent(key, values);
-            Acc[] acc = groups.computeIfAbsent(key, k -> {
-                Acc[] a = new Acc[aggs.size()];
-                for (int i = 0; i < a.length; i++) {
-                    a[i] = new Acc();
+            Object key;
+            if (g.length == 1) {
+                key = keyOf(row[g[0]]);
+            } else {
+                List<Object> k = new ArrayList<>(g.length);
+                for (int c : g) {
+                    k.add(keyOf(row[c]));
                 }
-                return a;
-            });
-            for (int i = 0; i < aggs.size(); i++) {
-                acc[i].add(args.get(i) == null ? Boolean.TRUE : eval(args.get(i), r, row));
+                key = k;
+            }
+            Group group = groups.get(key);
+            if (group == null) {
+                group = new Group(row, g, aggs);
+                groups.put(key, group);
+            }
+            for (int i = 0; i < at.length; i++) {
+                Expr a = args.get(i);
+                group.acc[i].add(a == null ? Boolean.TRUE : at[i] >= 0 ? row[at[i]] : eval(a, r, row));
             }
         }
         if (groups.isEmpty() && groupBy.isEmpty()) {
-            Acc[] a = new Acc[aggs.size()];
-            for (int i = 0; i < a.length; i++) {
-                a[i] = new Acc();
-            }
-            groups.put(List.of(), a);
-            keys.put(List.of(), new Object[0]);
+            groups.put(List.of(), new Group(new Object[0], g, aggs));
         }
-        List<Object[]> rows = new ArrayList<>();
-        groups.forEach((key, acc) -> {
+        List<Object[]> rows = new ArrayList<>(groups.size());
+        for (Group group : groups.values()) {
             Object[] o = new Object[groupBy.size() + aggs.size()];
-            System.arraycopy(keys.get(key), 0, o, 0, groupBy.size());
+            System.arraycopy(group.values, 0, o, 0, groupBy.size());
             for (int i = 0; i < aggs.size(); i++) {
-                o[groupBy.size() + i] = acc[i].result(aggs.get(i).func());
+                o[groupBy.size() + i] = group.acc[i].result();
             }
             rows.add(o);
-        });
+        }
         List<String> cols = new ArrayList<>(groupBy);
         aggs.forEach(a -> cols.add(a.name()));
         return new Result(cols, rows);
     }
 
-    /** One aggregate of one group, on the host: NULLs are skipped. */
+    /** One group of a host aggregate: its first row's group values and one accumulator per aggregate. */
+    private static final class Group {
+        final Object[] values;
+        final Acc[] acc;
+
+        Group(Object[] row, int[] g, List<Agg> aggs) {
+            values = new Object[g.length];
+            for (int i = 0; i < g.length; i++) {
+                values[i] = row[g[i]];
+            }
+            acc = new Acc[aggs.size()];
+            for (int i = 0; i < acc.length; i++) {
+                acc[i] = new Acc(aggs.get(i).func());
+            }
+        }
+    }
+
+    /**
+     * One aggregate of one group, on the host: NULLs are skipped. It does only its own function's work. Sums
+     * of {@code Long} values stay in a {@code long} until one would overflow or a value of another type comes.
+     */
     private static final class Acc {
+        final Agg.Func func;
         long n;
-        BigDecimal sum = BigDecimal.ZERO;
+        long longSum;
+        BigDecimal sum;
         BigDecimal squares = BigDecimal.ZERO;
         Object min;
         Object max;
         Set<Object> distinct;
+
+        Acc(Agg.Func func) {
+            this.func = func;
+        }
 
         void add(Object v) {
             if (v == null) {
                 return;
             }
             n++;
-            if (v instanceof Number) {
-                BigDecimal x = num(v);
-                sum = sum.add(x);
-                squares = squares.add(x.multiply(x));
-            }
-            if (!(v instanceof Boolean)) {
-                if (min == null || compare(v, min) < 0) {
-                    min = v;
+            switch (func) {
+                case COUNT -> {
                 }
-                if (max == null || compare(v, max) > 0) {
-                    max = v;
+                case SUM, AVG, STDDEV_SAMP -> {
+                    if (v instanceof Number) {
+                        addNumber(v);
+                        if (func == Agg.Func.STDDEV_SAMP) {
+                            BigDecimal x = num(v);
+                            squares = squares.add(x.multiply(x));
+                        }
+                    }
                 }
-                if (distinct == null) {
-                    distinct = new HashSet<>();
+                case MIN -> {
+                    if (!(v instanceof Boolean) && (min == null || compare(v, min) < 0)) {
+                        min = v;
+                    }
                 }
-                distinct.add(keyOf(v));
+                case MAX -> {
+                    if (!(v instanceof Boolean) && (max == null || compare(v, max) > 0)) {
+                        max = v;
+                    }
+                }
+                case COUNT_DISTINCT -> {
+                    if (!(v instanceof Boolean)) {
+                        if (distinct == null) {
+                            distinct = new HashSet<>();
+                        }
+                        distinct.add(keyOf(v));
+                    }
+                }
+                case MIXED, SINGLE -> throw new UnsupportedOperationException(func + " over a result");
             }
         }
 
-        Object result(Agg.Func f) {
-            return switch (f) {
+        private void addNumber(Object v) {
+            if (sum == null && v instanceof Long l) {
+                long s = longSum + l;
+                if (((longSum ^ s) & (l ^ s)) >= 0) {
+                    longSum = s;
+                    return;
+                }
+            }
+            if (sum == null) {
+                sum = BigDecimal.valueOf(longSum);
+            }
+            sum = sum.add(num(v));
+        }
+
+        /** The sum of the numbers added: exact, at the largest scale among them and never below 0. */
+        private BigDecimal total() {
+            return sum == null ? BigDecimal.valueOf(longSum) : sum;
+        }
+
+        Object result() {
+            return switch (func) {
                 case COUNT -> n;
-                case SUM -> n == 0 ? null : sum;
-                case AVG -> n == 0 ? null : sum.divide(BigDecimal.valueOf(n), MathContext.DECIMAL64).doubleValue();
+                case SUM -> n == 0 ? null : total();
+                case AVG -> n == 0 ? null : total().divide(BigDecimal.valueOf(n), MathContext.DECIMAL64).doubleValue();
                 case MIN -> min;
                 case MAX -> max;
                 case COUNT_DISTINCT -> distinct == null ? 0L : (long) distinct.size();
                 case STDDEV_SAMP -> n < 2 ? null
-                        : Math.sqrt(squares.subtract(sum.multiply(sum).divide(BigDecimal.valueOf(n), MathContext.DECIMAL128))
+                        : Math.sqrt(squares.subtract(total().multiply(total()).divide(BigDecimal.valueOf(n), MathContext.DECIMAL128))
                                 .divide(BigDecimal.valueOf(n - 1), MathContext.DECIMAL128).max(BigDecimal.ZERO).doubleValue());
-                case MIXED, SINGLE -> throw new UnsupportedOperationException(f + " over a result");
+                case MIXED, SINGLE -> throw new UnsupportedOperationException(func + " over a result");
             };
         }
     }
@@ -430,6 +491,9 @@ final class ResultOps {
     /** A value as a join or group key: numbers equal by value whatever their Java type. */
     /** A number in one form for every scale: no trailing zeros, and never a negative scale (5270, not 5.27E+3). */
     private static BigDecimal number(BigDecimal b) {
+        if (b.scale() == 0) {
+            return b;
+        }
         BigDecimal n = b.stripTrailingZeros();
         return n.scale() < 0 ? n.setScale(0) : n;
     }
@@ -438,8 +502,8 @@ final class ResultOps {
         return switch (v) {
             case null -> null;
             case BigDecimal b -> number(b);
-            case Long l -> number(BigDecimal.valueOf(l));
-            case Integer i -> number(BigDecimal.valueOf(i));
+            case Long l -> BigDecimal.valueOf(l);
+            case Integer i -> BigDecimal.valueOf(i);
             case Double d -> number(BigDecimal.valueOf(d));
             default -> v;
         };
@@ -567,12 +631,12 @@ final class ResultOps {
                         case "count" -> Agg.Func.COUNT;
                         default -> throw new UnsupportedOperationException("window function " + w.func());
                     };
-                    Acc acc = new Acc();
+                    Acc acc = new Acc(f);
                     if (order == null) {
                         for (int i : rowsOf) {
                             acc.add(arg == null ? Boolean.TRUE : eval(arg, r, r.rows().get(i)));
                         }
-                        Object v = acc.result(f);
+                        Object v = acc.result();
                         for (int i : rowsOf) {
                             out[i] = v;
                         }
@@ -581,7 +645,7 @@ final class ResultOps {
                     for (int i = 0; i < n; i++) {
                         acc.add(arg == null ? Boolean.TRUE : eval(arg, r, r.rows().get(rowsOf.get(i))));
                         if (w.rows()) {
-                            out[rowsOf.get(i)] = acc.result(f);
+                            out[rowsOf.get(i)] = acc.result();
                             continue;
                         }
                         // RANGE: the row's peers are in its frame; they all take the value after the last.
@@ -590,7 +654,7 @@ final class ResultOps {
                             last++;
                             acc.add(arg == null ? Boolean.TRUE : eval(arg, r, r.rows().get(rowsOf.get(last))));
                         }
-                        Object v = acc.result(f);
+                        Object v = acc.result();
                         for (int k = i; k <= last; k++) {
                             out[rowsOf.get(k)] = v;
                         }
@@ -650,16 +714,23 @@ final class ResultOps {
         }
         List<String> cols = new ArrayList<>(r.columns());
         cols.addAll(added);
-        List<Object[]> rows = new ArrayList<>();
+        // Each found row's added columns, in order, read once rather than by name for every result row.
+        Map<Long, Object[]> values = new HashMap<>(found.size() * 2);
+        found.forEach((key, m) -> {
+            Object[] v = new Object[added.size()];
+            for (int i = 0; i < v.length; i++) {
+                v[i] = m.get(added.get(i));
+            }
+            values.put(key, v);
+        });
+        List<Object[]> rows = new ArrayList<>(r.rows().size());
         for (Object[] row : r.rows()) {
-            Map<String, Object> m = row[k] == null ? null : found.get(((Number) row[k]).longValue());
-            if (m == null) {
+            Object[] v = row[k] == null ? null : values.get(((Number) row[k]).longValue());
+            if (v == null) {
                 continue;
             }
             Object[] o = java.util.Arrays.copyOf(row, cols.size());
-            for (int i = 0; i < added.size(); i++) {
-                o[row.length + i] = m.get(added.get(i));
-            }
+            System.arraycopy(v, 0, o, row.length, v.length);
             rows.add(o);
         }
         return new Result(cols, rows);

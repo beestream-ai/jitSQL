@@ -327,15 +327,15 @@ final class JoinPlan {
 
     /**
      * Adds a batch's distinct-count tasks to {@code g}: reset the row states and flags, the insert rounds, and a
-     * count of rows left out (into {@code flags[1]}, which the graph copies back). {@code params} holds the
-     * batch's rows; returns the flags.
+     * count of rows left out (into {@code flags[1]}, which the graph copies back; {@code flags[2]} marks the set
+     * full). {@code params} holds the batch's rows; returns the flags.
      */
     IntArray addDistinctProbe(Tasks t, Object[] in, LongArray set, LongArray cnt, int capRows, IntArray params) {
         IntArray pos = new IntArray(capRows);
-        IntArray flags = new IntArray(2);
+        IntArray flags = new IntArray(3);
         t.toDevice(pos, flags);
         t.fill("dpos", pos, WireType.I32, capRows, -1);
-        t.fill("dflags", flags, WireType.I32, 2, 0);
+        t.fill("dflags", flags, WireType.I32, 3, 0);
         List<Object> args = new ArrayList<>(Arrays.asList(in));
         args.addAll(List.of(set, pos, flags, params));
         Object[] a = args.toArray();
@@ -357,6 +357,11 @@ final class JoinPlan {
 
     /** Throws if a batch left rows out of the distinct-count set. */
     void checkDistinct(IntArray flags) {
+        if (flags.get(2) != 0) {
+            String what = distinct.accumulate != null ? "GROUP BY " + groupBy : "COUNT(DISTINCT) by " + groupBy;
+            throw new IllegalStateException(what + " over " + probe.table.def().name() + " has more groups than its hash table of " + (1 << distinct.bits)
+                    + " slots holds; a hash group-by holds at most " + (1 << 24) + " groups");
+        }
         if (flags.get(1) != 0) {
             throw new IllegalStateException(flags.get(1) + " rows found no slot in the " + (distinct.accumulate != null ? "group" : "COUNT(DISTINCT)") + " set in "
                     + DISTINCT_ROUNDS + " rounds");

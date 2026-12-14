@@ -1041,13 +1041,16 @@ public final class Tpcds {
     /**
      * {@code GROUP BY ROLLUP(keys)} over {@code base}, a result with columns {@code keys} and {@code sums}: the
      * sums re-added for each prefix of the keys, the rest NULL, with column {@code lochierarchy} the number of
-     * keys rolled up (0 for all keys kept).
+     * keys rolled up (0 for all keys kept). Each level sums the level below it rather than {@code base}, which
+     * gives the same sums from far fewer rows.
      */
     static PlanNode rollup(PlanNode base, List<String> keys, String... sums) {
         List<PlanNode> levels = new java.util.ArrayList<>();
+        Agg[] aggs = java.util.Arrays.stream(sums).map(c -> Agg.sum(c, col(c))).toArray(Agg[]::new);
+        PlanNode below = base;
         for (int l = 0; l <= keys.size(); l++) {
             List<String> kept = keys.subList(0, keys.size() - l);
-            Agg[] aggs = java.util.Arrays.stream(sums).map(c -> Agg.sum(c, col(c))).toArray(Agg[]::new);
+            PlanNode level = below.aggregate(kept, aggs);
             List<PlanNode.Out> outs = new java.util.ArrayList<>();
             for (String k : keys) {
                 outs.add(PlanNode.as(k, kept.contains(k) ? col(k) : nullValue()));
@@ -1056,7 +1059,8 @@ public final class Tpcds {
             for (String c : sums) {
                 outs.add(PlanNode.as(c, col(c)));
             }
-            levels.add(base.aggregate(kept, aggs).project(outs.toArray(PlanNode.Out[]::new)));
+            levels.add(level.project(outs.toArray(PlanNode.Out[]::new)));
+            below = level;
         }
         return PlanNode.unionAll(levels.toArray(PlanNode[]::new));
     }
@@ -2063,7 +2067,9 @@ public final class Tpcds {
     /**
      * Catalog orders in 1999 for some demographics, shipped more than five days after the sale, whose quantity
      * exceeded a warehouse's stock of the item that week. The sales (per item, week and quantity) and the stock
-     * (per item, week and warehouse) are device aggregates; they join on the host.
+     * (per item, week and warehouse) are device aggregates; they join on the host. The stock keeps only rows with
+     * less than 100 on hand: TPC-DS quantities are at most 100, so no other row can be below a sale's quantity.
+     * Without that filter the stock has 27M groups at SF10, more than the hash group-by holds.
      */
     public static PlanNode q72() {
         PlanNode sold = PlanNode.scan("date_dim").filter(eq(col("d_year"), lit(1999)));
@@ -2080,6 +2086,7 @@ public final class Tpcds {
                         Agg.sum("promo", when(isNull(col("pc")), lit(0), lit(1))), Agg.count("total_cnt"));
         PlanNode weeks = PlanNode.scan("date_dim").semiJoin(sold.derive("week99", col("d_week_seq")), "d_week_seq", "week99");
         PlanNode stock = PlanNode.scan("inventory")
+                .filter(lt(col("inv_quantity_on_hand"), lit(100)))
                 .join(weeks, "inv_date_sk", "d_date_sk")
                 .semiJoin(PlanNode.scan("catalog_sales").semiJoin(sold, "cs_sold_date_sk", "d_date_sk").aggregate(List.of("cs_item_sk"), Agg.count("n")),
                         "inv_item_sk", "cs_item_sk")

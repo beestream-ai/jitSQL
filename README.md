@@ -21,8 +21,8 @@ What it runs, every answer checked against DuckDB:
 - **TPC-H from SQL text** at SF1: all 22 through Calcite and through Spark, 20 through Flink. jitSQL runs
   11 to 13 of them whole and parts of 3 to 4 more; the host engine runs the rest.
 - **TPC-DS, all 99 queries,** as hand-written plans: in the CPU modes at SF1, and with the data resident on
-  the CPU at SF10 (97 of 99: q67 differs only by DuckDB's rounding of double sums, and q72 is left out for
-  its run time).
+  the CPU at SF10 (98 of 99: q67 differs only by DuckDB's rounding of double sums). All 99 take 96 s at
+  SF10 on a 12-core Mac.
 
 Headline numbers, TPC-H SF100 on an NVIDIA A100 with a 128-core Arm host (DuckDB 2.0.1 with 128 threads, the
 same Parquet files; details in [Performance](#performance)):
@@ -416,8 +416,11 @@ restrictions:
   (names, descriptions, addresses) reach the output.
 - An aggregate over a result supports every function, NULL-aware.
 
-`INTERSECT` and `EXCEPT` are semi and anti joins of distinct results. `ROLLUP` is a union of aggregates of
-one result, one per prefix of its keys; `Tpcds.rollup` builds it.
+`INTERSECT` and `EXCEPT` are semi and anti joins of distinct results. `ROLLUP` is a union of aggregates,
+one per prefix of its keys, each summing the level below it; `Tpcds.rollup` builds it.
+
+Aggregates over a result do only their own function's work, and keep sums of integers in a `long` until one
+would overflow.
 
 ### Aggregates (`Agg`)
 
@@ -663,13 +666,15 @@ runners in `scripts/` and `spike/scripts/`.
   - No `MAX` as a build.
   - `MIN` and `MIXED` only as join builds over 32-bit values.
 - **Collecting every group** (no limit) keeps at most 2M groups, and fails rather than drop any.
-- **Hash group-by:** its group columns must pack into 62 bits, and it holds at most 2^24 (16.7M) groups,
-  failing rather than dropping any. It is checked in the CPU modes; its GPU run is not yet verified.
+- **Hash group-by:** its group columns must pack into 62 bits, and it holds at most 2^24 (16.7M) groups.
+  With more, it fails within seconds with "has more groups than its hash table of ... slots holds", rather
+  than dropping any: a row that walks more than 1,024 slots marks the table full. It is checked in the CPU
+  modes; its GPU run is not yet verified.
 - **Repeated subplans:** a result used more than once (equal plan parts, such as a rollup's levels or a
-  self-join of a result) is computed once per run. Parts inside one device pipeline are not shared, and the
-  host still aggregates every rollup level from the shared result. A few TPC-DS queries stay slow: on a
-  12-core Mac at SF10 with data resident q67 takes 27 s, q75 19 s and q78 13 s, and q72 runs for hours;
-  DuckDB takes 11.5 s for all of TPC-DS at SF10 on 128 cores.
+  self-join of a result) is computed once per run. Parts inside one device pipeline are not shared. A few
+  TPC-DS queries stay slow, mostly in host work over large results: on a 12-core Mac at SF10 with data
+  resident q78 takes 9.5 s, q67 9.4 s, q75 8.8 s and q51 6.1 s; DuckDB takes 11.5 s for all of TPC-DS at
+  SF10 on 128 cores.
 - **Checked scale:** TPC-DS answers are checked at SF1 in the CPU modes and at SF10 with the data resident
   on the CPU; the GPU modes are not checked yet.
 - **NULL integers** need Parquet statistics, and a range that leaves room for NULL: a largest value below

@@ -26,6 +26,11 @@ import ai.beestream.jitsql.kernels.Params;
  * round, so {@link #count} counts a pair only at its first slot along its walk. {@link #unplaced} counts rows
  * still out after the rounds, which the host checks is zero.
  *
+ * <p>A walk stops after {@link #MAX_WALK} slots. A set sized for its rows is at most half full, where walks
+ * are a few slots long; a longer walk means the set is full, as when there are more groups than its slots.
+ * That walk raises the flags' full mark, after which no row walks again, and accumulating is skipped once a
+ * row is left out, so a full set ends in an error from the host rather than in walks of the whole set.
+ *
  * <p>Parameters of {@link #claim}, {@link #verify} and {@link #unplaced}: the inputs, the set
  * ({@code LongArray}, {@link #EMPTY} for a free slot), the row states ({@code IntArray}: -1 before the first
  * round, the slot last written, -2 once in), the flags ({@code IntArray}), then the {@code IntArray}
@@ -41,6 +46,8 @@ public final class DistinctKernel {
     public final long[] cards;
     public final int groupCount;
     public final int bits;
+    /** The most slots a row walks in one claim; a longer walk marks the set full. */
+    public static final int MAX_WALK = 1024;
     public final Generated claim;
     public final Generated verify;
     public final Generated unplaced;
@@ -139,13 +146,13 @@ public final class DistinctKernel {
 
         this.claim = new Generated("DistinctClaim", "claim", types, names, head + gate.open()
                 + "                int s = pos.get(row);\n"
-                + "                if (s != -2) {\n"
+                + "                if (s != -2 && flags.get(2) == 0) {\n"
                 + "                    long key = " + key + ";\n"
                 + "                    if (s == -1) {\n"
                 + "                        s = " + hash + ";\n"
                 + "                    }\n"
                 + "                    boolean walk = true;\n"
-                + "                    for (int n = 0; n <= " + mask + " && walk; n++) {\n"
+                + "                    for (int n = 0; n < " + Math.min(mask + 1L, MAX_WALK) + " && walk; n++) {\n"
                 + "                        long x = t.get(s);\n"
                 + "                        if (x == key) {\n"
                 + "                            s = -2;\n"
@@ -156,6 +163,9 @@ public final class DistinctKernel {
                 + "                        } else {\n"
                 + "                            s = (s + 1) & " + mask + ";\n"
                 + "                        }\n"
+                + "                    }\n"
+                + "                    if (walk) {\n"
+                + "                        ctx.atomicAdd(flags, 2, 1);\n"
                 + "                    }\n"
                 + "                    pos.set(row, s);\n"
                 + "                }\n"
@@ -186,7 +196,7 @@ public final class DistinctKernel {
             this.accumulate = new Generated("GroupAdd", "accumulate", at, an, head + gate.open()
                     + "                long key = " + key + ";\n"
                     + "                int s = " + hash + ";\n"
-                    + "                boolean walk = true;\n"
+                    + "                boolean walk = flags.get(1) == 0;\n"
                     + "                for (int n = 0; n <= " + mask + " && walk; n++) {\n"
                     + "                    if (t.get(s) == key) {\n"
                     + adds
