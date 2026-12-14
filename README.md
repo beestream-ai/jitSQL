@@ -16,7 +16,7 @@
 
 # jitSQL: a JIT-compiled columnar query engine for GPUs and CPUs, in Java
 
-jitSQL runs analytical queries over Parquet files. It turns each query plan into Java kernels: one fused
+jitSQL runs analytical queries over Parquet files, Arrow batches or any other table source. It turns each query plan into Java kernels: one fused
 kernel per pipeline that filters, joins and aggregates in a single pass, specialised to the query's
 expressions and to the storage width of each column. [TornadoVM](https://github.com/beehive-lab/TornadoVM)
 compiles these kernels for the GPU. On the CPU the same kernels run on every core, with their row tests
@@ -39,6 +39,8 @@ What it runs, every answer checked against DuckDB:
 - **TPC-DS, all 99 queries,** as hand-written plans: in the CPU modes at SF1, and with the data resident on
   the CPU at SF10 (98 of 99: q67 differs only by DuckDB's rounding of double sums). All 99 take 96 s at
   SF10 on a 12-core Mac.
+- **TPC-H on an Apple GPU,** all 22 queries at SF1 through TornadoVM's Metal backend, in `RESIDENT` and
+  `STREAMED` mode (see [On an Apple GPU](#on-an-apple-gpu)).
 
 Headline numbers, TPC-H SF100 on an NVIDIA A100 with a 128-core Arm host (DuckDB 2.0.1 with 128 threads, the
 same Parquet files; details in [Performance](#performance)):
@@ -164,14 +166,14 @@ flowchart TB
 | `jitsql-columnar` | Logical types (`INTEGER`, `DATE`, `DECIMAL(s)`, `STRING`), table definitions and the catalog, dictionaries, column batches |
 | `jitsql-kernels` | Hand-written kernels that do not depend on the query: fills, chunked reductions, keeping columns on the device |
 | `jitsql-expr` | The expression IR with exact decimal typing and overflow checks; the kernel generators; the in-memory compiler and its cache; the host rewrite of kernels and their Vector API row tests |
-| `jitsql-parquet` | Parquet footers, statistics and dictionaries; a page decoder that checks and narrows each value to its column's width |
+| `jitsql-parquet` | Parquet footers, statistics and dictionaries; a page decoder that checks and narrows each value to its column's width; the `Table` interface the engine reads, and `TableSource` with `MemorySource` for tables that are not Parquet |
 | `jitsql-runtime` | The `PlanNode` API, the NULL rewrites, the planner, the GPU and CPU executors, and the host operators over results |
 | `jitsql-bench` | The TPC-H and TPC-DS schemas, all 22 and all 99 queries as plans, and a runner that times them and checks every answer |
 | `jitsql-calcite` | SQL through Apache Calcite: plan normalization, the translator from Calcite's algebra to `PlanNode`s, and Calcite running what jitSQL refuses |
 | `jitsql-flink` | Apache Flink batch Table API: the largest parts of a query that jitSQL runs, the rest on Flink |
 | `jitsql-spark` | Apache Spark SQL: a planner strategy that runs subtrees of a query on jitSQL |
 | `jitsql-kylin` | Apache Kylin models: aggregate SQL answered from the cuboid layouts' Parquet files |
-| `jitsql-arrow` | Results as Apache Arrow vectors |
+| `jitsql-arrow` | Tables read from Apache Arrow batches (`ArrowSource`), and results as Arrow vectors |
 
 ## Getting started
 
@@ -350,7 +352,10 @@ count, `MIN` and `MAX` of theirs. The query is rewritten to aggregate the smalle
 and jitSQL runs it on that layout's files. A query no layout answers throws
 `UnsupportedOperationException`, where Kylin would push it down to its query engine.
 
-### Arrow results
+### Arrow
+
+Arrow record batches can be a table's input: `engine.register(new ArrowSource(def, batches))` reads each
+batch as one split (see [Other table sources](#other-table-sources)). Results can be Arrow too:
 
 ```java
 try (BufferAllocator a = new RootAllocator(); VectorSchemaRoot batch = ArrowResults.toArrow(query.execute(), a)) {
@@ -668,6 +673,34 @@ What the numbers say:
   at SF100; the Parquet decoder is the bottleneck there, not the kernels.
 - Spark on the CPU is 2 to 25 times slower than DuckDB on the same files.
 
+### On an Apple GPU
+
+TPC-H at SF1 on a Mac's GPU through TornadoVM 8.2's Metal backend, medians of 9 runs after 2 warm-ups, in
+milliseconds. Every answer matches DuckDB's.
+
+| Query | `RESIDENT` | `STREAMED` | Query | `RESIDENT` | `STREAMED` |
+|---|---|---|---|---|---|
+| Q1 | 3.4 | 16.4 | Q12 | 2.7 | 11.9 |
+| Q2 | 10.9 | 18.6 | Q13 | 5.2 | 38.8 |
+| Q3 | 3.1 | 17.0 | Q14 | 1.8 | 14.9 |
+| Q4 | 2.3 | 10.1 | Q15 | 30.5 | 17.7 |
+| Q5 | 3.9 | 17.3 | Q16 | 8.9 | 15.1 |
+| Q6 | 1.3 | 10.7 | Q17 | 3.0 | 19.1 |
+| Q7 | 8.4 | 26.6 | Q18 | 8.3 | 16.8 |
+| Q8 | 4.2 | 23.9 | Q19 | 2.3 | 16.2 |
+| Q9 | 5.4 | 43.6 | Q20 | 15.2 | 35.1 |
+| Q10 | 2.6 | 16.1 | Q21 | 9.6 | 24.8 |
+| Q11 | 8.4 | 13.3 | Q22 | 2.8 | 12.5 |
+
+All 22 take 144 ms resident and 437 ms streamed. Q1, Q16, Q18 and Q20 varied by 20% to 75% between runs.
+Preparing a query takes 0.6 to 1.0 s. `DEVICE` mode needs NVIDIA's libcudf and does not run on Metal.
+
+The kernels are the same as on NVIDIA except for the size of the aggregate kernels' work-groups. A partial
+aggregate keeps every group's sums for every thread of a work-group in local memory: Q1's 36 sums at 128
+threads need 36 KB, and Metal allows 32 KB. Each aggregate kernel takes the largest work-group from 128
+down to 32 threads whose sums fit the device's local memory, and keeps them in global memory if none does.
+Devices with 48 KB or more, such as NVIDIA's, keep 128 threads.
+
 The raw tables for both scale factors are in `spike/results/all22-summary.md` (baselines) and come from the
 runners in `scripts/` and `spike/scripts/`.
 
@@ -742,8 +775,8 @@ runners in `scripts/` and `spike/scripts/`.
 - **Joins of results** on the host keep the probe side's column where both sides have a column of the same
   name; give non-key columns distinct names.
 - **Platforms:**
-  - The GPU modes are measured on NVIDIA GPUs through TornadoVM's CUDA (PTX) backend. TornadoVM's OpenCL
-    and Metal backends are not tested.
+  - The GPU modes are measured on NVIDIA GPUs through TornadoVM's CUDA (PTX) backend at SF10 and SF100,
+    and on Apple GPUs through its Metal backend for TPC-H at SF1 only. The OpenCL backend is not tested.
   - Device mode is CUDA only and needs libcudf 26.08.
 - **CPU vectorization:** only row tests are vectorized; hash probes and the rest of a kernel's body are
   scalar. The vector code needs more warm-up runs than scalar code.
@@ -774,6 +807,14 @@ q1 q2 ...`; `ai.beestream.jitsql.kylin.KylinBench` takes `--model JSON --index J
 --out DIR`. Put the module's `target/classes`, `target/test-classes` and `target/lib/*` on the class path.
 Flink and Spark also need `java.base` opened to them (`--add-opens java.base/java.lang=ALL-UNNAMED` and the
 other packages they name).
+
+On a Mac, the GPU modes run under TornadoVM's Metal SDK; turn off CUDA graphs, which are CUDA only:
+
+```bash
+java @$TORNADOVM_HOME/tornado-argfile -Xmx16g -Dtornado.device.memory=8GB --add-modules jdk.incubator.vector \
+    -cp "jitsql-bench/target/jitsql-bench-0.1.0-SNAPSHOT.jar:jitsql-bench/target/lib/*" ai.beestream.jitsql.bench.Bench \
+    --query 1 --sf 1 --data /data/tpch/sf1 --answers /data/answers/sf1 --mode resident --cuda-graph false
+```
 
 On a CUDA machine, `scripts/jitsql.sh` runs the bench under a TornadoVM SDK, and `scripts/core-check.sh`
 runs every query in every mode against DuckDB's answers. Both scripts describe their environment
