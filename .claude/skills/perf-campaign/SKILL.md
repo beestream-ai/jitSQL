@@ -1,6 +1,6 @@
 ---
 name: perf-campaign
-description: Define, run and report the jitSQL performance campaign, which compares every jitSQL mode against DuckDB, Apache Spark and Spark with the RAPIDS Accelerator, each in its fastest configuration, on TPC-H and TPC-DS at SF1, SF10 and SF100. Use when asked to plan, run, extend, resume or summarize this comparison, or to add an engine, query set or scale factor to it.
+description: Define, run and report the jitSQL performance campaign, which compares every jitSQL mode against DuckDB, Apache Spark and Spark with the RAPIDS Accelerator, each in its fastest configuration, on TPC-H and TPC-DS at SF1, SF10 and SF100, plus a CPU track that compares jitSQL's CPU modes with DuckDB and Spark CPU on CPU-only hosts with thread scaling. Use when asked to plan, run, extend, resume or summarize this comparison, or to add an engine, query set or scale factor to it.
 ---
 
 # jitSQL performance campaign
@@ -19,7 +19,8 @@ result.
 | jitSQL modes | `resident`, `streamed`, `device`, `cpu`, `cpu_resident` |
 | Baselines | DuckDB, Spark CPU, Spark + RAPIDS Accelerator (GPU) |
 
-That is 2 suites x 3 scale factors x 8 engine configurations, over 121 queries per scale factor.
+That is 2 suites x 3 scale factors x 8 engine configurations, over 121 queries per scale factor. The
+[CPU track](#cpu-track) adds CPU-only hosts and thread scaling for the CPU engines.
 
 Out of scope: Velox (CPU or cuDF) and jitSparkSql. Do not add them to tables or runs.
 
@@ -49,6 +50,41 @@ Before running on a host, check:
 - The GPU is idle apart from processes that only hold memory: `spike/scripts/machine_idle.sh gpu`.
 - No other benchmark or test job is running on the host. One experiment per machine, always. Hold the
   machine lock (`flock` on `$GPU_LOCK` from `spike/scripts/env.sh`) for the whole campaign.
+
+## CPU track
+
+The CPU track compares the engines that need no GPU: jitSQL `cpu` and `cpu_resident`, DuckDB and Spark CPU. It
+answers how jitSQL's generated CPU kernels compare when no accelerator is involved, and how each engine scales
+with cores. It uses the same suites, scale factors, data, answers, timing classes and correctness rules as the
+GPU campaign:
+
+- end to end from Parquet: jitSQL `cpu`, DuckDB over `read_parquet` views, Spark CPU reading Parquet
+- data in memory: jitSQL `cpu_resident`, DuckDB native tables, Spark CPU with cached tables
+
+### CPU hosts
+
+- caprica's Arm host (128 cores), so the CPU track lines up with the GPU tables
+- an x86-64 server (AVX-512 if available), because the Vector API code jitSQL generates depends on the vector
+  width
+- the Mac at SF1 and SF10 (Apple silicon, NEON)
+
+Name the CPU model, core count, SMT, memory and NUMA layout in `env.md`. Run with the GPU idle and the GPU
+engines stopped, so no GPU driver threads compete.
+
+### CPU runs
+
+- Fastest configuration first, as for the other engines: jitSQL `--threads` and `--batch-rows`, DuckDB
+  `threads`, Spark executors x cores. Thread counts include all cores, physical cores only (no SMT) and one NUMA
+  node.
+- Thread scaling at SF10 with each engine's frozen configuration otherwise: 1, 2, 4, 8, 16, ... up to all cores.
+  Report time and speed-up over 1 thread per query, and the geometric mean per thread count.
+- jitSQL Vector API on and off (`-Djitsql.cpuVector=false`) at the fastest thread count, so the report shows what
+  the vectorized predicates contribute.
+- jitSQL `cpu` time split into decode and kernel, from `decode_ms` and `kernel_ms` in Bench's JSON lines.
+- Pin each engine to the same cores with `taskset` (Linux) when a run uses fewer than all cores; on more than one
+  NUMA node, also run under `numactl --interleave=all` and keep the faster one in `configs.md`.
+- Spark CPU in `local[N]` for the scaling runs only (standalone cluster for the main table), so N maps to
+  threads one to one.
 
 ## Data and answers
 
@@ -171,11 +207,18 @@ give:
 - the queries each jitSQL mode wins and loses
 - the end-to-end jitSQL time split (decode, H2D, kernel, D2H) for the five slowest queries
 
+For the CPU track, add per host:
+
+- the CPU table for each (suite, scale factor, timing class), with the same summary rows
+- the thread-scaling plot and table (SF10) for each CPU engine
+- jitSQL `cpu` with and without the Vector API, and its decode/kernel split
+- jitSQL `cpu` and `cpu_resident` against jitSQL's GPU modes on the same host
+
 State the timing class and scope in every table caption. Do not compare an in-memory time with an end-to-end
 time.
 
 ## Done when
 
-- Every cell of the matrix has a time or a status.
+- Every cell of the matrix, and of the CPU track on each CPU host, has a time or a status.
 - Every timed cell's answer matches DuckDB's.
 - `env.md`, `configs.md` and the report are written, and the raw JSON lines are kept.
