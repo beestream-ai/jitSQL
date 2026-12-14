@@ -109,7 +109,7 @@ public final class Bench {
                             "{\"engine\":\"jitsql\",\"sf\":%s,\"query\":%d,\"mode\":\"%s\",\"cuda_graph\":%b,\"run\":%d,\"warmup\":%b,\"ms\":%.1f,"
                                     + "\"decode_ms\":%.1f,\"gpu_ms\":%.1f,\"h2d_ms\":%.1f,\"kernel_ms\":%.1f,\"d2h_ms\":%.1f,\"profiled\":%b,"
                                     + "\"prepare_ms\":%.0f,\"resident_mb\":%.0f,\"queries\":%d,\"check\":\"%s\"}",
-                            a.getOrDefault("sf", "0"), query, mode.name().toLowerCase(Locale.ROOT), o.cudaGraph(), run, run < warmup, t.total() / 1e6,
+                            a.getOrDefault("sf", "0"), query, mode.name().toLowerCase(Locale.ROOT), mode == Engine.Mode.RESIDENT && engine.cudaGraph(), run, run < warmup, t.total() / 1e6,
                             t.decode() / 1e6, t.gpu() / 1e6, t.h2d() / 1e6, t.kernel() / 1e6, t.d2h() / 1e6, o.profile(), prepareMs[i], residentMb,
                             queries.length, ok);
                     System.out.println(line);

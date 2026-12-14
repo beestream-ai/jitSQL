@@ -40,6 +40,8 @@ import uk.ac.manchester.tornado.api.types.arrays.LongArray;
 final class ResidentAggregate implements Query {
     private final AggregatePlan p;
     private final Options o;
+    /** Replay the plan as a CUDA graph: asked for, and the device is a CUDA one. */
+    private final boolean graph;
     private final TornadoExecutionPlan plan;
     private final LongArray out;
     private final Launch launch;
@@ -50,6 +52,7 @@ final class ResidentAggregate implements Query {
     ResidentAggregate(AggregatePlan p, Engine engine) {
         this.p = p;
         this.o = engine.options();
+        this.graph = engine.cudaGraph();
         int rows = Math.toIntExact(p.table.rows());
         long[] dns = new long[1];
         Batch batch = engine.deviceTables().load(p.table, p.columns, dns);
@@ -78,7 +81,7 @@ final class ResidentAggregate implements Query {
         gs.addWorkerGrid(name + ".reduce", rg);
         TornadoExecutionPlan ep = new TornadoExecutionPlan(g.snapshot()).withGridScheduler(gs)
                 .withDevice(TornadoExecutionPlan.getDevice(o.backend(), o.device())).withoutIntraPlanConcurrency();
-        if (o.cudaGraph()) {
+        if (graph) {
             ep = ep.withCUDAGraph();
         }
         plan = o.profile() ? ep.withProfiler(ProfilerMode.SILENT) : ep;

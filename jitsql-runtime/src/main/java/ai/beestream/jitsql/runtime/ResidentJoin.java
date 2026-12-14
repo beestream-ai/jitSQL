@@ -64,6 +64,8 @@ final class ResidentJoin implements Query {
 
     private final JoinPlan p;
     private final Options o;
+    /** Replay the plan as a CUDA graph: asked for, and the device is a CUDA one. */
+    private final boolean graph;
     private final TornadoExecutionPlan plan;
     final long decodeNs;
     private Timings last;
@@ -82,6 +84,7 @@ final class ResidentJoin implements Query {
     ResidentJoin(JoinPlan p, Engine engine) {
         this.p = p;
         this.o = engine.options();
+        this.graph = engine.cudaGraph();
 
         // Decode each table's needed columns once.
         Map<Table, Set<Column>> need = new LinkedHashMap<>();
@@ -185,7 +188,7 @@ final class ResidentJoin implements Query {
         batches.values().forEach(b -> engine.deviceTables().consume(g, b.arrays()));
         TornadoExecutionPlan ep = new TornadoExecutionPlan(g.snapshot()).withGridScheduler(gs)
                 .withDevice(TornadoExecutionPlan.getDevice(o.backend(), o.device())).withoutIntraPlanConcurrency();
-        if (o.cudaGraph()) {
+        if (graph) {
             ep = ep.withCUDAGraph();
         }
         plan = o.profile() ? ep.withProfiler(ProfilerMode.SILENT) : ep;
