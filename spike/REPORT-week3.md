@@ -1,3 +1,19 @@
+<!--
+  Copyright (c) 2026 Beestream Ltd.
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+
 # Spike week 3: joins (Q3, Q12) and device-resident mode
 
 Date: 2026-12-09. Host: caprica (128 × Neoverse-N1, A100 80 GB PCIe Gen4 x16), TornadoVM 8.2.0 (CUDA release build; first run on an 8.0.1 development build, see below),
