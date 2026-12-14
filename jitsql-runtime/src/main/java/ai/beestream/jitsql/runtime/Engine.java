@@ -27,6 +27,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import ai.beestream.jitsql.expr.AggregateKernel;
 import ai.beestream.jitsql.expr.Expr;
 import ai.beestream.jitsql.columnar.Batch;
 import ai.beestream.jitsql.columnar.Catalog;
@@ -70,6 +71,7 @@ public final class Engine implements AutoCloseable {
     private final Map<String, Table> tables = new ConcurrentHashMap<>();
     private final ExecutorService decodePool;
     private final DeviceTables deviceTables = new DeviceTables(this);
+    private volatile long deviceLocalMemory;
 
     public Engine(Catalog catalog, Path data, Options options) {
         this.catalog = catalog;
@@ -88,6 +90,26 @@ public final class Engine implements AutoCloseable {
 
     public Options options() {
         return options;
+    }
+
+    /**
+     * Local memory a work-group may use in {@code mode}: the device's, as TornadoVM reports it, for the device
+     * modes, and {@link AggregateKernel#DEFAULT_LOCAL_MEMORY} on the host.
+     */
+    long localMemory(Mode mode) {
+        if (mode == Mode.CPU || mode == Mode.CPU_RESIDENT) {
+            return AggregateKernel.DEFAULT_LOCAL_MEMORY;
+        }
+        long m = deviceLocalMemory;
+        if (m == 0) {
+            m = uk.ac.manchester.tornado.api.TornadoExecutionPlan.getDevice(options.backend(), options.device()).getPhysicalDevice()
+                    .getDeviceLocalMemorySize();
+            if (m <= 0) {
+                m = AggregateKernel.DEFAULT_LOCAL_MEMORY;
+            }
+            deviceLocalMemory = m;
+        }
+        return m;
     }
 
     /** Columns kept on the device for every resident query of this engine. */
@@ -303,7 +325,7 @@ public final class Engine implements AutoCloseable {
     private Query prepareCore(PlanNode plan, Mode mode) {
         boolean cpu = mode == Mode.CPU || mode == Mode.CPU_RESIDENT;
         if (mode == Mode.DEVICE || cpu || JoinPlan.hasJoin(plan) || wideGroups(plan)) {
-            JoinPlan j = JoinPlan.of(plan, this);
+            JoinPlan j = JoinPlan.of(plan, this, localMemory(mode));
             Query q = switch (mode) {
                 case RESIDENT -> new ResidentJoin(j, this);
                 case STREAMED -> new StreamedJoin(j, this);
@@ -327,7 +349,7 @@ public final class Engine implements AutoCloseable {
                 }
             };
         }
-        AggregatePlan p = AggregatePlan.of(plan, this);
+        AggregatePlan p = AggregatePlan.of(plan, this, localMemory(mode));
         return switch (mode) {
             case RESIDENT -> new ResidentAggregate(p, this);
             case STREAMED -> new StreamedAggregate(p, this);

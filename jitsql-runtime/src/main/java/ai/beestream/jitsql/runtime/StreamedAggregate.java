@@ -117,7 +117,8 @@ final class StreamedAggregate implements Query {
         this.p = p;
         this.engine = engine;
         this.o = engine.options();
-        this.rowsPerThread = o.rowsPerThread() > 0 ? o.rowsPerThread() : 32;
+        // Many groups need more rows per thread, or the per-thread partial sums outgrow one array.
+        this.rowsPerThread = o.rowsPerThread() > 0 ? o.rowsPerThread() : Launch.rowsPerThread(o.batchRows(), 32, p.kernel);
         for (Table.RowGroup rg : p.table.rowGroups()) {
             if (rg.rows() > o.batchRows()) {
                 throw new IllegalArgumentException("a row group of " + rg.rows() + " rows exceeds the batch of " + o.batchRows() + " rows");

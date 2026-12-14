@@ -83,6 +83,14 @@ class AggregateKernelTest {
         assertNotNull(KernelCompiler.compile(AggregateKernel.PACKAGE + "." + k.className, k.source));
         // group of (A, F) is codes (2, 1): 2 * 2 + 1
         assertEquals(List.of(2L, 1L), java.util.Arrays.stream(k.keyValues(5)).boxed().toList());
+
+        // A device with 48 KB or more keeps 128 threads; one with 32 KB (Apple GPUs) halves the work-group.
+        assertEquals(128, AggregateKernel.generate(spec, 96 * 1024).local);
+        AggregateKernel small = AggregateKernel.generate(spec, 32 * 1024);
+        assertEquals(AggregateKernel.Variant.SHARED, small.variant);
+        assertEquals(64, small.local);
+        assertTrue(small.source.contains("allocateLongLocalArray(" + 36 * 64 + ")"), small.source);
+        assertEquals(AggregateKernel.Variant.GLOBAL, AggregateKernel.generate(spec, 8 * 1024).variant);
     }
 
     @Test

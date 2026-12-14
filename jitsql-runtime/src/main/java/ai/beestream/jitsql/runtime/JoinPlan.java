@@ -302,6 +302,8 @@ final class JoinPlan {
     }
 
     final Engine engine;
+    /** Local memory a work-group may use on the device the plan runs on. */
+    final long localMemory;
     /** Builds in execution order: a build's inner joins come before it. */
     final List<Stage> stages = new ArrayList<>();
     final Pipeline probe;
@@ -405,8 +407,9 @@ final class JoinPlan {
     int[] avgSum;
     List<TopNKernel.Order> topOrder;
 
-    private JoinPlan(Engine engine, PlanNode plan) {
+    private JoinPlan(Engine engine, PlanNode plan, long localMemory) {
         this.engine = engine;
+        this.localMemory = localMemory;
         PlanNode n = plan;
         int lim = -1;
         if (n instanceof PlanNode.Limit l) {
@@ -476,7 +479,7 @@ final class JoinPlan {
         // HAVING with LIMIT must filter before the limit: the hash group-by does that.
         if (small && groups <= (1 << 20) && !(having != null && limit >= 0)) {
             sink = Sink.DENSE;
-            denseKernel = AggregateKernel.generate(new AggregateKernel.Spec(probe.inputs, probe.predicate, keys, sums.sums()));
+            denseKernel = AggregateKernel.generate(new AggregateKernel.Spec(probe.inputs, probe.predicate, keys, sums.sums()), localMemory);
             dense = new AggregatePlan(probe.table, probe.inputs.columns(), denseKernel, aggs, groupBy, sortBy, sums.slotOf());
             dense.limit = limit;
             return;
@@ -554,8 +557,8 @@ final class JoinPlan {
         return sink == Sink.DENSE ? having : null;
     }
 
-    static JoinPlan of(PlanNode plan, Engine engine) {
-        return new JoinPlan(engine, plan);
+    static JoinPlan of(PlanNode plan, Engine engine, long localMemory) {
+        return new JoinPlan(engine, plan, localMemory);
     }
 
     static boolean hasJoin(PlanNode n) {
