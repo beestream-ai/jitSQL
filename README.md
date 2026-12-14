@@ -369,6 +369,13 @@ try (BufferAllocator a = new RootAllocator(); VectorSchemaRoot batch = ArrowResu
 exact sums `DECIMAL(38, s)` at the column's largest scale, averages `FLOAT8`, dates `DATE` and strings
 `UTF8`, with NULLs as Arrow nulls.
 
+A group-by returns its result as columns rather than rows: one primitive array per output column
+(`Result.values(c)`: integers, dates and exact decimals as `long[]`, averages as `double[]`, strings as
+dictionary codes), and `Result.columnar()` says so. `rows()` builds row objects only when called, and a sort,
+limit or column selection over the result reorders the arrays instead. `toArrow` copies such a result
+straight from its arrays: at 1.5 million groups on a 12-core Mac it takes 10 ms, where building the rows and
+converting them took about 30 ms and 45 to 60 ms.
+
 ### The plan contract
 
 A host engine with its own planner can also build `PlanNode` trees directly:
@@ -404,8 +411,9 @@ A host engine with its own planner can also build `PlanNode` trees directly:
 - **Table sources in the integrations.** The engine reads any `TableSource` (see
   [Other table sources](#other-table-sources)), but the Calcite, Flink, Spark and Kylin modules still
   point it at Parquet directories; passing the host's own batches through a source is not wired in yet.
-- **Columnar results.** The engine builds results as rows; `jitsql-arrow` converts them to Arrow vectors,
-  so a host that takes Arrow gets columns, but large outputs are still boxed once on the way.
+- **Columnar results after host steps.** A group-by's result stays as columns through a sort, limit or
+  column selection; any other step over it on the host (expressions, filters, joins of results, windows)
+  works on rows, built on first use.
 - **Statistics.** jitSQL sizes each column from the files' statistics, and a value outside that range
   fails the query rather than widen the column.
 

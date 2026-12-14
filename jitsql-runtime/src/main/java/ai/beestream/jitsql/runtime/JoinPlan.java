@@ -331,20 +331,29 @@ final class JoinPlan {
         if (distinct.accumulate != null) {
             return finishGrouped(cnt);
         }
-        List<Object[]> rows = new ArrayList<>();
-        for (int g = 0; g < cnt.length; g++) {
+        int n = 0;
+        for (long c : cnt) {
+            if (c != 0) {
+                n++;
+            }
+        }
+        long[][] raw = new long[groupBy.size()][n];
+        long[] counts = new long[n];
+        for (int g = 0, j = 0; g < cnt.length; g++) {
             if (cnt[g] == 0) {
                 continue;
             }
-            Object[] row = new Object[groupBy.size() + 1];
             for (int i = 0; i < groupBy.size(); i++) {
-                row[i] = AggregatePlan.value(distinct.groups.get(i), distinct.groupValue(g, i));
+                raw[i][j] = distinct.groupValue(g, i);
             }
-            row[groupBy.size()] = cnt[g];
-            rows.add(row);
+            counts[j++] = cnt[g];
         }
-        List<String> cols = outputColumns();
-        return new Result(cols, AggregatePlan.sortAndLimit(rows, cols, sortBy, limit));
+        List<Result.Values> values = new ArrayList<>();
+        for (int i = 0; i < groupBy.size(); i++) {
+            values.add(AggregatePlan.column(distinct.groups.get(i), raw[i]));
+        }
+        values.add(new Result.Longs(counts, null, Result.Kind.INTEGER, 0));
+        return AggregatePlan.sortAndLimit(Result.ofColumns(outputColumns(), values, n), sortBy, limit);
     }
 
     /**
@@ -522,37 +531,49 @@ final class JoinPlan {
         DistinctKernel k = distinct;
         int cap = 1 << k.bits;
         AggregatePlan.Sums sums = AggregatePlan.sums(aggs);
-        List<Object[]> rows = new ArrayList<>();
+        int n = 0;
         for (int s = 0; s < cap; s++) {
-            long key = cnt[(k.slots << k.bits) + s];
-            long count = cnt[s];
-            if (key == DistinctKernel.EMPTY || count == 0) {
-                continue;
+            if (cnt[(k.slots << k.bits) + s] != DistinctKernel.EMPTY && cnt[s] != 0) {
+                n++;
             }
-            Object[] row = new Object[groupBy.size() + aggs.size()];
-            for (int i = 0; i < groupBy.size(); i++) {
-                row[i] = AggregatePlan.value(k.groups.get(i), k.groupValue(key, i));
-            }
-            for (int i = 0; i < aggs.size(); i++) {
-                Agg agg = aggs.get(i);
-                int slot = sums.slotOf()[i];
-                Object v;
-                if (agg.func() == Agg.Func.COUNT) {
-                    v = count;
-                } else {
-                    BigDecimal sum = BigDecimal.valueOf(cnt[(slot << k.bits) + s], k.sumScales[slot - 1]);
-                    v = agg.func() == Agg.Func.SUM ? sum : sum.divide(BigDecimal.valueOf(count), MathContext.DECIMAL64).doubleValue();
-                }
-                row[groupBy.size() + i] = v;
-            }
-            rows.add(row);
         }
-        List<String> cols = outputColumns();
-        Result r = new Result(cols, rows);
+        int[] slots = new int[n];
+        for (int s = 0, j = 0; s < cap; s++) {
+            if (cnt[(k.slots << k.bits) + s] != DistinctKernel.EMPTY && cnt[s] != 0) {
+                slots[j++] = s;
+            }
+        }
+        long[] counts = new long[n];
+        long[][] raw = new long[groupBy.size()][n];
+        for (int j = 0; j < n; j++) {
+            int s = slots[j];
+            long key = cnt[(k.slots << k.bits) + s];
+            counts[j] = cnt[s];
+            for (int i = 0; i < groupBy.size(); i++) {
+                raw[i][j] = k.groupValue(key, i);
+            }
+        }
+        List<Result.Values> values = new ArrayList<>();
+        for (int i = 0; i < groupBy.size(); i++) {
+            values.add(AggregatePlan.column(k.groups.get(i), raw[i]));
+        }
+        for (int i = 0; i < aggs.size(); i++) {
+            Agg agg = aggs.get(i);
+            int slot = sums.slotOf()[i];
+            long[] sum = null;
+            if (agg.func() != Agg.Func.COUNT) {
+                sum = new long[n];
+                for (int j = 0; j < n; j++) {
+                    sum[j] = cnt[(slot << k.bits) + slots[j]];
+                }
+            }
+            values.add(AggregatePlan.aggColumn(agg.func(), counts, sum, agg.func() == Agg.Func.COUNT ? 0 : k.sumScales[slot - 1]));
+        }
+        Result r = Result.ofColumns(outputColumns(), values, n);
         if (having != null) {
             r = ResultOps.filter(r, having);
         }
-        return new Result(cols, AggregatePlan.sortAndLimit(new ArrayList<>(r.rows()), cols, sortBy, limit));
+        return AggregatePlan.sortAndLimit(r, sortBy, limit);
     }
 
     /** The {@code HAVING} condition the host applies to the result (few groups), or null. */
@@ -1135,37 +1156,43 @@ final class JoinPlan {
     /** The result from the top-N candidates: {@code cand[i]} key indexes, {@code vals} their values. */
     Result finishKeyed(int[] cand, long[] vals) {
         int total = vals.length / top.values;
-        List<Object[]> rows = new ArrayList<>();
         Column key = keyed.key;
         int slot0 = 1 + deps.size();
-        for (int i : bestCandidates(cand, vals, total)) {
-            Object[] row = new Object[groupBy.size() + aggs.size()];
-            for (int g = 0; g < groupBy.size(); g++) {
-                String name = groupBy.get(g);
-                if (name.equals(key.name())) {
-                    row[g] = AggregatePlan.value(key, vals[i]);
-                } else {
-                    int d = deps.indexOf(inputColumn(name));
-                    row[g] = AggregatePlan.value(deps.get(d), vals[(1 + d) * total + i]);
-                }
+        int[] best = bestCandidates(cand, vals, total);
+        int n = best.length;
+        List<Result.Values> values = new ArrayList<>();
+        for (int g = 0; g < groupBy.size(); g++) {
+            String name = groupBy.get(g);
+            int d = name.equals(key.name()) ? -1 : deps.indexOf(inputColumn(name));
+            long[] raw = new long[n];
+            for (int j = 0; j < n; j++) {
+                raw[j] = vals[(1 + d) * total + best[j]];
             }
-            long count = keyed.counted ? vals[slot0 * total + i] : -1;
-            for (int a = 0; a < aggs.size(); a++) {
-                Agg agg = aggs.get(a);
-                Object v;
-                if (agg.func() == Agg.Func.COUNT) {
-                    v = count;
-                } else {
-                    int s = agg.func() == Agg.Func.SUM ? aggSlot[a] : avgSum[a];
-                    int scale = keyed.sumScales[s - (keyed.counted ? 1 : 0)];
-                    BigDecimal sum = BigDecimal.valueOf(vals[(slot0 + s) * total + i], scale);
-                    v = agg.func() == Agg.Func.SUM ? sum : sum.divide(BigDecimal.valueOf(count), MathContext.DECIMAL64).doubleValue();
-                }
-                row[groupBy.size() + a] = v;
-            }
-            rows.add(row);
+            values.add(AggregatePlan.column(d < 0 ? key : deps.get(d), raw));
         }
-        List<String> cols = outputColumns();
-        return new Result(cols, AggregatePlan.sortAndLimit(rows, cols, sortBy, limit));
+        long[] count = new long[n];
+        for (int j = 0; j < n; j++) {
+            count[j] = keyed.counted ? vals[slot0 * total + best[j]] : -1;
+        }
+        for (int a = 0; a < aggs.size(); a++) {
+            Agg agg = aggs.get(a);
+            if (agg.func() == Agg.Func.COUNT) {
+                values.add(AggregatePlan.aggColumn(Agg.Func.COUNT, count, null, 0));
+                continue;
+            }
+            int s = agg.func() == Agg.Func.SUM ? aggSlot[a] : avgSum[a];
+            int scale = keyed.sumScales[s - (keyed.counted ? 1 : 0)];
+            long[] sum = new long[n];
+            for (int j = 0; j < n; j++) {
+                sum[j] = vals[(slot0 + s) * total + best[j]];
+            }
+            if (agg.func() == Agg.Func.SUM) {
+                // A keyed group always has rows, so its sum is never NULL.
+                values.add(new Result.Longs(sum, null, Result.Kind.DECIMAL, scale));
+            } else {
+                values.add(AggregatePlan.aggColumn(Agg.Func.AVG, count, sum, scale));
+            }
+        }
+        return AggregatePlan.sortAndLimit(Result.ofColumns(outputColumns(), values, n), sortBy, limit);
     }
 }

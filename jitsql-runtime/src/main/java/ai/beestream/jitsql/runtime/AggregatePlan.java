@@ -135,37 +135,153 @@ final class AggregatePlan {
 
     /** The result rows from the exact per-slot totals ({@code kernel.slots} of them). */
     Result finish(BigInteger[] totals) {
-        List<Object[]> rows = new ArrayList<>();
         int w = kernel.width;
+        int[] groups = new int[kernel.groups];
+        int n = 0;
         for (int g = 0; g < kernel.groups; g++) {
-            BigInteger count = totals[g * w];
-            if (count.signum() == 0 && !groupBy.isEmpty()) {
-                continue;
+            if (totals[g * w].signum() != 0 || groupBy.isEmpty()) {
+                groups[n++] = g;
             }
-            Object[] row = new Object[groupBy.size() + aggs.size()];
-            long[] keys = kernel.keyValues(g);
-            for (int k = 0; k < keys.length; k++) {
-                Column c = kernel.spec.keys().get(k);
-                row[k] = value(c, keys[k]);
-            }
-            for (int i = 0; i < aggs.size(); i++) {
-                Agg agg = aggs.get(i);
-                int slot = slotOf[i];
-                Object v;
-                if (agg.func() == Agg.Func.COUNT) {
-                    v = count.longValueExact();
-                } else if (count.signum() == 0) {
-                    v = null;
-                } else {
-                    BigDecimal sum = new BigDecimal(totals[g * w + slot], kernel.sumScales[slot - 1]);
-                    v = agg.func() == Agg.Func.SUM ? sum : sum.divide(new BigDecimal(count), MathContext.DECIMAL64).doubleValue();
-                }
-                row[groupBy.size() + i] = v;
-            }
-            rows.add(row);
         }
-        List<String> cols = outputColumns();
-        return new Result(cols, sortAndLimit(rows, cols, sortBy, limit));
+        List<Result.Values> values = new ArrayList<>();
+        long[][] raw = new long[groupBy.size()][n];
+        for (int i = 0; i < n && !groupBy.isEmpty(); i++) {
+            long[] keys = kernel.keyValues(groups[i]);
+            for (int k = 0; k < keys.length; k++) {
+                raw[k][i] = keys[k];
+            }
+        }
+        for (int k = 0; k < groupBy.size(); k++) {
+            values.add(column(kernel.spec.keys().get(k), raw[k]));
+        }
+        for (int a = 0; a < aggs.size(); a++) {
+            Agg agg = aggs.get(a);
+            int slot = slotOf[a];
+            BigInteger[] count = new BigInteger[n];
+            BigInteger[] sum = new BigInteger[n];
+            for (int i = 0; i < n; i++) {
+                count[i] = totals[groups[i] * w];
+                sum[i] = totals[groups[i] * w + slot];
+            }
+            values.add(aggColumn(agg.func(), count, sum, agg.func() == Agg.Func.COUNT ? 0 : kernel.sumScales[slot - 1]));
+        }
+        return sortAndLimit(Result.ofColumns(outputColumns(), values, n), sortBy, limit);
+    }
+
+    /** The result column of device values {@code raw} of column {@code c}, as {@link #value} gives each one. */
+    static Result.Values column(Column c, long[] raw) {
+        int n = raw.length;
+        boolean[] nulls = null;
+        for (int i = 0; i < n; i++) {
+            if (c.isNull(raw[i])) {
+                if (nulls == null) {
+                    nulls = new boolean[n];
+                }
+                nulls[i] = true;
+            }
+        }
+        return switch (c.type().kind()) {
+            case STRING -> {
+                int[] codes = new int[n];
+                for (int i = 0; i < n; i++) {
+                    codes[i] = nulls != null && nulls[i] ? -1 : (int) raw[i];
+                }
+                yield new Result.Strings(codes, c.dictionary().values());
+            }
+            case DATE -> new Result.Longs(raw, nulls, Result.Kind.DATE, 0);
+            case DECIMAL -> c.type().scale() == 0 ? new Result.Longs(raw, nulls, Result.Kind.INTEGER, 0)
+                    : new Result.Longs(raw, nulls, Result.Kind.DECIMAL, c.type().scale());
+            case INTEGER -> new Result.Longs(raw, nulls, Result.Kind.INTEGER, 0);
+        };
+    }
+
+    /**
+     * An aggregate's result column from each group's row count and exact sum (unscaled at {@code scale}): COUNT
+     * as integers, SUM as decimals (NULL for a group with no rows), AVG as doubles rounded as {@link Result} rows
+     * have them. Sums beyond 64 bits are kept as {@code BigDecimal}s.
+     */
+    static Result.Values aggColumn(Agg.Func f, BigInteger[] count, BigInteger[] sum, int scale) {
+        int n = count.length;
+        boolean[] nulls = null;
+        if (f != Agg.Func.COUNT) {
+            for (int i = 0; i < n; i++) {
+                if (count[i].signum() == 0) {
+                    if (nulls == null) {
+                        nulls = new boolean[n];
+                    }
+                    nulls[i] = true;
+                }
+            }
+        }
+        switch (f) {
+            case COUNT -> {
+                long[] v = new long[n];
+                for (int i = 0; i < n; i++) {
+                    v[i] = count[i].longValueExact();
+                }
+                return new Result.Longs(v, null, Result.Kind.INTEGER, 0);
+            }
+            case SUM -> {
+                long[] v = new long[n];
+                for (int i = 0; i < n; i++) {
+                    if (sum[i].bitLength() > 63) {
+                        Object[] b = new Object[n];
+                        for (int j = 0; j < n; j++) {
+                            b[j] = nulls != null && nulls[j] ? null : new BigDecimal(sum[j], scale);
+                        }
+                        return new Result.Boxed(b);
+                    }
+                    v[i] = sum[i].longValue();
+                }
+                return new Result.Longs(v, nulls, Result.Kind.DECIMAL, scale);
+            }
+            default -> {
+                double[] v = new double[n];
+                for (int i = 0; i < n; i++) {
+                    if (nulls == null || !nulls[i]) {
+                        v[i] = new BigDecimal(sum[i], scale).divide(new BigDecimal(count[i]), MathContext.DECIMAL64).doubleValue();
+                    }
+                }
+                return new Result.Doubles(v, nulls);
+            }
+        }
+    }
+
+    /** As {@link #aggColumn(Agg.Func, BigInteger[], BigInteger[], int)}, for counts and sums that fit 64 bits. */
+    static Result.Values aggColumn(Agg.Func f, long[] count, long[] sum, int scale) {
+        int n = count.length;
+        switch (f) {
+            case COUNT -> {
+                return new Result.Longs(count, null, Result.Kind.INTEGER, 0);
+            }
+            case SUM -> {
+                boolean[] nulls = null;
+                for (int i = 0; i < n; i++) {
+                    if (count[i] == 0) {
+                        if (nulls == null) {
+                            nulls = new boolean[n];
+                        }
+                        nulls[i] = true;
+                    }
+                }
+                return new Result.Longs(sum, nulls, Result.Kind.DECIMAL, scale);
+            }
+            default -> {
+                double[] v = new double[n];
+                boolean[] nulls = null;
+                for (int i = 0; i < n; i++) {
+                    if (count[i] == 0) {
+                        if (nulls == null) {
+                            nulls = new boolean[n];
+                        }
+                        nulls[i] = true;
+                    } else {
+                        v[i] = BigDecimal.valueOf(sum[i], scale).divide(BigDecimal.valueOf(count[i]), MathContext.DECIMAL64).doubleValue();
+                    }
+                }
+                return new Result.Doubles(v, nulls);
+            }
+        }
     }
 
     /** The SQL value of a device value of column {@code c}. */
@@ -188,6 +304,124 @@ final class AggregatePlan {
     static String sortColumn(String key) {
         String s = key.startsWith("-") ? key.substring(1) : key;
         return s.endsWith(NULLS_FIRST) ? s.substring(0, s.length() - NULLS_FIRST.length()) : s;
+    }
+
+    /**
+     * {@code r} sorted by {@code sortBy} and cut to {@code limit} rows (-1: all), held as {@code r} is: a result held
+     * as columns is sorted by an index over its arrays, with no row objects.
+     */
+    static Result sortAndLimit(Result r, List<String> sortBy, int limit) {
+        if (!r.columnar()) {
+            return new Result(r.columns(), sortAndLimit(new ArrayList<>(r.rows()), r.columns(), sortBy, limit));
+        }
+        int n = r.size();
+        if (sortBy.isEmpty() && (limit < 0 || n <= limit)) {
+            return r;
+        }
+        int[] order = new int[n];
+        for (int i = 0; i < n; i++) {
+            order[i] = i;
+        }
+        if (!sortBy.isEmpty()) {
+            IntOrder cmp = null;
+            for (String s : sortBy) {
+                int idx = r.columns().indexOf(sortColumn(s));
+                if (idx < 0) {
+                    throw new IllegalArgumentException("sort column " + s + " is not an output column");
+                }
+                IntOrder c = order(r.values(idx), s.startsWith("-"), s.endsWith(NULLS_FIRST));
+                IntOrder prev = cmp;
+                cmp = prev == null ? c : (x, y) -> {
+                    int d = prev.compare(x, y);
+                    return d != 0 ? d : c.compare(x, y);
+                };
+            }
+            sort(order, cmp);
+        }
+        return r.reorder(order, limit >= 0 ? Math.min(limit, n) : n);
+    }
+
+    /** An order of row indexes. */
+    @FunctionalInterface
+    interface IntOrder {
+        int compare(int a, int b);
+    }
+
+    /** The order of rows by one column: NULLs last unless {@code nullsFirst}, as {@link #comparator} orders them. */
+    private static IntOrder order(Result.Values v, boolean desc, boolean nullsFirst) {
+        IntOrder values;
+        java.util.function.IntPredicate isNull;
+        switch (v) {
+            case Result.Longs l -> {
+                long[] a = l.values();
+                boolean[] nl = l.nulls();
+                values = (x, y) -> Long.compare(a[x], a[y]);
+                isNull = nl == null ? i -> false : i -> nl[i];
+            }
+            case Result.Doubles d -> {
+                double[] a = d.values();
+                boolean[] nl = d.nulls();
+                values = (x, y) -> Double.compare(a[x], a[y]);
+                isNull = nl == null ? i -> false : i -> nl[i];
+            }
+            case Result.Strings s -> {
+                // Each code's rank in string order, so rows compare as their strings do.
+                String[] dict = s.dictionary();
+                Integer[] byValue = new Integer[dict.length];
+                for (int i = 0; i < dict.length; i++) {
+                    byValue[i] = i;
+                }
+                java.util.Arrays.sort(byValue, Comparator.comparing(i -> dict[i]));
+                int[] rank = new int[dict.length];
+                for (int i = 0; i < dict.length; i++) {
+                    rank[byValue[i]] = i;
+                }
+                int[] codes = s.codes();
+                values = (x, y) -> Integer.compare(rank[codes[x]], rank[codes[y]]);
+                isNull = i -> codes[i] < 0;
+            }
+            case Result.Boxed b -> {
+                Object[] a = b.values();
+                values = (x, y) -> asComparable(a[x]).compareTo(a[y]);
+                isNull = i -> a[i] == null;
+            }
+        }
+        IntOrder natural = desc ? (x, y) -> values.compare(y, x) : values;
+        return (x, y) -> {
+            boolean nx = isNull.test(x);
+            boolean ny = isNull.test(y);
+            if (nx || ny) {
+                return nx == ny ? 0 : (nx == nullsFirst ? -1 : 1);
+            }
+            return natural.compare(x, y);
+        };
+    }
+
+    /** Sorts {@code a} by {@code cmp}, stably (a merge sort). */
+    private static void sort(int[] a, IntOrder cmp) {
+        int[] tmp = new int[a.length];
+        for (int width = 1; width < a.length; width *= 2) {
+            for (int lo = 0; lo < a.length - width; lo += 2 * width) {
+                int mid = lo + width;
+                int hi = Math.min(lo + 2 * width, a.length);
+                if (cmp.compare(a[mid - 1], a[mid]) <= 0) {
+                    continue;
+                }
+                int i = lo;
+                int j = mid;
+                int k = lo;
+                while (i < mid && j < hi) {
+                    tmp[k++] = cmp.compare(a[j], a[i]) < 0 ? a[j++] : a[i++];
+                }
+                while (i < mid) {
+                    tmp[k++] = a[i++];
+                }
+                while (j < hi) {
+                    tmp[k++] = a[j++];
+                }
+                System.arraycopy(tmp, lo, a, lo, hi - lo);
+            }
+        }
     }
 
     static List<Object[]> sortAndLimit(List<Object[]> rows, List<String> cols, List<String> sortBy, int limit) {

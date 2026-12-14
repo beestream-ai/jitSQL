@@ -64,6 +64,11 @@ public final class Dictionary {
         return values.get(code);
     }
 
+    /** The values in code order, as they are now. */
+    public synchronized String[] values() {
+        return values.toArray(String[]::new);
+    }
+
     public synchronized int size() {
         return values.size();
     }

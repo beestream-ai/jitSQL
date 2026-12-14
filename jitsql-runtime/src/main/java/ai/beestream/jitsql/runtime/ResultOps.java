@@ -94,8 +94,8 @@ final class ResultOps {
             case PlanNode.Join j -> join(r, j, engine);
             case PlanNode.Aggregate a -> aggregate(r, a.groupBy(), a.aggs());
             case PlanNode.Filter f -> filter(r, f.predicate());
-            case PlanNode.Sort s -> new Result(r.columns(), AggregatePlan.sortAndLimit(new ArrayList<>(r.rows()), r.columns(), s.by(), -1));
-            case PlanNode.Limit l -> new Result(r.columns(), AggregatePlan.sortAndLimit(new ArrayList<>(r.rows()), r.columns(), List.of(), l.n()));
+            case PlanNode.Sort s -> AggregatePlan.sortAndLimit(r, s.by(), -1);
+            case PlanNode.Limit l -> AggregatePlan.sortAndLimit(r, List.of(), l.n());
             case PlanNode.Window w -> window(r, w);
             default -> throw new IllegalArgumentException();
         };
@@ -352,15 +352,7 @@ final class ResultOps {
 
     static Result select(Result r, List<String> columns) {
         int[] idx = columns.stream().mapToInt(c -> index(r, c)).toArray();
-        List<Object[]> rows = new ArrayList<>();
-        for (Object[] row : r.rows()) {
-            Object[] o = new Object[idx.length];
-            for (int i = 0; i < idx.length; i++) {
-                o[i] = row[idx[i]];
-            }
-            rows.add(o);
-        }
-        return new Result(columns, rows);
+        return r.select(columns, idx);
     }
 
     /** {@code e} with every aggregate over the result's rows replaced by its value, computed once. */
