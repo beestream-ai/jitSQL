@@ -34,6 +34,9 @@
         <dependency>
             <groupId>io.github.beehive-lab</groupId>
             <artifactId>tornado-api</artifactId>
+            <!-- compile, not the parent's provided: target/lib then holds the API classes the CPU modes load
+                 without a TornadoVM SDK; under the SDK's argfile the tornado.api module takes precedence -->
+            <scope>compile</scope>
         </dependency>
     </dependencies>
 
