@@ -14,6 +14,13 @@
   limitations under the License.
 -->
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo.svg" alt="jitSQL" width="440">
+  </picture>
+</p>
+
 # jitSQL: a JIT-compiled columnar query engine for GPUs and CPUs, in Java
 
 jitSQL runs analytical queries over Parquet files, Arrow batches or any other table source. It turns each query plan into Java kernels: one fused
