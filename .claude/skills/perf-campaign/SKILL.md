@@ -121,7 +121,7 @@ Run `scripts/jitsql.sh run <sf> <q> [Bench args]` (TPC-DS: add `--suite tpcds`).
 | `HEAP`, `DEVMEM` | smallest that does not fail | GPU modes; SF100 needs about `HEAP=48g DEVMEM=56GB` |
 
 Warm-up: 2 runs for `resident` and `cpu_resident`, 6 for `streamed`, `device` and `cpu` (the host decoder
-needs a few runs before the JIT compiles it). Use the TornadoVM 8.2.0 CUDA SDK on NVIDIA hosts and the Metal SDK
+needs a few runs before the JIT compiles it). Use the TornadoVM 8.3.1 CUDA SDK on NVIDIA hosts and the Metal SDK
 on the Mac. The `device` mode needs `CUDF_LIBS` (libcudf 26.08).
 
 ### DuckDB
