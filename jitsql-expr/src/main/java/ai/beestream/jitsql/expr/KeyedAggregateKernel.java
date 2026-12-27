@@ -34,6 +34,10 @@ import ai.beestream.jitsql.kernels.Params;
  * instead in one {@code int[] ext} after the slots, extreme {@code i} of key {@code k} at {@code i * keys + k},
  * kept with the 32-bit atomic maximum every backend has. Kernel parameters: the inputs,
  * one {@code LongArray} per slot, then the {@code IntArray} parameters ({@code ROWS}, {@code GRID}).
+ *
+ * <p>A {@link #marked} kernel also sets a byte per key with rows, in a {@code ByteArray} before the parameters.
+ * A join that finds few of its rows tests the bytes, an eighth of the counts' size, and more of them stay in
+ * the GPU's cache.
  */
 public final class KeyedAggregateKernel {
     public final Inputs inputs;
@@ -42,6 +46,8 @@ public final class KeyedAggregateKernel {
     /** Values of the key: the length of every slot array. */
     public final int keys;
     public final boolean counted;
+    /** True if the kernel marks the keys that have rows in a {@code ByteArray}. */
+    public final boolean marked;
     public final int slots;
     /** Slots that are added: the count and the sums. */
     public final int sumSlots;
@@ -63,6 +69,10 @@ public final class KeyedAggregateKernel {
     }
 
     public KeyedAggregateKernel(Inputs inputs, Expr predicate, String key, List<Expr> sums, boolean counted, List<Extreme.Want> wants) {
+        this(inputs, predicate, key, sums, counted, wants, false);
+    }
+
+    public KeyedAggregateKernel(Inputs inputs, Expr predicate, String key, List<Expr> sums, boolean counted, List<Extreme.Want> wants, boolean marked) {
         this.inputs = inputs;
         this.key = key == null ? null : inputs.column(key);
         this.lo = key == null ? 0 : this.key.lo();
@@ -72,6 +82,7 @@ public final class KeyedAggregateKernel {
         }
         this.keys = (int) n;
         this.counted = counted;
+        this.marked = marked;
         this.sumSlots = (counted ? 1 : 0) + sums.size();
         this.extremes = wants.stream().map(w -> new Extreme(inputs.codegen(), w)).toList();
         this.ints = Extreme.allNarrow(extremes);
@@ -121,6 +132,11 @@ public final class KeyedAggregateKernel {
             for (int i = 0; i < extremes.size(); i++) {
                 adds.append("                    ").append(extremes.get(i).raiseInt("ext", (long) i * keys + " + k")).append("\n");
             }
+        }
+        if (marked) {
+            types.add("ByteArray");
+            names.add("present");
+            adds.append("                    present.set(k, (byte) 1);\n");
         }
         types.add("IntArray");
         names.add("p");

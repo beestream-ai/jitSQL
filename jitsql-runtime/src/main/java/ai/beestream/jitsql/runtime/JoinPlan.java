@@ -137,10 +137,10 @@ final class JoinPlan {
             if (hash != null) {
                 return List.of(presence);
             }
-            if (agg != null || mixed != null || min != null) {
+            if (mixed != null || min != null) {
                 return aggColumns;
             }
-            List<Column> out = new ArrayList<>(kernel.payload);
+            List<Column> out = new ArrayList<>(agg != null ? aggColumns : kernel.payload);
             if (ownPresence) {
                 out.add(presence);
             }
@@ -209,6 +209,11 @@ final class JoinPlan {
                     t.fill(task + "z" + s, slot, WireType.I64, keys(), 0);
                     args.add(slot);
                 }
+                if (ownPresence) {
+                    TornadoNativeArray present = arrays.get(presence.name());
+                    t.fill(task + "p", present, presence.wire(), keys(), 0);
+                    args.add(present);
+                }
                 args.add(t.params(rows));
                 t.kernel(task, agg.kernel, args.toArray());
                 if (countCheck) {
@@ -244,11 +249,11 @@ final class JoinPlan {
             }
             IntArray table = (IntArray) arrays.get(presence.name());
             IntArray pos = new IntArray(rows);
-            hashFlags = new IntArray(2);
+            hashFlags = new IntArray(HashBuildKernel.FLAGS);
             t.toDevice(pos, hashFlags);
             t.fill(task + "t", table, WireType.I32, 1 << hash.bits, -1);
             t.fill(task + "p", pos, WireType.I32, rows, -1);
-            t.fill(task + "f", hashFlags, WireType.I32, 2, 0);
+            t.fill(task + "f", hashFlags, WireType.I32, HashBuildKernel.FLAGS, 0);
             IntArray p = t.params(rows);
             List<Object> args = new ArrayList<>(Arrays.asList(inputs));
             args.addAll(List.of(table, pos, hashFlags, p));
@@ -374,10 +379,10 @@ final class JoinPlan {
     /** As above, with the minima and maxima's {@code int[]} ({@link #newExtremes}), zeroed here, if any. */
     IntArray addDistinctProbe(Tasks t, Object[] in, LongArray set, LongArray cnt, int[] ext, int capRows, IntArray params) {
         IntArray pos = new IntArray(capRows);
-        IntArray flags = new IntArray(3);
+        IntArray flags = new IntArray(HashBuildKernel.FLAGS);
         t.toDevice(pos, flags);
         t.fill("dpos", pos, WireType.I32, capRows, -1);
-        t.fill("dflags", flags, WireType.I32, 3, 0);
+        t.fill("dflags", flags, WireType.I32, HashBuildKernel.FLAGS, 0);
         if (ext != null) {
             t.toDevice(ext);
             t.zeroInts("dext", ext, ext.length);
@@ -724,7 +729,7 @@ final class JoinPlan {
             }
             if (j.build() instanceof PlanNode.Aggregate a) {
                 String bk = j.buildKeys().isEmpty() ? null : j.buildKey();
-                Stage s = aggBuild(a, bk);
+                Stage s = aggBuild(a, bk, j.type() != PlanNode.JoinType.LEFT);
                 s.probeKey = bk == null ? "" : j.probeKey();
                 p.joins.add(s);
                 List<Column> pay = s.aggColumns.stream().filter(c -> payload.contains(c.name()) && c != s.presence).toList();
@@ -831,9 +836,11 @@ final class JoinPlan {
 
     /**
      * A join with an aggregate grouped by its one integer key: the build sums per key, with a count that marks
-     * the keys that have rows. Only {@code SUM} and {@code COUNT}; an average is a sum and a count.
+     * the keys that have rows. Only {@code SUM} and {@code COUNT}; an average is a sum and a count. Where the
+     * aggregate's rows are filtered or joined, so that keys may be missing, a {@code selective} join tests a
+     * byte per key instead of the count.
      */
-    private Stage aggBuild(PlanNode.Aggregate a, String key) {
+    private Stage aggBuild(PlanNode.Aggregate a, String key, boolean selective) {
         if (key == null ? !a.groupBy().isEmpty() : a.groupBy().size() != 1 || !a.groupBy().get(0).equals(key)) {
             throw new UnsupportedOperationException("a join with an aggregate needs it grouped by the join key " + key + " alone");
         }
@@ -865,7 +872,8 @@ final class JoinPlan {
             keyType(k);
         }
         String table = inner.table.def().name();
-        KeyedAggregateKernel kk = new KeyedAggregateKernel(inner.inputs, inner.predicate, key, sums, true);
+        boolean marked = selective && key != null && (inner.predicate != null || !inner.joins.isEmpty());
+        KeyedAggregateKernel kk = new KeyedAggregateKernel(inner.inputs, inner.predicate, key, sums, true, List.of(), marked);
         long rows = Math.max(1, inner.table.rows());
         BigInteger cap = BigInteger.valueOf(Long.MAX_VALUE / 4);
         if (kk.maxAbs.multiply(BigInteger.valueOf(rows)).compareTo(cap) > 0) {
@@ -894,7 +902,8 @@ final class JoinPlan {
             }
         }
         s.aggColumns = cols;
-        s.presence = cols.get(0);
+        s.ownPresence = marked;
+        s.presence = marked ? new Column(table, "$present_" + key + "_" + stages.size(), SqlType.INTEGER, WireType.I8, 0, 1, null) : cols.get(0);
         stages.add(s);
         return s;
     }

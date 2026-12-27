@@ -81,6 +81,8 @@ class JoinKernelTest {
         assertEquals(0, k.presenceSlot());
         String s = k.kernel.source;
         assertTrue(s.indexOf("c1.get(row) > 9204") < s.indexOf("int v4 = c4.get(j0);") && s.contains("(v4 != -32768)"), s);
+        // The other joined column is read only for rows that find a match.
+        assertTrue(s.indexOf("(v4 != -32768)") < s.indexOf("int v5 = c5.get(j0);"), s);
         compiles(k.kernel);
 
         TopNKernel top = new TopNKernel(1, 1, 0, List.of(oDate, oPrio), List.of(0L, 0L),

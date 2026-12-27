@@ -23,7 +23,7 @@ package ai.beestream.jitsql.runtime;
  * @param decodeThreads   host threads that decode Parquet
  * @param batchRows       streamed mode: rows per batch
  * @param rowsPerThread   rows one partial-aggregation thread reads; {@code 0} picks per mode (512 resident, 32 streamed)
- * @param cudaGraph       resident mode: replay the plan as a CUDA graph
+ * @param cudaGraph       resident mode: replay the plan as a CUDA or HIP graph
  * @param profile         collect TornadoVM's copy and kernel times
  * @param batchFiles      device mode: files libcudf reads per batch
  * @param plans           device mode: execution plans reading batches at once

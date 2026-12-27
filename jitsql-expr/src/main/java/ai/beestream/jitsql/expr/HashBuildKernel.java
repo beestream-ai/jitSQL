@@ -32,7 +32,8 @@ import ai.beestream.jitsql.kernels.Params;
  * In each round, {@link #claim} has every unplaced row walk from its slot to the first empty one and write its
  * id there; rows that race for a slot all write, and the last write wins. Then {@link #verify} keeps the rows
  * that read their own id back, and the others walk on in the next round. {@link #count} counts the rows still
- * unplaced afterwards, which the host checks is zero.
+ * unplaced afterwards, which the host checks is zero. The kernels count the rows they see and place
+ * ({@link #SEEN}, {@link #PLACED}), so the rounds after the last row is in return at once.
  *
  * <p>A row state ({@code pos}) is {@code -1} before its first round, the slot it last claimed while unplaced,
  * and {@code -2} once placed or skipped. When {@code unique} is set, a row that meets another row with the
@@ -43,6 +44,23 @@ import ai.beestream.jitsql.kernels.Params;
  * ({@code IntArray}s), then the {@code IntArray} parameters ({@code ROWS}, {@code GRID}).
  */
 public final class HashBuildKernel {
+    /** Flag: rows that entered the first claim. */
+    static final int SEEN = 3;
+    /** Flag: rows placed or skipped so far. */
+    static final int PLACED = 4;
+    /** Flag: set by the first verify, once {@link #SEEN} is final. */
+    static final int COUNTED = 5;
+    /** Elements of the flags of a build in rounds. */
+    public static final int FLAGS = 6;
+
+    /** True in a round that still has rows to place. */
+    static final String PENDING = "(flags.get(" + COUNTED + ") == 0 || flags.get(" + SEEN + ") != flags.get(" + PLACED + "))";
+
+    /** Adds the thread's count {@code n} to flag {@code flag}. */
+    static String addFlag(int flag, String n) {
+        return "            if (" + n + " != 0) {\n                ctx.atomicAdd(flags, " + flag + ", " + n + ");\n            }\n";
+    }
+
     public final Inputs inputs;
     public final List<String> keys;
     public final int bits;
@@ -96,12 +114,14 @@ public final class HashBuildKernel {
                 + "            int rows = p.get(" + Params.ROWS + ");\n"
                 + "            for (int row = tid; row < rows; row += threads) {\n";
         String tail = "            }\n        }\n";
+        String roundHead = roundHead(head);
 
         // Walk from the row's slot (its hash in the first round) to an empty slot, or to its own id, and claim it.
-        String claimBody = head + gate.open()
+        String claimBody = roundHead.replace("int placed = 0;", "int placed = 0;\n            int seen = 0;") + gate.open()
                 + "                int s = pos.get(row);\n"
                 + "                if (s != -2) {\n"
                 + "                    if (s == -1) {\n"
+                + "                        seen++;\n"
                 + "                        s = " + hash(own, bits) + ";\n"
                 + "                    }\n"
                 + "                    boolean walk = true;\n"
@@ -119,18 +139,21 @@ public final class HashBuildKernel {
                 + "                    }\n"
                 + "                    if (s >= 0) {\n"
                 + "                        t.set(s, row);\n"
+                + "                    } else {\n"
+                + "                        placed++;\n"
                 + "                    }\n"
                 + "                    pos.set(row, s);\n"
                 + "                }\n"
-                + gate.close() + tail;
+                + gate.close() + claimTail();
         this.claim = new Generated("HashClaim", "claim", types, names, claimBody).withPrefilter(inputs, predicate);
 
         // A row whose id is still in its slot owns it; the others try again from there.
-        String verifyBody = head
+        String verifyBody = roundHead
                 + "                int s = pos.get(row);\n"
                 + "                if (s >= 0 && t.get(s) == row) {\n"
                 + "                    pos.set(row, -2);\n"
-                + "                }\n" + tail;
+                + "                    placed++;\n"
+                + "                }\n" + verifyTail();
         this.verify = new Generated("HashVerify", "verify", types, names, verifyBody);
 
         String countBody = head
@@ -138,5 +161,20 @@ public final class HashBuildKernel {
                 + "                    ctx.atomicAdd(flags, 1, 1);\n"
                 + "                }\n" + tail;
         this.count = new Generated("HashCount", "count", types, names, countBody);
+    }
+
+    /** {@code head}, a kernel's start up to its loop over rows, skipping the loop once every row is in. */
+    static String roundHead(String head) {
+        return head.replace("if (tid < threads) {\n", "if (tid < threads && " + PENDING + ") {\n            int placed = 0;\n");
+    }
+
+    /** The end of a claim: closes the loop over rows and adds the thread's counts. */
+    static String claimTail() {
+        return "            }\n" + addFlag(SEEN, "seen") + addFlag(PLACED, "placed") + "        }\n";
+    }
+
+    /** The end of a verify: closes the loop over rows, adds the thread's count and marks the rows seen as final. */
+    static String verifyTail() {
+        return "            }\n" + addFlag(PLACED, "placed") + "            if (tid == 0) {\n                flags.set(" + COUNTED + ", 1);\n            }\n        }\n";
     }
 }
