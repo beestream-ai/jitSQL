@@ -39,7 +39,8 @@ import ai.beestream.jitsql.kernels.Params;
  * rows that read their pair back; the others walk on next round. A verified slot is never written again, since
  * claims write only into slots they read as empty. Two rows with the same pair may still fill two slots in one
  * round, so {@link #count} counts a pair only at its first slot along its walk. {@link #unplaced} counts rows
- * still out after the rounds, which the host checks is zero.
+ * still out after the rounds, which the host checks is zero. Once every row is in, the remaining rounds return
+ * at once (see {@link HashBuildKernel}).
  *
  * <p>A walk stops after {@link #MAX_WALK} slots. A set sized for its rows is at most half full, where walks
  * are a few slots long; a longer walk means the set is full, as when there are more groups than its slots.
@@ -178,11 +179,13 @@ public final class DistinctKernel {
                 + "            for (int row = tid; row < rows; row += threads) {\n";
         String tail = "            }\n        }\n";
 
-        this.claim = new Generated("DistinctClaim", "claim", types, names, head + gate.open()
+        String roundHead = HashBuildKernel.roundHead(head);
+        this.claim = new Generated("DistinctClaim", "claim", types, names, roundHead.replace("int placed = 0;", "int placed = 0;\n            int seen = 0;") + gate.open()
                 + "                int s = pos.get(row);\n"
                 + "                if (s != -2 && flags.get(2) == 0) {\n"
                 + "                    long key = " + key + ";\n"
                 + "                    if (s == -1) {\n"
+                + "                        seen++;\n"
                 + "                        s = " + hash + ";\n"
                 + "                    }\n"
                 + "                    boolean walk = true;\n"
@@ -190,6 +193,7 @@ public final class DistinctKernel {
                 + "                        long x = t.get(s);\n"
                 + "                        if (x == key) {\n"
                 + "                            s = -2;\n"
+                + "                            placed++;\n"
                 + "                            walk = false;\n"
                 + "                        } else if (x == " + EMPTY + "L) {\n"
                 + "                            t.set(s, key);\n"
@@ -203,16 +207,17 @@ public final class DistinctKernel {
                 + "                    }\n"
                 + "                    pos.set(row, s);\n"
                 + "                }\n"
-                + gate.close() + tail).withPrefilter(inputs, predicate);
-        this.verify = new Generated("DistinctVerify", "verify", types, names, head + gate.open()
+                + gate.close() + HashBuildKernel.claimTail()).withPrefilter(inputs, predicate);
+        this.verify = new Generated("DistinctVerify", "verify", types, names, roundHead + gate.open()
                 + "                int s = pos.get(row);\n"
                 + "                if (s >= 0) {\n"
                 + "                    long key = " + key + ";\n"
                 + "                    if (t.get(s) == key) {\n"
                 + "                        pos.set(row, -2);\n"
+                + "                        placed++;\n"
                 + "                    }\n"
                 + "                }\n"
-                + gate.close() + tail).withPrefilter(inputs, predicate);
+                + gate.close() + HashBuildKernel.verifyTail()).withPrefilter(inputs, predicate);
         this.unplaced = new Generated("DistinctLeft", "left", types, names, head
                 + "                if (pos.get(row) >= 0) {\n"
                 + "                    ctx.atomicAdd(flags, 1, 1);\n"

@@ -151,7 +151,7 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
 
     /**
      * The row tests: first the conjuncts of {@code predicate} that read only the current row; then, per join in
-     * order, its range test, its index and the loads of its columns, and its presence test; last the conjuncts
+     * order, its range test, its index, its presence test and the loads of its other columns; last the conjuncts
      * that read joined columns. A row reads a build array only once its cheap tests pass, and each joined value
      * once.
      */
@@ -261,20 +261,26 @@ public record Inputs(List<Column> columns, List<String> index, List<Probe> probe
                 depth++;
             }
             open.append("int j").append(n).append(" = ").append(joinIndex(p)).append(";\n");
+            // The presence column first: most rows of a selective join read nothing else of the build.
+            int presence = indexOf(p.presence());
+            open.append(load(presence, n)).append("if (").append(read(p.presence())).append(" != ").append(p.absent()).append(") {\n");
+            depth++;
             for (int i = 0; i < columns.size(); i++) {
-                if (index.get(i).equals("j" + n)) {
-                    open.append(columns.get(i).wire() == WireType.I64 ? "long" : "int").append(" v").append(i).append(" = c").append(i).append(".get(j").append(n).append(");\n");
+                if (i != presence && index.get(i).equals("j" + n)) {
+                    open.append(load(i, n));
                 }
             }
-            List<String> terms = new ArrayList<>();
-            terms.add("(" + read(p.presence()) + " != " + p.absent() + ")");
-            if (n == probes.size() - 1) {
-                terms.addAll(later);
+            if (n == probes.size() - 1 && !later.isEmpty()) {
+                open.append("if (").append(String.join(" && ", later)).append(") {\n");
+                depth++;
             }
-            open.append("if (").append(String.join(" && ", terms)).append(") {\n");
-            depth++;
         }
         return new Gate(localCond, open.toString(), "}\n".repeat(depth));
+    }
+
+    /** Declares the local of joined column {@code i}, read at probe {@code n}'s index. */
+    private String load(int i, int n) {
+        return (columns.get(i).wire() == WireType.I64 ? "long" : "int") + " v" + i + " = c" + i + ".get(j" + n + ");\n";
     }
 
     /** The parameter holding probe {@code p}'s presence column. */

@@ -72,7 +72,7 @@ public final class Engine implements AutoCloseable {
     private final ExecutorService decodePool;
     private final DeviceTables deviceTables = new DeviceTables(this);
     private volatile long deviceLocalMemory;
-    private volatile Boolean cudaDevice;
+    private volatile Boolean graphDevice;
 
     public Engine(Catalog catalog, Path data, Options options) {
         this.catalog = catalog;
@@ -114,19 +114,21 @@ public final class Engine implements AutoCloseable {
     }
 
     /**
-     * Whether resident plans replay as CUDA graphs: when {@link Options#cudaGraph} asks for it and the device runs
-     * through TornadoVM's CUDA backend. Other backends (Metal, OpenCL) have no execution graphs, so plans run
-     * without them there.
+     * Whether resident plans replay as execution graphs: when {@link Options#cudaGraph} asks for it and the device
+     * runs through TornadoVM's CUDA or HIP backend. Other backends (Metal, OpenCL) have no execution graphs, so
+     * plans run without them there.
      */
     public boolean cudaGraph() {
         if (!options.cudaGraph()) {
             return false;
         }
-        Boolean c = cudaDevice;
+        Boolean c = graphDevice;
         if (c == null) {
-            c = uk.ac.manchester.tornado.api.TornadoExecutionPlan.getDevice(options.backend(), options.device())
-                    .getTornadoVMBackend() == uk.ac.manchester.tornado.api.enums.TornadoVMBackendType.CUDA;
-            cudaDevice = c;
+            var backend = uk.ac.manchester.tornado.api.TornadoExecutionPlan.getDevice(options.backend(), options.device())
+                    .getTornadoVMBackend();
+            c = backend == uk.ac.manchester.tornado.api.enums.TornadoVMBackendType.CUDA
+                    || backend == uk.ac.manchester.tornado.api.enums.TornadoVMBackendType.HIP;
+            graphDevice = c;
         }
         return c;
     }

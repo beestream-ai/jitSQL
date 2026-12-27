@@ -48,6 +48,8 @@ What it runs, every answer checked against DuckDB:
   SF10 on a 12-core Mac.
 - **TPC-H on an Apple GPU,** all 22 queries at SF1 through TornadoVM's Metal backend, in `RESIDENT` and
   `STREAMED` mode (see [On an Apple GPU](#on-an-apple-gpu)).
+- **TPC-H on an AMD GPU,** all 22 queries at SF10 through TornadoVM's HIP backend, in `RESIDENT` mode (see
+  [On an AMD GPU](#on-an-amd-gpu)).
 
 Headline numbers, TPC-H SF100 on an NVIDIA A100 with a 128-core Arm host (DuckDB 2.0.1 with 128 threads, the
 same Parquet files; details in [Performance](#performance)):
@@ -721,6 +723,30 @@ threads need 36 KB, and Metal allows 32 KB. Each aggregate kernel takes the larg
 down to 32 threads whose sums fit the device's local memory, and keeps them in global memory if none does.
 Devices with 48 KB or more, such as NVIDIA's, keep 128 threads.
 
+### On an AMD GPU
+
+TPC-H at SF10 on an AMD Radeon AI PRO R9700 through TornadoVM 8.3.1's HIP backend, `RESIDENT` mode, medians
+of 9 warm runs in milliseconds. "GPU" is the part spent on the device; the rest is host work after the
+aggregate. Every answer matches DuckDB's.
+
+| Query | Total | GPU | Query | Total | GPU |
+|---|---|---|---|---|---|
+| Q1 | 3.6 | 3.4 | Q12 | 1.7 | 1.7 |
+| Q2 | 15.2 | 6.6 | Q13 | 4.5 | 3.9 |
+| Q3 | 7.0 | 4.6 | Q14 | 1.0 | 1.0 |
+| Q4 | 1.8 | 1.8 | Q15 | 10.4 | 2.4 |
+| Q5 | 2.4 | 2.4 | Q16 | 9.0 | 3.6 |
+| Q6 | 0.9 | 0.9 | Q17 | 2.6 | 2.6 |
+| Q7 | 8.8 | 8.3 | Q18 | 16.2 | 9.1 |
+| Q8 | 2.6 | 2.6 | Q19 | 1.1 | 1.1 |
+| Q9 | 21.1 | 20.8 | Q20 | 18.5 | 9.4 |
+| Q10 | 5.3 | 3.6 | Q21 | 18.0 | 11.4 |
+| Q11 | 22.8 | 2.2 | Q22 | 1.0 | 1.0 |
+
+The totals of Q11 and Q15 varied by up to a factor of two between sets of runs; their GPU times did not.
+Resident mode replays its plans as HIP graphs, as it does with CUDA graphs on NVIDIA. `DEVICE` mode needs
+NVIDIA's libcudf and does not run on AMD.
+
 The raw tables for both scale factors are in `spike/results/all22-summary.md` (baselines) and come from the
 runners in `scripts/` and `spike/scripts/`.
 
@@ -803,7 +829,8 @@ runners in `scripts/` and `spike/scripts/`.
   name; give non-key columns distinct names.
 - **Platforms:**
   - The GPU modes are measured on NVIDIA GPUs through TornadoVM's CUDA (PTX) backend at SF10 and SF100,
-    and on Apple GPUs through its Metal backend for TPC-H at SF1 only. The OpenCL backend is not tested.
+    on Apple GPUs through its Metal backend for TPC-H at SF1 only, and on an AMD GPU through its HIP backend
+    for TPC-H at SF10 only, with `STREAMED` mode checked on Q17 and Q20. The OpenCL backend is not tested.
   - Device mode is CUDA only and needs libcudf 26.08.
 - **CPU vectorization:** only row tests are vectorized; hash probes and the rest of a kernel's body are
   scalar. The vector code needs more warm-up runs than scalar code.
@@ -835,8 +862,9 @@ q1 q2 ...`; `ai.beestream.jitsql.kylin.KylinBench` takes `--model JSON --index J
 Flink and Spark also need `java.base` opened to them (`--add-opens java.base/java.lang=ALL-UNNAMED` and the
 other packages they name).
 
-On a Mac, the GPU modes run under TornadoVM's Metal SDK. Resident mode replays its plans as CUDA graphs
-only on CUDA devices, so no flag is needed:
+On a Mac, the GPU modes run under TornadoVM's Metal SDK, and on an AMD GPU under its HIP SDK. Resident mode
+replays its plans as execution graphs on CUDA and HIP devices and runs without them elsewhere, so no flag is
+needed:
 
 ```bash
 java @$TORNADOVM_HOME/tornado-argfile -Xmx16g -Dtornado.device.memory=8GB --add-modules jdk.incubator.vector \

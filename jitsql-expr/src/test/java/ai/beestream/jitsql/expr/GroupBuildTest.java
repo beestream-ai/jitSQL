@@ -19,6 +19,7 @@ import static ai.beestream.jitsql.expr.AggregateKernelTest.num;
 import static ai.beestream.jitsql.expr.AggregateKernelTest.strCol;
 import static ai.beestream.jitsql.expr.JoinKernelTest.compiles;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -76,6 +77,32 @@ class GroupBuildTest {
         compiles(k.verify);
         compiles(k.unplaced);
         compiles(k.count);
+    }
+
+    @Test
+    void insertRoundsStopOnceEveryRowIsPlaced() {
+        HashBuildKernel h = new HashBuildKernel(rows(part, supp), null, List.of("ps_partkey", "ps_suppkey"), 12, false);
+        DistinctKernel d = new DistinctKernel(rows(brand, size, supp), null, List.of(brand, size), "ps_suppkey", 12);
+        for (Generated claim : List.of(h.claim, d.claim)) {
+            assertTrue(claim.source.contains("if (tid < threads && " + HashBuildKernel.PENDING + ") {"), claim.source);
+            assertTrue(claim.source.contains("ctx.atomicAdd(flags, 3, seen);") && claim.source.contains("ctx.atomicAdd(flags, 4, placed);"), claim.source);
+            compiles(claim);
+        }
+        for (Generated verify : List.of(h.verify, d.verify)) {
+            assertTrue(verify.source.contains("if (tid < threads && " + HashBuildKernel.PENDING + ") {"), verify.source);
+            assertTrue(verify.source.contains("ctx.atomicAdd(flags, 4, placed);") && verify.source.contains("flags.set(5, 1);"), verify.source);
+            compiles(verify);
+        }
+        compiles(h.count);
+    }
+
+    @Test
+    void markedAggregateSetsAByteForKeysWithRows() {
+        KeyedAggregateKernel plain = new KeyedAggregateKernel(rows(part, cost), null, "ps_partkey", List.of(Expr.col("ps_supplycost")), true);
+        assertFalse(plain.kernel.source.contains("present"), plain.kernel.source);
+        KeyedAggregateKernel k = new KeyedAggregateKernel(rows(part, cost), null, "ps_partkey", List.of(Expr.col("ps_supplycost")), true, List.of(), true);
+        assertTrue(k.kernel.source.contains("ByteArray present") && k.kernel.source.contains("present.set(k, (byte) 1);"), k.kernel.source);
+        compiles(k.kernel);
     }
 
     @Test
