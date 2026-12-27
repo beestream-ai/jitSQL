@@ -18,7 +18,7 @@
 # On the host:
 #   jitsql.sh run <sf> <query> [Bench args...]      appends JSON lines to $VX_RES/jitsql.jsonl
 # Env: VX (~/vx), VX_DATA ($VX/data, holding sf<N>/<table>/*.parquet), VX_RES ($VX/results, answers in
-# answers/sf<N>), JX ($VX/jitsql), TVM_SDK (TornadoVM SDK; default the 8.2.0 CUDA release), JITSPARKSQL_ENV (a script
+# answers/sf<N>), JX ($VX/jitsql), TVM_SDK (TornadoVM SDK; default the 8.3.1 CUDA release), JITSPARKSQL_ENV (a script
 # that sets JAVA_HOME and TORNADOVM_HOME from SDK), HEAP (16g), DEVMEM (24GB), PREFIX (a command to run java under),
 # CUDF_LIBS ($VX/cudf2608/lib: libcudf for --mode device).
 set -euo pipefail
@@ -29,9 +29,9 @@ case ${1:-} in
     COPYFILE_DISABLE=1 tar czf - -C "$root/jitsql-bench/target" lib jitsql-bench-0.1.0-SNAPSHOT.jar | $2 "mkdir -p \$HOME/vx/jitsql && rm -rf \$HOME/vx/jitsql/lib && tar xzf - -C \$HOME/vx/jitsql && mv \$HOME/vx/jitsql/jitsql-bench-0.1.0-SNAPSHOT.jar \$HOME/vx/jitsql/lib/"
     echo "shipped" ;;
   run)
-    export SDK=${TVM_SDK:-$HOME/tornadovm-8.2.0/tornadovm-8.2.0-cuda}
+    export SDK=${TVM_SDK:-$HOME/tornadovm-8.3.1/tornadovm-8.3.1-cuda}
     source "${JITSPARKSQL_ENV:-$HOME/jitSparkSql-run/env.sh}" > /dev/null
-    # Device mode loads libcudf (the version TornadoVM 8.2.0's cudf library links), staged in $CUDF_LIBS.
+    # Device mode loads libcudf (the version TornadoVM 8.3.1's cudf library links), staged in $CUDF_LIBS.
     export LD_LIBRARY_PATH=${CUDF_LIBS:-$VX/cudf2608/lib}:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
     SF=$2; Q=$3; shift 3
     ${PREFIX:-} java @"$TORNADOVM_HOME/tornado-argfile" -Xmx${HEAP:-16g} -Dtornado.device.memory=${DEVMEM:-24GB} --add-modules jdk.incubator.vector ${JVM_OPTS:-} \
